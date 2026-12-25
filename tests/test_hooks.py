@@ -592,19 +592,18 @@ class TestAuthorDecisions(HookCase):
                     'out=$(pv waive voice:v003 --quote "mine")',
                     "out=`bin/pv brief approve --piece field-notes --quote yes`"):
             reason = self.asked(self.pre_bash(cmd))
-            # Either the parse found the call directly or the nested search did. Both name the target.
-            self.assertTrue("voice:v003" in reason or "field-notes" in reason, reason)
-        self.asked(self.pre_bash('bash -c "pv waive voice:v003 --quote x"'), "nested in the command")
+            if "xargs" not in cmd:
+                self.assertTrue("voice:v003" in reason or "field-notes" in reason, reason)
+        self.asked(self.pre_bash("echo voice:v003 | xargs pv waive"), "a finding read from its input")
 
-    def test_quoted_mentions_ask_too(self):
-        # The search strips quotes so nesting cannot hide a call. Text that only
-        # mentions the command asks as well, which costs one prompt and hides nothing.
-        self.asked(self.pre_bash('echo "pv waive v:v1 is how you waive"'), "waive a finding")
-        self.asked(self.pre_bash('grep -n "pv brief approve" README.md'), "approve a brief")
+    def test_quoted_mentions_pass(self):
+        # Text that only mentions the command is not a call (more in test_hooks_bash).
+        self.assertAllowed(self.pre_bash('echo "pv waive v:v1 is how you waive"'))
+        self.assertAllowed(self.pre_bash('grep -n "pv brief approve" README.md'))
 
 
 class TestBashRecord(HookCase):
-    """Bash commands that name the audit record outside pv and read-only commands are refused."""
+    """Bash commands that name a piece outside pv and read-only commands are refused."""
 
     REC = ".plainvoice/pieces/field-notes"
 
@@ -612,7 +611,7 @@ class TestBashRecord(HookCase):
         payload = self.payload("PreToolUse", "Bash", {"command": cmd})
         if cwd:
             payload["cwd"] = str(cwd)
-        return self.assertDenied(self.run_hook("floor_guard", payload), "audit record of piece field-notes",
+        return self.assertDenied(self.run_hook("floor_guard", payload), "plainvoice refused this command",
                                  "pv audit ingest, pv waive and pv external run")
 
     def test_writes_refused_without_a_voice(self):
@@ -635,7 +634,7 @@ class TestBashRecord(HookCase):
     def test_relative_path_inside_the_piece(self):
         d = self.proj / self.REC
         d.mkdir(parents=True)
-        self.refused("rm log.jsonl", cwd=d)
+        self.assertIn("inside piece field-notes", self.refused("rm log.jsonl", cwd=d))
         self.refused("mv x.json audits/0123456789ab/voice.json", cwd=d)
 
     def test_refused_with_a_voice(self):
@@ -660,8 +659,10 @@ class TestBashRecord(HookCase):
 
     def test_commands_that_name_no_record_pass(self):
         for cmd in ("echo hi > notes.md", "cat %s/brief.json > /tmp/b.json" % self.REC,
-                    "rm -rf build/audits/log.jsonl", "cp a.json %s/brief.json" % self.REC):
+                    "rm -rf build/audits/log.jsonl", "cp %s/brief.json /tmp/brief.json" % self.REC):
             self.assertAllowed(self.pre_bash(cmd))
+        # The whole piece is protected from Bash now, brief.json included.
+        self.refused("cp a.json %s/brief.json" % self.REC)
 
 
 class TestFailOpen(HookCase):
@@ -762,6 +763,34 @@ class TestDraftCheck(HookCase):
         self.assertRegex(ctx, r"\nL5 F-DASH[^\n]*Restore")
         self.assertIn('L7 R-RUN3 [r-short-run]: "It broke. We fixed it. Then it broke again."', ctx)
         self.assertNotIn("\r", ctx)
+
+    def test_edit_lists_its_own_findings_first(self):
+        self.make_voice()
+        old = "The old line keeps a dash %s from last week." % EM
+        new = "The new line adds a dash %s of its own." % EM
+        p = self.piece("field-notes", "drafts/notes.md", "# Notes\n\n%s\n\n%s\n\n%s\n" % (old, CLEAN, new))
+        tin = {"file_path": str(p), "old_string": "placeholder", "new_string": new, "replace_all": False}
+        ctx = self.context(self.run_hook("draft_check", self.payload("PostToolUse", "Edit", tin)), "PostToolUse")
+        lines = ctx.splitlines()
+        mine = lines.index("Findings on the lines this edit touched (marked *):")
+        other = lines.index("Other block findings:")
+        self.assertLess(mine, other, ctx)
+        self.assertTrue(lines[mine + 1].startswith("* block L7 F-DASH"), ctx)
+        self.assertTrue(any(ln.startswith("L3 F-DASH") for ln in lines[other:]), ctx)
+        self.assertNotIn("* block L3", ctx)
+        # A Write rewrites the whole file, so nothing is singled out.
+        tin = {"file_path": str(p), "content": p.read_text(encoding="utf-8")}
+        ctx = self.context(self.run_hook("draft_check", self.payload("PostToolUse", "Write", tin)), "PostToolUse")
+        self.assertNotIn("marked *", ctx)
+        self.assertIn("Block findings:", ctx)
+
+    def test_blockquote_is_exempt_by_design(self):
+        self.make_voice()
+        p = self.piece("quotes", "quotes.md", "# Quotes\n\n%s\n\n> The source said it plainly %s and moved on.\n" % (
+            CLEAN, EM))
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertNotIn("F-DASH", ctx)
+        self.assertAllowed(self.pre_write(self.proj / "quoted.md", "> A quote %s kept as written.\n" % EM))
 
     def test_other_tools_are_ignored(self):
         self.make_voice()

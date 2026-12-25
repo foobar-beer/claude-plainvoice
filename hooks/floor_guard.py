@@ -1,20 +1,53 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for the writing floor (Write, Edit and Bash).
+"""PreToolUse guard for the writing floor and the piece record (Write, Edit and Bash).
 
-It acts only when a plainvoice 2 voice resolves. A Write or Edit of a prose
-file that would add a block-level floor finding is denied with a reason that
-lists each hit. With floor.code_comments on, comments and docstrings of
-source files are checked too. With floor.commit_messages on, the message of a
-git commit and the title and body of a few gh commands are checked. Nothing
-else in a Bash command is read. Any internal error lets the call through.
+What it is for. The guard stops accidents and lazy shortcuts by a model: a
+long dash typed into a draft, an attribution line in a commit, a quick
+echo into a piece's log, a waiver the model grants itself. It cannot stop
+deliberate obfuscation by something with a shell. It does not try to.
+The author's own read and the gate stay the real checks.
+
+The floor. When a plainvoice 2 voice resolves, a Write or Edit of a prose
+file that would add a block-level floor finding is denied with a reason
+that lists each hit. With floor.code_comments on, comments and docstrings of
+source files are checked too. With floor.commit_messages on, the message
+text of git commit, git tag and git notes add and the title and body of the
+gh pr, issue and release commands are checked. Nothing else in the command
+is read for the floor. Any internal error there lets the call through.
+
+The piece record. Write and Edit may not touch a piece's audits directory,
+its log.jsonl or a waivers.json (piece.is_protected_path), including through
+a symlink. A Bash command that names a path at or under
+.plainvoice/pieces/<slug>, the pieces directory or .plainvoice itself, or
+runs from inside the .plainvoice tree, may do so only as an argument of pv
+or of a read-only command (see bashguard). This part fails closed. A
+command that touches the tree and cannot be read safely is denied. The
+draft and brief.json are still edited with Write and Edit. Path words
+resolve through symlinks, so a link into a piece is caught even when the
+command never names .plainvoice. Out of scope are whole-tree commands that
+never name the tree, such as git checkout ., git reset --hard, git clean,
+git stash pop and a find from the project root.
+
+Author decisions. pv waive and pv brief approve, when a command would run
+them (bare, by path, as python3 <path>/pv, python3 -m plainvoice.cli or
+plainvoice code in python3 -c, also inside bash -c, sh -c, eval, $( ),
+backticks, xargs, find -exec and ssh), get an ask so the user decides. In a
+session that skips prompts they are denied. A word that only mentions them
+is left alone. This runs before the voice resolves, so a broken voice
+cannot skip it. Quotes split inside a word are joined the way the shell
+joins them, so p"v" wa'ive' still asks. Its stated limits are variable
+indirection (a command name built from variables), encoded text such as
+base64 piped into a shell and a script written first and run later.
 """
 
 import fnmatch
 import os
 import re
+import secrets
 import shlex
 from pathlib import Path
 
+import bashguard
 import pvhook
 
 EVENT = "PreToolUse"
@@ -388,9 +421,17 @@ def check_comments(src, regions, ext, store, codes):
 # Messages inside Bash commands ----------------------------------------------
 
 _HEREDOC = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][\w.-]*))")
-_PLACEHOLDER = "__PVHEREDOC%d__"
-_PLACE_RE = re.compile(r"__PVHEREDOC(\d+)__")
-_SUBST_CAT = re.compile(r"\$\(\s*cat\s+<<-?\s*__PVHEREDOC(\d+)__\s*\)")
+# A marker no command can know in advance, so a literal placeholder in a
+# command never reads as a lifted heredoc.
+_NONCE = secrets.token_hex(8)
+_PLACEHOLDER = "__PVH" + _NONCE + "_%d__"
+_PLACE_RE = re.compile(r"__PVH" + _NONCE + r"_(\d+)__")
+_SUBST_CAT = re.compile(r"\$\(\s*cat\s+<<-?\s*__PVH" + _NONCE + r"_(\d+)__\s*\)")
+
+
+def _body(bodies, m):
+    k = int(m.group(1))
+    return bodies[k] if k < len(bodies) else m.group(0)
 
 
 def lift_heredocs(cmd):
@@ -469,8 +510,8 @@ def segments(words):
 
 def resolve_value(value, bodies):
     """A message value with any $(cat <<EOF ...) heredoc put back in."""
-    value = _SUBST_CAT.sub(lambda m: bodies[int(m.group(1))], value)
-    return _PLACE_RE.sub(lambda m: bodies[int(m.group(1))], value)
+    value = _SUBST_CAT.sub(lambda m: _body(bodies, m), value)
+    return _PLACE_RE.sub(lambda m: _body(bodies, m), value)
 
 
 def stdin_of(seg, bodies):
@@ -478,7 +519,7 @@ def stdin_of(seg, bodies):
     for i, w in enumerate(seg[:-1]):
         if w == "<<":
             m = _PLACE_RE.fullmatch(seg[i + 1])
-            if m:
+            if m and int(m.group(1)) < len(bodies):
                 return bodies[int(m.group(1))]
         if w == "<<<":
             return resolve_value(seg[i + 1], bodies)
@@ -564,7 +605,7 @@ def _is_cmd(word, name):
 def git_messages(seg, bodies, written, cwd):
     """The message parts of git commit, git tag and git notes add in one simple command, as (label, text)."""
     i = 0
-    while i < len(seg) and re.fullmatch(r"[A-Za-z_]\w*=.*", seg[i], re.S):
+    while i < len(seg) and bashguard.is_assignment(seg[i]):
         i += 1
     if i >= len(seg) or not _is_cmd(seg[i], "git"):
         return []
@@ -639,7 +680,7 @@ def git_messages(seg, bodies, written, cwd):
 def gh_messages(seg, bodies, written, cwd):
     """Title and body text of the gh commands the guard reads, as (label, text)."""
     i = 0
-    while i < len(seg) and re.fullmatch(r"[A-Za-z_]\w*=.*", seg[i], re.S):
+    while i < len(seg) and bashguard.is_assignment(seg[i]):
         i += 1
     if i + 2 >= len(seg) or not _is_cmd(seg[i], "gh"):
         return []
@@ -807,7 +848,6 @@ PROTECTED_REASON = ("plainvoice refused this %s of %s. It is part of the audit r
                     "record shows what the instruments and the author actually did. Run the pv command "
                     "that records the change instead.")
 
-
 FALLBACK_PROTECTED_NAMES = ("audits", "log.jsonl", "waivers.json")
 
 
@@ -846,129 +886,18 @@ def piece_slug(path):
 
 
 def protected_piece_file(path):
-    """The slug when path is part of a piece's audit record, else None."""
-    return piece_slug(path) if is_protected(path) else None
+    """The slug when path, or the file a symlink at path leads to, is part of a piece's audit record."""
+    for p in (path, os.path.realpath(os.path.expanduser(str(path)))):
+        if is_protected(p):
+            return piece_slug(p)
+    return None
 
 
 # Decisions only the author makes --------------------------------------------
 
-WRAPPERS = {"env", "command", "exec", "time", "nohup", "nice", "sudo"}
 AUTHOR_ONLY_TAIL = ("Only the author may make this decision. Approve it only if you are the author and the "
                     "quoted words are your own. If no one can answer this prompt, the model should stop "
                     "and ask the author to run the command themselves with the ! prefix.")
-
-
-def _pv_args(seg):
-    """The arguments after pv when a simple command runs pv, else None."""
-    i = 0
-    while i < len(seg):
-        w = seg[i]
-        if re.fullmatch(r"[A-Za-z_]\w*=.*", w, re.S) or w in WRAPPERS or (i and seg[0] in WRAPPERS
-                                                                          and w.startswith("-")):
-            i += 1
-            continue
-        break
-    if i < len(seg) and re.fullmatch(r"(?:.*/)?python3?(?:\.\d+)?", seg[i]):
-        i += 1
-    if i < len(seg) and _is_cmd(seg[i], "pv"):
-        return seg[i + 1:]
-    return None
-
-
-PV_VALUE_OPTS = ("--quote", "--draft", "--piece", "--voice")
-
-
-def _positionals(args):
-    """Arguments that are neither options nor the value of a known pv option."""
-    out, skip = [], False
-    for a in args:
-        if skip:
-            skip = False
-            continue
-        if a in PV_VALUE_OPTS:
-            skip = True
-            continue
-        if not a.startswith("-"):
-            out.append(a)
-    return out
-
-
-def _opt(args, name):
-    for k, a in enumerate(args):
-        if a == name and k + 1 < len(args):
-            return args[k + 1]
-        if a.startswith(name + "="):
-            return a[len(name) + 1:]
-    return None
-
-
-_NESTED_PV = re.compile(r"(?:^|(?<=[\s;&|()<>=]))(?:\S*/)?pv\s+(waive|brief\s+approve)\b")
-
-
-def nested_decisions(cmd):
-    """pv waive and pv brief approve anywhere in a command, quotes stripped, as (kind, snippet).
-
-    Quotes, backslashes, backticks and $( are taken out first, so a call
-    inside bash -c, sh -c, eval, xargs or a command substitution is found the
-    same as a bare one.
-    """
-    flat = re.sub(r"[\"'\\`]", " ", cmd.replace("$(", " ( "))
-    out = []
-    for m in _NESTED_PV.finditer(flat):
-        end = re.search(r"[;&|)\n]", flat[m.end():])
-        snippet = " ".join(flat[m.start():m.end() + (end.start() if end else len(flat))].split())
-        out.append(("waive" if m.group(1) == "waive" else "approve", snippet[:160]))
-    return out
-
-
-def author_decisions(cmd):
-    """What a Bash command would waive or approve through pv, one description per decision.
-
-    A pv call the shell parse finds directly is described from its
-    arguments. A search of the whole command with quotes stripped catches the
-    calls nested in another command, which are described by their text.
-    """
-    nested = nested_decisions(cmd)
-    lifted, bodies = lift_heredocs(cmd)
-    try:
-        words = shell_words(lifted)
-    except ValueError:
-        words = None
-    out, direct = [], {"waive": 0, "approve": 0}
-    for seg in segments(words or []):
-        args = _pv_args(seg)
-        if not args:
-            continue
-        pos = _positionals(args)
-        if pos[:1] == ["waive"]:
-            direct["waive"] += 1
-        elif pos[:2] == ["brief", "approve"]:
-            direct["approve"] += 1
-    whole = " ".join(cmd.split())
-    whole = whole if len(whole) <= 300 else whole[:297] + "..."
-    for kind in ("waive", "approve"):
-        found = [s for k, s in nested if k == kind]
-        if len(found) > direct[kind]:
-            # Some call of this kind is nested. Its arguments can come from a pipe or a
-            # variable, so the author is shown the whole command.
-            what = "waive a finding" if kind == "waive" else "approve a brief"
-            out.append("%s through a pv call nested in the command, which reads in full [%s]. pv needs a "
-                       "quote of at least %d of the author's own words" % (what, whole, min_quote_words()))
-    for seg in segments(words or []):
-        args = _pv_args(seg)
-        if not args:
-            continue
-        pos = _positionals(args)
-        quote = _opt(args, "--quote")
-        said = quote_note(resolve_value(quote, bodies) if quote is not None else None)
-        if pos[:1] == ["waive"]:
-            fid = pos[1] if len(pos) > 1 else None
-            draft = _opt(args, "--draft")
-            out.append("waive %s%s%s" % (fid or "a finding it does not name",
-                                         (" of draft %s" % draft) if draft else "", said))
-        elif pos[:2] == ["brief", "approve"]:
-            out.append("approve the brief of piece %s%s" % (_opt(args, "--piece") or "(none named)", said))
-    return out
 
 
 def min_quote_words():
@@ -984,11 +913,26 @@ def quote_note(quote):
     need = min_quote_words()
     if quote is None:
         return " with no quote. pv refuses it without a quote of at least %d of the author's own words" % need
-    n = len(quote.split())
-    said = " with the author's words \"%s\"" % quote
+    if quote.dynamic:
+        return " with a quote computed when the command runs (%s)" % quote.text
+    n = len(quote.text.split())
+    said = " with the author's words \"%s\"" % quote.text
     if n < need:
         said += ". That quote has %d word%s and pv refuses fewer than %d" % (n, "" if n == 1 else "s", need)
     return said
+
+
+def describe(d):
+    """One decision in the words pv prints when it records it."""
+    if d.kind == "python":
+        return ("AUTHOR DECISION waive or approve through plainvoice code run by python3 -c (%s). pv needs a "
+                "quote of at least %d of the author's own words." % (d.note, min_quote_words()))
+    if d.kind == "waive":
+        target = d.target.text if d.target is not None else "a finding read from its input"
+        draft = (" of draft %s" % d.draft.text) if d.draft is not None else ""
+        return "AUTHOR DECISION waive %s%s%s." % (target, draft, quote_note(d.quote))
+    piece = d.target.text if d.target is not None else "(none named)"
+    return "AUTHOR DECISION approve the brief of piece %s%s." % (piece, quote_note(d.quote))
 
 
 def ask(reason):
@@ -996,112 +940,58 @@ def ask(reason):
                                         "permissionDecisionReason": reason}})
 
 
-def guard_author_decisions(data, cmd):
-    """Ask the user about pv waive and pv brief approve. True when a decision was emitted."""
-    found = author_decisions(cmd)
-    if not found:
-        return False
-    # The same words pv prints on the first line when it records the decision.
-    head = " ".join("AUTHOR DECISION %s." % f for f in found)
+def decide_author(data, decisions, unreadable):
+    """Ask the user about pv waive and pv brief approve, or deny when no prompt can reach the author."""
+    if decisions:
+        head = " ".join(describe(d) for d in decisions)
+    else:
+        head = ("AUTHOR DECISION possibly made by this command. It names pv with waive or approve and could "
+                "not be read, so the guard cannot tell what it would record.")
     if data.get("permission_mode") == "bypassPermissions":
         # This mode answers prompts on its own, so a prompt would not reach the author.
         deny("%s Only the author may make this decision. This session skips permission prompts. "
              "Do not run it. Ask the author to run the command themselves with the ! prefix." % head)
     else:
         ask("%s %s" % (head, AUTHOR_ONLY_TAIL))
-    return True
 
 
-# The audit record from Bash ---------------------------------------------------
+# Bash -----------------------------------------------------------------------------
 
-READ_ONLY = {"cat", "less", "head", "tail", "ls", "grep", "rg", "wc", "sha256sum", "stat", "diff", "jq"}
-NAVIGATE = {"cd", "pushd"}
-REDIRECTS = {">", ">>", ">|", "&>", "&>>", "<>"}
-_PATHLIKE = re.compile(r"[^\s'\"`<>|;&()=,]+")
-RECORD_NAMES = ("audits", "log.jsonl", "waivers.json")
-
-BASH_RECORD_REASON = ("plainvoice refused this command. It names %s, part of the audit record of piece %s, "
-                      "outside a pv command or a read-only command (%s). These files are written only by "
-                      "pv audit ingest, pv waive and pv external run. Read them with a read-only command "
-                      "and change them through pv.")
+MESSAGE_KEYS = ("commit", "tag", "notes", "gh")
 
 
-def record_mentions(text, cwd):
-    """Protected audit record paths named in a piece of command text, as (path, slug)."""
-    out = []
-    for m in _PATHLIKE.finditer(text):
-        cand = m.group(0)
-        if not any(n in cand for n in RECORD_NAMES):
-            continue
-        p = Path(cand).expanduser()
-        p = p if p.is_absolute() else Path(cwd) / p
-        if is_protected(str(p)):
-            out.append((cand, piece_slug(str(p))))
-    return out
-
-
-def _command_at(seg):
-    """(index of the command word, its base name) after env assignments and wrappers."""
-    i = 0
-    while i < len(seg) and (re.fullmatch(r"[A-Za-z_]\w*=.*", seg[i], re.S) or seg[i] in WRAPPERS
-                            or (i and seg[0] in WRAPPERS and seg[i].startswith("-"))):
-        i += 1
-    if i >= len(seg):
-        return i, None
-    return i, seg[i].rsplit("/", 1)[-1]
-
-
-def _may_name_record(seg, k):
-    """True when word k of a simple command may name the audit record: pv, a read-only command, cd."""
-    w = seg[k]
-    if k and seg[k - 1] in REDIRECTS:
-        return False
-    if _pv_args(seg) is not None:
-        return True
-    if "$(" in w or "`" in w:
-        return False
-    i, name = _command_at(seg)
-    if name in READ_ONLY or name in NAVIGATE:
-        return k > i
-    if name and re.fullmatch(r"python3?(?:\.\d+)?", name) and seg[i + 1:i + 3] == ["-m", "json.tool"]:
-        # json.tool writes to its second positional, so only the first may name the record.
-        rest = [j for j in range(i + 3, len(seg)) if not seg[j].startswith("-")]
-        return bool(rest) and k == rest[0]
-    return False
-
-
-def guard_bash_record(cmd, cwd):
-    """Deny a command that names the audit record outside pv and read-only commands. True when denied."""
-    lifted, bodies = lift_heredocs(cmd)
+def guard_bash_command(data, cmd):
+    """The Bash branch. The record guard runs first and fails closed, then the author decisions,
+    then the message floor, which needs a voice and fails open."""
+    raw_cwd = data.get("cwd")
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else os.getcwd()
+    if bashguard.touches_tree(cmd, cwd):
+        reason = bashguard.record_check(cmd, cwd)
+    else:
+        reason = bashguard.symlink_check(cmd, cwd)
+    if reason:
+        deny(reason)
+        return
+    # Every command is read, since quotes split inside a word hide pv from a plain text search.
+    flat = cmd.lower()
+    named = "pv" in flat or "plainvoice" in flat
     try:
-        words = shell_words(lifted)
-    except ValueError:
-        words = None
-    if words is None:
-        found = record_mentions(cmd, cwd)
-        if found:
-            deny(BASH_RECORD_REASON % (found[0][0], found[0][1], "the command could not be parsed"))
-            return True
-        return False
-    here = cwd
-    for seg in segments(words):
-        i, name = _command_at(seg)
-        is_pv = _pv_args(seg) is not None
-        for k, w in enumerate(seg):
-            texts = [w]
-            for m in _PLACE_RE.finditer(w):
-                texts.append(bodies[int(m.group(1))])
-            for t_no, t in enumerate(texts):
-                for path, slug in record_mentions(t, here):
-                    # Text inside a heredoc counts as allowed only when pv consumes it.
-                    ok = is_pv if t_no else _may_name_record(seg, k)
-                    if not ok:
-                        deny(BASH_RECORD_REASON % (path, slug, name or "no command"))
-                        return True
-        if name in NAVIGATE and i + 1 < len(seg):
-            target = Path(seg[i + 1]).expanduser()
-            here = str(target if target.is_absolute() else Path(here) / target)
-    return False
+        if len(cmd) > bashguard.MAX_LEN:
+            decisions, unreadable = [], named and ("waive" in flat or "approve" in flat)
+        else:
+            decisions, unreadable = bashguard.author_decisions(cmd)
+    except Exception as exc:  # noqa: BLE001 (an unexpected failure still reaches the author)
+        pvhook.log_error("floor_guard", exc)
+        decisions, unreadable = [], named
+    if any(k in cmd for k in MESSAGE_KEYS) and len(cmd) <= bashguard.MAX_LEN:
+        try:
+            store = pvhook.resolve_voice(pvhook.enter_cwd(data))
+            if store is not None and guard_bash(data.get("tool_input") or {}, store, cwd):
+                return
+        except Exception as exc:  # noqa: BLE001 (the message floor fails open; the ask below still runs)
+            pvhook.log_error("floor_guard", exc)
+    if decisions or unreadable:
+        decide_author(data, decisions, unreadable)
 
 
 def main():
@@ -1112,29 +1002,18 @@ def main():
         return
     if tool == "Bash":
         cmd = tin.get("command")
-        if not isinstance(cmd, str):
-            return
-        # Cheap exit for the many commands that cannot publish a message, run pv or touch the record.
-        keys = ("commit", "tag", "notes", "gh", "pv", ".plainvoice") + RECORD_NAMES
-        if not any(k in cmd for k in keys) and ".plainvoice" not in str(data.get("cwd") or ""):
-            return
-        if guard_bash_record(cmd, pvhook.enter_cwd(data)):
-            return
-    else:
-        path = tin.get("file_path")
-        slug = protected_piece_file(path) if isinstance(path, str) and path else None
-        if slug:
-            # The audit record is guarded with or without a voice.
-            deny(PROTECTED_REASON % (tool, path, slug))
-            return
+        if isinstance(cmd, str):
+            guard_bash_command(data, cmd)
+        return
+    path = tin.get("file_path")
+    slug = protected_piece_file(path) if isinstance(path, str) and path else None
+    if slug:
+        # The audit record is guarded with or without a voice.
+        deny(PROTECTED_REASON % (tool, path, slug))
+        return
     cwd = pvhook.enter_cwd(data)
     store = pvhook.resolve_voice(cwd)
-    if tool == "Bash":
-        if store is not None and guard_bash(tin, store, cwd):
-            return
-        if "pv" in cmd:
-            guard_author_decisions(data, cmd)
-    elif store is not None:
+    if store is not None:
         guard_file(tool, tin, store, cwd)
 
 

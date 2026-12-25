@@ -5,6 +5,18 @@ When the file just written is the draft of a plainvoice piece, the full
 deterministic check runs with the resolved voice and its findings go back
 to the model as context: every block and warn finding with its fix, the
 candidate count and the codes that recur most. Any other file gets nothing.
+
+The check covers the whole file, as the spec asks. After an Edit, the
+findings on the lines the edit touched come first and are marked with *, so
+the model sees what its own edit did before the findings that were already
+there.
+
+Text in a > blockquote is exempt from the floor by design, here and in the
+floor guard. The spec says no detector fires inside quoted source blocks
+marked with >. The library reads such a block as someone else's words
+(segment.Doc.prose_units). The cost of that
+rule is that prose put in a blockquote is not checked. The voice reader is
+where a misused quote gets caught.
 """
 
 from collections import Counter
@@ -40,10 +52,38 @@ def finding_entry(f):
     return entry
 
 
-def render(display, slug, voice_note, res):
+def touched_lines(text, tin):
+    """The lines an Edit's new text sits on in the file after the edit, or an empty set.
+
+    A Write rewrites the whole file, so nothing is singled out. A deletion
+    leaves no new text to find.
+    """
+    new = tin.get("new_string")
+    if not isinstance(new, str) or not new.strip():
+        return set()
+    if new not in text and "\r\n" in text:
+        new = new.replace("\r\n", "\n").replace("\n", "\r\n")
+    out, start = set(), 0
+    while True:
+        k = text.find(new, start)
+        if k < 0:
+            return out
+        first = text.count("\n", 0, k) + 1
+        out.update(range(first, first + new.count("\n") + 1))
+        start = k + max(1, len(new))
+
+
+def _on(f, lines):
+    return any(n in lines for n in range(f["line"], f.get("end_line", f["line"]) + 1))
+
+
+def render(display, slug, voice_note, res, touched=frozenset()):
     counts = res.counts()
-    blocks = [f for f in res.findings if f["severity"] == "block"]
-    warns = [f for f in res.findings if f["severity"] == "warn"]
+    acted = [f for f in res.findings if f["severity"] in ("block", "warn")]
+    mine = [f for f in acted if touched and _on(f, touched)]
+    mine.sort(key=lambda f: (f["severity"] != "block", f["line"]))
+    blocks = [f for f in acted if f["severity"] == "block" and f not in mine]
+    warns = [f for f in acted if f["severity"] == "warn" and f not in mine]
     cands = [f for f in res.findings if f["severity"] == "candidate"]
     head = "plainvoice check of %s (piece %s, %s): %d block, %d warn, %d candidate, %d units read." % (
         display, slug, voice_note, counts["block"], counts["warn"], counts["candidate"], len(res.doc.units))
@@ -51,17 +91,22 @@ def render(display, slug, voice_note, res):
         return "%s No block or warn findings. %s" % (head, candidate_line(cands))
     tail = [candidate_line(cands), CLOSING]
     shown, body = 0, []
-    total = blocks + warns
+    total = mine + blocks + warns
     # Room for the head, the tail and a worst-case "more" line.
     budget = CAP - len(head) - sum(len(t) + 1 for t in tail) - 200
     used, full = 0, False
-    for label, group in (("Block findings:", blocks), ("Warn findings:", warns)):
+    groups = (("Findings on the lines this edit touched (marked *):", mine, True),
+              ("Other block findings:" if mine else "Block findings:", blocks, False),
+              ("Other warn findings:" if mine else "Warn findings:", warns, False))
+    for label, group, marked in groups:
         if full or not group:
             continue
         body.append(label)
         used += len(label) + 1
         for f in group:
             entry = finding_entry(f)
+            if marked:
+                entry = "* %s %s" % (f["severity"], entry)
             if used + len(entry) + 1 > budget:
                 full = True
                 break
@@ -103,7 +148,8 @@ def main():
         display = path
     res = check_with_voice(text, store, path=display)
     note = "voice %s" % store.voice().get("name", store.path) if store else "no voice, shipped defaults"
-    pvhook.emit_context(EVENT, render(display, piece.slug, note, res))
+    touched = touched_lines(text, tin) if data.get("tool_name") == "Edit" else set()
+    pvhook.emit_context(EVENT, render(display, piece.slug, note, res, touched))
 
 
 if __name__ == "__main__":
