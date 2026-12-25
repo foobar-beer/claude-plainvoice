@@ -14,11 +14,11 @@ The argument is `$ARGUMENTS`, the piece slug. Find the draft path for the slug w
 ## 1. Approved brief and an empty draft
 
 ```
-pv gate --draft <draft>
+pv brief validate --piece <slug>
 test -s <draft>
 ```
 
-Read the condition about the brief in the gate output. When it is FAIL, show that line to the author verbatim, tell them the brief needs their approval through `/plainvoice:brief <slug>` and stop. The other conditions are expected to fail before a draft exists.
+Show the author the line of `pv brief validate` that starts with `approval`, which is the approval state of the brief, before anything else. <!-- shape pending: pv brief show --piece <slug> --> When it reads anything other than `approval: approved`, tell the author the brief needs their approval through `/plainvoice:brief <slug>` and stop, since the writer refuses a brief that is not approved. The one way past this is the author asking in their own words for a trial run on the unapproved brief. Then every writer prompt below ends with `Trial run, the brief is not approved.` and you say in the report that the draft comes from an unapproved brief.
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.
 
@@ -65,7 +65,7 @@ When `pv findings --draft <draft> --open` lists any finding, read `${CLAUDE_PLUG
 Report in this order and add no verdict of your own.
 
 1. The draft path and the five corpus sentences with their joiners as the writer returned them.
-2. The fact ids per section and everything the writer said it could not carry out, with its reasons.
+2. The fact ids per section and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
 3. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`, so the author can make them.
 4. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any.
 5. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.

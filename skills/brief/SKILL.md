@@ -1,76 +1,108 @@
 ---
 name: brief
-description: Settle what a piece is before a sentence of it exists. Interviews the author about the reader, goal, requirements, facts with real sources, assets and outline, then records the brief the author approves in their own words. Use before /plainvoice:write.
+description: Settle what a piece is before a sentence of it exists. Draws out the author's own experience and opinions first, then the reader, the facts with real sources, the fact budget against the length, conflicts with the author's flags, assets and outline. Records the brief the author approves in their own words.
 argument-hint: "[slug or topic]"
 disable-model-invocation: true
 ---
 
 # Brief
 
-You settle what the piece is with the author one topic at a time and record it in `brief.json`. Nothing gets written into the piece until the author approves this brief in words.
+You settle what the piece is with the author and record it in the piece's brief. The brief decides whether the author's voice has anything to say in the draft. A brief built from documentation alone produces a correct paraphrase of the documentation with no author in it, however good the writer is, so the author's own material comes first and the documentation supports it.
 
-The argument is `$ARGUMENTS`, which is a slug or a topic. The file format, with a synthetic example, is in [brief-format.md](brief-format.md), which you read before step 2.
+The argument is `$ARGUMENTS`, which is a slug or a topic. The file format, with what `pv` requires of every field, is in [brief-format.md](brief-format.md), which you read before step 2. The brief file is the path `pv brief path --piece <slug>` prints. Each exchange with the author covers one topic. Several related questions may go into one exchange while the next topic waits for the answer.
 
-Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`, the brief is `<project>/.plainvoice/pieces/<slug>/brief.json` and each exchange with the author covers one topic. Several related questions may go into one exchange while the next topic waits for the answer. When the author rejects or rewrites a line of prose at any point, run the teach skill on it before you continue.
+When the author rejects or rewrites a line of prose at any point, run the teach skill on it before you continue.
 
-## 1. Open the piece
+## 1. Open the piece and show its approval state
 
-If the argument is a topic, propose a short kebab-case slug for it. Agree the slug and the path of the draft file with the author, then run this.
+If the argument is a topic, propose a short kebab-case slug for it. Agree the slug and the path of the draft file with the author. When `pv piece list` already shows the slug, use that piece and extend its brief. Otherwise create it.
 
 ```
 pv piece new <slug> --draft <draft path relative to the project>
+pv brief path --piece <slug>
 ```
 
-If `pv piece list` already shows the slug, use that piece and read its existing `brief.json` so you extend it and leave the rest as it was.
+For an existing piece, run `pv brief validate --piece <slug>` and show the author its line that starts with `approval`, which is the approval state of the brief. <!-- shape pending: pv brief show --piece <slug> will also show it -->
 
-## 2. The reader, the goal and the angle
+## 2. The author's own material
 
-Take these topics in turn, one per exchange, asking the related questions of each topic together. After each answer, state it back to the author in a line or two and get a yes before you record it.
+Before you gather a single documented fact, ask for what only the author has. Take these as topics, one per exchange.
+
+1. What happened to them with this subject, such as a time it went wrong, a moment it clicked or a number they saw.
+2. What they think about it, including the opinion they would defend.
+3. What annoys them about the way the reader does it today, or about the alternative.
+4. What they would tell a colleague about it over a coffee.
+
+Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation` and their words as the quote. An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) holding their words. <!-- shape pending: stance -->
+
+Ask until you hold at least three such items. When the author has fewer, say plainly why it matters. Without their own material the draft will read as a paraphrase of its sources, since the writer may invent neither an experience nor an opinion. Ask once more in different words. If they still have fewer than three, record what there is and repeat that warning when you show the brief for approval.
+
+## 3. The reader, the purpose and the frame
+
+Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it.
 
 1. The reader. Who reads the piece (`audience.who`), what they already know (`knows`) and what they use or do today (`uses_today`).
-2. What moves the reader. What they want from the piece (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
-3. The purpose. The goal of the piece and the call to action.
-4. The frame. The publication, the register (one of those `pv voice show` lists) and the length range.
-5. The angle, in one sentence.
+2. What moves the reader. What they want (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
+3. The purpose. The goal of the piece, the call to action and the angle in one sentence.
+4. The frame. The publication and the length range in words.
+5. Person and register. Whether the piece speaks as I, addresses the reader as you or stays impersonal (`person` is `first`, `second` or `impersonal`). <!-- shape pending: person --> The register is one of the registers `pv voice show` lists. When it lists none, tell the author that the voice has no register recorded, so any register name is accepted and the writer and the voice reader have only the corpus to go by. Offer `/plainvoice:calibrate` to record one.
+6. Priority. When the voice, the facts and the length pull against each other, which wins first, second and third (`priority`, an ordered list of `voice`, `facts` and `length`). <!-- shape pending: priority -->
 
-Write each confirmed answer into `brief.json` as you go, creating the file with the Write tool on the first answer.
+## 4. Requirements
 
-## 3. Requirements
+Every time the author says the piece must contain something, must look a certain way or must avoid something, it becomes a numbered requirement (`Q1`, `Q2` and on) in their own words with origin `author`. Ask once what earlier drafts on this topic got wrong and record each answer as a requirement as well. A requirement you propose yourself from the angle or the audience carries origin `derived` and a `from` quote of what it derives from. It goes in only when the author confirms it. <!-- shape pending: origin derived and from. pv rejects any origin other than author today, so until it accepts derived, record a confirmed requirement with origin author and keep its from quote. --> Read the list back and ask what is missing.
 
-Every time the author says the piece must contain something, must look a certain way or must avoid something, it becomes a numbered requirement (`Q1`, `Q2` and on) in their own words, with the kind that fits. Ask once what earlier drafts on this topic got wrong and record each answer as a requirement as well. Read the list back and ask what is missing.
+## 5. Documented facts
 
-## 4. Facts
-
-Build the fact sheet so that every fact has a source you have opened in this session.
+Now build the rest of the fact sheet, with a source you have opened in this session for every fact.
 
 - A document fact cites the file path and the line you quoted from it after reading it with the Read tool.
 - A run fact cites the command or product flow you ran and its actual output.
-- An author fact cites the author's own words from this conversation, copied exactly into `quote`. Use this for anything the author lived, saw, did or believes.
 - A web fact cites the URL and the passage you read there.
 
-Never fill a fact from memory. A claim you cannot source goes in with `"verified": false` and you name it to the author with the reason. Where the piece needs something run for real, such as a product flow or a pipeline, write out the plan for the run, ask the author for the go-ahead, then run it and record the output as the source.
+Never fill a fact from memory. A claim you cannot source goes in with `"verified": false` and you tell the author which claim it is and why it has no source. Where the piece needs something run for real, such as a product flow or a pipeline, write out the plan for the run, ask the author for the go-ahead, then run it and record the output as the source.
 
-## 5. Assets
+Give each fact a weight (`must` or `may`). <!-- shape pending: weight --> A fact the piece cannot do without is `must`. A fact that only repeats what a table or code asset already shows is `may`.
 
-Go through the facts and the angle and look for every place where a screenshot, a diagram, a table, a chart or a code block would carry more than a sentence. Propose each as an asset with what it shows, why the reader needs it, where it sits and how to capture or draw it. Steps of a flow are always a list or a table asset. Propose actively, since the author prunes what they do not want.
+While you read the sources, note every place where two sources disagree and every question the sources leave open that the piece would need answered, such as whether a cheaper product tier can use a feature the docs describe only for the top one. Put each one to the author as a question before approval. Their answer becomes an author fact, or the claim leaves the brief. None of them goes into the draft as a gap or a guess.
 
-## 6. Outline
+## 6. Assets
 
-Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Show the outline and adjust it with the author.
+Look for every place where a screenshot, a diagram, a table, a list, a chart or a code block would carry more than a sentence. Propose each as an asset with what it shows, why the reader needs it, where it sits and how to capture or draw it. Propose actively, since the author prunes what they do not want.
 
-## 7. Validate, render, approve
+Steps of a flow are always a list or a table asset. Steps are actions the reader performs one after another, each depending on the one before. The settings of one command or one screen (its flags, fields or options) are not steps, so they go in a table or in the prose of the sentence that names the command.
 
-Run these two and show the author the full render.
+## 7. Fact budget
+
+Count the `must` facts and divide the maximum length by that count. Then read the corpus median sentence length (p50) from `pv voice metrics`. A fact lands in this author's voice when it has room for its relation to its neighbors and for the author's own material around it, which takes about two median sentences. When the words per `must` fact fall below twice the p50, show the author both numbers in one line, such as "28 must facts in 500 words is 18 words each while your median sentence alone runs 24". Ask them to cut facts, raise the length or mark facts `may` until the number clears it, or to accept the risk in their own words.
+
+## 8. Conflicts with the author's flags
+
+For every `must` fact that a sentence of the draft will carry, read the flags and pairs in the voice store (`flags.jsonl` and `pairs.jsonl` in the directory `pv voice path` prints). Look for a flag or pair whose rejected text says the same kind of thing the fact needs said, such as a flag on a licensing sentence with the comment "why saying this?". Then make a work directory with `mktemp -d -t plainvoice-brief.XXXXXX`, write the claims to a file there with a `.claims` extension, one claim per paragraph with a blank line between. Run `pv check <file>` on it and read the rule patterns (`V-RULE`) and the word and personification findings. Leave the rhythm findings (codes starting with `R-`) aside, since the claims are a list.
+
+Show the author each conflict as the fact beside the flag text and the author's comment. Ask whether to drop the fact, mark it `may`, move it into an asset or keep it with a reason. Do this before approval.
+
+## 9. Outline
+
+Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. Show the outline and adjust it with the author.
+
+## 10. Validate, render, approve
 
 ```
 pv brief validate --piece <slug>
 pv brief render --piece <slug>
 ```
 
-Fix every problem `pv brief validate` reports and run it again until it passes. Then ask the author whether they approve the brief, in their own words. When they give that approval, copy their words exactly into this command.
+Fix every problem `pv brief validate` reports and run it again until it passes. Show the author the full render, then in a few lines the count of author items from step 2 (with the warning when there are fewer than three), the fact budget from step 7, any conflict from step 8 still standing and any question from step 5 still open. A brief with an open question from step 5 is not ready for approval, so settle those first.
+
+Then ask the author whether they approve the brief, in their own words of at least three different words. When they give that approval, copy their words exactly into this command.
 
 ```
 pv brief approve --piece <slug> --quote "<the author's words>"
 ```
 
-Show its output verbatim and tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
+The command records an author decision, so Claude Code asks the author to confirm it. In a session that skips permission prompts, the hook refuses it, so ask the author to run the command themselves with the `!` prefix. Show its output verbatim and tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
+
+## Without the author present
+
+When you prepare a brief and the author is not in the conversation (another agent asked for it, or the run is headless), you hold no author material. Mark everything you derived as derived with the passage it came from, record neither an author fact nor a stance item, run steps 5 to 9 and stop before step 10's approval. <!-- shape pending: origin derived and from. Until pv accepts derived, pv brief validate reports each derived requirement as an error, which is expected here and goes into the report. --> Report the brief path, what you derived and the questions the author must answer, beginning with the material of step 2.

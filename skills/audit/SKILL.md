@@ -19,7 +19,7 @@ If the argument is a slug, `pv piece list` gives its draft path. If it is a path
 pv piece find <path>
 ```
 
-When a piece owns the file, use its slug and draft path and go to the Procedure section.
+When a piece owns the file, use its slug and draft path. Run `pv brief validate --piece <slug>` and show the author its line that starts with `approval`, which is the approval state of the brief, before any instrument runs. <!-- shape pending: pv brief show --piece <slug> --> The audit runs on a brief in any state. The gate shows an unapproved one as a FAIL. Then go to the Procedure section.
 
 When no piece owns it, the fact and requirements readers have no brief to read against, so you build a short brief first.
 
@@ -27,7 +27,7 @@ When no piece owns it, the fact and requirements readers have no brief to read a
 2. Read the draft and draft the whole short brief from it in one message to the author. It holds the audience (who, what they know, what they use today, what they want, what would make them act, what would insult them, who it is not for), the goal, the call to action, the publication, the requirements you can read from the text and every claim the draft makes as a numbered fact with the source the draft names for it. Mark each fact you could not source and each one that reads as the author's own experience.
 3. Ask the author to correct the whole proposal in one reply, saying what is wrong or missing, which facts they lived (in their own words, which become the quote) and where the others come from.
 4. Open each source the author names and record the quoted line. A claim nobody can source goes in with `"verified": false` and you tell the author which claims those are.
-5. Write `${CLAUDE_PROJECT_DIR}/.plainvoice/pieces/<slug>/brief.json` in the format given in `${CLAUDE_PLUGIN_ROOT}/skills/brief/brief-format.md`, listing each asset the draft already holds as an asset entry. Run `pv brief validate --piece <slug>` until it passes.
+5. Write the brief to the path `pv brief path --piece <slug>` prints, in the format given in `${CLAUDE_PLUGIN_ROOT}/skills/brief/brief-format.md`, listing each asset the draft already holds as an asset entry. Run `pv brief validate --piece <slug>` until it passes.
 6. Run `pv brief render --piece <slug>` and show the render. When the author approves in words, run `pv brief approve --piece <slug> --quote "<their words>"`. The audit runs without the approval, which only the gate requires, so the gate shows that condition as FAIL until they give it.
 
 ## Procedure
@@ -106,12 +106,14 @@ pv gate --draft <draft>
 
 Show both outputs to the author verbatim, each in its own fenced block, with nothing trimmed.
 
+`pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. `pv waive` takes the id in that form. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
+
 ## 2. Report
 
 When you are running this skill directly, report in this order and add no verdict of your own.
 
 1. The draft path and the four reader count lines as the readers returned them.
-2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran.
-3. The `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them.
+2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it with `pv waive external:status --quote "<the author's words>"`.
+3. The `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and that the author may waive any one in their own words with `pv waive <id> --quote "<the author's words>"`, using an id as the output prints it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Then ask the author to read the piece themselves from top to bottom and to tell you any line that reads wrong to them. Each one goes straight to the teach skill.

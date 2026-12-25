@@ -13,7 +13,7 @@ The prompt gives you a pack path, a draft path and the output path for your arti
 
 ## Units
 
-Your map covers every unit in the pack's unit list whose kind is `sentence`, `list-item`, `table-row` or `caption`, with the unit number as `unit` and the `text_sha` copied exactly from the list. For each unit record the fact ids that support it and one class.
+Your map covers every unit in the pack's unit list whose kind is `sentence`, `list-item`, `table-cell` or `caption`, with the unit number as `unit` and the `text_sha` copied exactly from the list. For each unit record the fact ids that support it and one class.
 
 - `supported` means the unit states a fact from the sheet, in wording no stronger than the claim.
 - `connective` is only for a clause-length bridge that could not be joined to a neighbor. It carries the reason in a `why` string. A full sentence that only links two others is `filler`.
@@ -79,7 +79,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
 }
 ```
 
-Every sentence, list-item, table-row and caption unit appears once in `map`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every sentence, list-item, table-cell and caption unit appears once in `map`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
 
 ## What you return
 

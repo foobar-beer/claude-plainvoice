@@ -19,9 +19,11 @@ Raise a finding with code `REQ-UNMET` and severity `block` for every requirement
 
 ## Assets
 
-For every asset in the pack, find the line that references it. The writer places a reference as an HTML comment holding the asset id (`<!-- A1 -->`) on the line above a markdown image, table, list or code block. Record that line in `referenced_at`, or `null` when the asset is missing. Set `file_exists` from `test -e <path>` for an image or chart with a path. For a table, list or code block that lives in the draft itself it is `true`. `pv` recomputes `file_exists` on ingest, so a wrong guess costs nothing, but give your best reading.
+For every asset in the pack, find the line that references it. The writer places a reference as an HTML comment holding the asset id (`<!-- A1 -->`) on the line above a markdown image, table, list or code block. Record that line in `referenced_at`, or `null` when the asset is missing. Set `file_exists` from `test -e <path>` for an image or chart with a path. For a table, list or code block that lives in the draft itself it is `true`. `pv audit ingest` recomputes both `referenced_at` and `file_exists` by the convention in the pack and stores its own values, so give your best reading and spend your attention on the requirements.
 
 Raise a finding with code `REQ-ASSET` and severity `block` for every asset with no reference.
+
+Length is pv's to check, so it never becomes a finding of yours. The gate compares pv's own word count with the brief's length.
 
 ## Avoid list and audience
 

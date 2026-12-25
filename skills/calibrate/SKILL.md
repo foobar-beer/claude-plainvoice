@@ -21,14 +21,14 @@ pv voice path
 
 When a voice exists there, run `pv voice show`, tell the author in a few lines what it holds (corpus files, pairs, flags, rules) and ask whether to extend it.
 
-When none exists, ask where it should live. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
+When none exists, ask where it should live and what to call it. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. The name is required and is usually the author's name or a short label for the voice. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
 
 ```
-pv voice init
-pv voice init --project
+pv voice init --name "<name>"
+pv voice init --project --name "<name>"
 ```
 
-The first creates a personal voice and the second a project voice.
+The first creates a personal voice and the second a project voice. The summary and the registers stay empty at this point, because step 3 writes them from the measured corpus and the author's answers.
 
 ## 2. Intake of the author's own text
 
@@ -50,11 +50,23 @@ To add a pasted sample, make a work directory with `mktemp -d -t plainvoice-cal.
 pv corpus add <file> --provenance own-hand --register <register> --note "<what it is, in the author's words>"
 ```
 
-Use `--provenance own-rewrite` for text the author rewrote from their own earlier draft without a model. When a directory of source material exists (own-hand files, machine and own pairs, flag files), offer to import it whole.
+Use `--provenance own-rewrite` for text the author rewrote from their own earlier draft without a model. The register is a short name for the kind of writing, such as `blog`, `email` or `reference`. The same name always means the same kind.
 
-```
-pv voice import-source <dir>
-```
+When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it. Each own side of a pair is stored once, as the pair. It never goes into the corpus as well. A reader shown the same text as a pair and again as a corpus passage counts it twice and leans on it. `pv voice import-source` adds the own side of every pair to the corpus as well, so import the pairs yourself and give the command a copy of the directory without them.
+
+1. Copy everything in the directory except `pairs/` into `WORK/import`, then run the import with the register of the own-hand files.
+
+   ```
+   pv voice import-source WORK/import --register <register>
+   ```
+
+2. For each pair, store the machine side and the own side as one pair, with the reason the author gave when there is one.
+
+   ```
+   pv teach add --text "$(cat <dir>/pairs/<name>.machine.md)" --rewrite "$(cat <dir>/pairs/<name>.own.md)" --comment "<the author's reason>" --source import:pairs/<name> --fidelity verbatim
+   ```
+
+3. Run `pv voice show` and check that the corpus count matches the own-hand files you imported. When an earlier import already put a `pair-<name>.own.md` file in the corpus, tell the author, since `pv` has no command that removes a corpus file and taking it out means editing the corpus index of the store by hand.
 
 ## 3. Measure
 
@@ -62,7 +74,14 @@ pv voice import-source <dir>
 pv voice metrics
 ```
 
-Read the numbers back as plain observations, each with a quoted corpus line that shows it, such as "your median sentence runs 31 words, for example ...". Cover sentence length, short share, parentheticals, spaced hyphens, questions, the joiners you lean on, first person and comma before "and". Then ask which observations are really the author and which are an accident of that text. Write the author's answers into `voice.json` as part of `summary` and `registers`, in their words, with the Edit tool, then run `pv voice validate`.
+Read the numbers back as plain observations, each with a quoted corpus line that shows it, such as "your median sentence runs 31 words, for example ...". Cover sentence length, short share, parentheticals, spaced hyphens, questions, the joiners you lean on, first person and comma before "and". Then ask which observations are really the author and which are an accident of that text.
+
+The writer and the voice reader both read the summary and the registers first, so this step always writes them, even when the author's answers are short. Edit `<voice>/voice.json` with the Edit tool.
+
+- `summary` holds a few sentences in the author's words on how they write, built from the observations they confirmed.
+- `registers` maps every register name the corpus files use or a brief will name to one line saying who speaks and to whom, such as `"blog": "first person, to other home mechanics, story first and the fix after"`. A register with no line leaves the voice reader nothing to compare a draft's register with.
+
+Then run `pv voice validate` and `pv voice show`. Show the author the summary and register lines `pv voice show` prints.
 
 With fewer than 60 corpus sentences the metrics are labeled low-confidence, which you tell the author when it applies.
 
