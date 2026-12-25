@@ -233,6 +233,13 @@ class Packs(unittest.TestCase):
         self.assertIn("## Length", text)
         self.assertIn("The brief asks for 80 to 600 words. pv counts %d words in the draft" % words, text)
 
+    def test_requirements_pack_states_the_asset_convention(self):
+        text = self.reader("requirements")
+        self.assertIn("## How an asset is referenced", text)
+        self.assertIn("`referenced_at` is the line of the reference pv finds by this convention.", text)
+        self.assertIn("Mark every asset with an HTML comment holding its id", text)
+        self.assertIn("A fence closes and holds at least one line that is not blank.", text)
+
     def test_piece_required_for_brief_packs(self):
         for for_ in ("facts", "requirements", "cold"):
             r = run_pv("pack", "reader", "--draft", self.k.draft, "--for", for_, env=self.k.env, cwd=self.k.root)

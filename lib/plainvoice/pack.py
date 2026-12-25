@@ -247,8 +247,10 @@ def asset_convention(brief):
            "- A screenshot, or any asset with a `path`, is a file. The path is relative to the project and stays "
            "inside it. It names a regular file that is not empty. Its image line links that path.",
            "- A table, list, code, chart or diagram asset with no `path` lives in the draft. The first line after "
-           "the comment that is not blank starts the block (a table row, a list item, a fence, or an image for a "
-           "chart or diagram)."]
+           "the comment that is not blank starts the block. A table has a header row and at least one data row. "
+           "A list has an item with text. A fence closes and holds at least one line that is not blank. A chart "
+           "or diagram image links a file relative to the draft that stays inside the project and is not "
+           "empty."]
     if assets:
         out += ["", "Assets in this brief: %s." % ", ".join("%s (%s%s)" % (
             a["id"], a.get("kind"), ", file %s" % a["path"] if (a.get("path") or "").strip() else ", in the draft")
@@ -331,6 +333,8 @@ def _requirements_pack(ctx, name, brief, piece):
            "Check the draft against every requirement, asset, avoid entry and audience insult below, reading "
            "each requirement literally.", ""]
     out += [_shift(PC.render_brief(brief, piece.slug, parts=parts, with_approval=False), 1)]
+    out += ["", "## How an asset is referenced", "",
+            "`referenced_at` is the line of the reference pv finds by this convention."] + [""] + asset_convention(brief)
     rng = PC._word_range(brief)
     words = ctx.draft.doc.word_count()
     out += ["", "## Length", "", "The brief asks for %s. pv counts %s in the draft (%s)." % (
