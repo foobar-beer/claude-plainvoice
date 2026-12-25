@@ -22,7 +22,7 @@ from pathlib import Path
 from . import check as C
 from . import evalx, metrics as M
 from .segment import segment
-from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, resolve_path
+from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
 
 EXTENSIONS = ("piece", "pack", "external")
 REGISTRARS = []
@@ -249,6 +249,14 @@ def reg_corpus(sub):
     a.add_argument("--date")
     a.add_argument("--unconfirmed", action="store_true", help="record it without counting it yet")
     a.set_defaults(func=cmd_corpus_add)
+    a = cs.add_parser("list", help="list the corpus files")
+    _voice_opt(a)
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_corpus_list)
+    a = cs.add_parser("remove", help="take a file out of the corpus (it moves to corpus/removed/)")
+    _voice_opt(a)
+    a.add_argument("file", help="the corpus file name, as pv corpus list shows it")
+    a.set_defaults(func=cmd_corpus_remove)
 
 
 def cmd_corpus_add(args):
@@ -256,6 +264,37 @@ def cmd_corpus_add(args):
     name, added = s.corpus_add(args.file, args.provenance, args.register, args.note, args.date,
                                not args.unconfirmed)
     out(("added corpus/%s" if added else "already in the corpus as %s") % name)
+    return 0
+
+
+def cmd_corpus_list(args):
+    s = store_for(args)
+    s._require()
+    idx = s.index()
+    if args.json:
+        out(json.dumps({"schema": "plainvoice.corpus.v1", "files": idx}, indent=2, ensure_ascii=False))
+        return 0
+    for e in idx:
+        p = s.corpus_dir / e["file"]
+        words = segment(read_utf8(p)).word_count() if p.is_file() else 0
+        tags = [e.get("provenance", "?"), e.get("register", "?"), "%d words" % words]
+        if not e.get("confirmed"):
+            tags.append("unconfirmed")
+        if e.get("from_pair"):
+            tags.append("own side of pair %s" % e["from_pair"])
+        out("%s  %s" % (e["file"], ", ".join(tags)))
+    n_pair = sum(1 for e in idx if e.get("from_pair"))
+    out("%d files, %d of them the own side of a pair" % (len(idx), n_pair))
+    return 0
+
+
+def cmd_corpus_remove(args):
+    s = store_for(args)
+    moved = s.corpus_remove(args.file)
+    if moved:
+        out("removed %s from the corpus; the file is kept at %s" % (args.file, moved))
+    else:
+        out("removed %s from the corpus index; there was no file to keep" % args.file)
     return 0
 
 
@@ -523,7 +562,7 @@ def reg_check(sub):
     a.add_argument("--json", action="store_true")
     _voice_opt(a)
     a.add_argument("--no-voice", action="store_true",
-                   help="check with the floor and the detectors at their shipped dials and no voice rules")
+                   help="check with the floor and the detectors at their shipped dials, leaving out the voice")
     a.add_argument("--only", metavar="CODES", help="comma-separated codes or prefixes such as R- or L-*")
     a.add_argument("--lines", metavar="A-B")
     a.add_argument("--explain", metavar="CODE", nargs="?", const="all",

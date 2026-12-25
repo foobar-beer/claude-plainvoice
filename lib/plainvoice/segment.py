@@ -1,16 +1,37 @@
 """Markdown-aware segmentation into units and sentences.
 
-The segmenter keeps three views of the source. All three have the same
-length, so an offset in one is the same offset in the others.
+Before anything else the text is normalized for matching. Every offset
+maps back to the file through Doc.to_orig, so an excerpt is always a literal
+piece of the file:
 
-source  the text as read
+- A run of more than MAX_SPACE_RUN whitespace characters inside a line reads
+  as one space. At the start of a line it keeps its first MAX_SPACE_RUN
+  characters, which is still deep enough to be an indent. No pattern can
+  spend more than that on a run of blanks.
+- Zero-width characters that join or hyphenate inside a word (soft hyphen,
+  word joiner, zero-width joiner and non-joiner, byte order mark) are
+  dropped, so 'seam<SHY>less' reads as one word. A zero-width space marks a
+  word break (UAX #29), so it reads as a space.
+
+The segmenter then keeps four views of the normalized text. All four have the
+same length, so an offset in one is the same offset in the others.
+
+source  the normalized text
 struct  block markers (heading hashes, list bullets, quote markers, table
         edge pipes) and skipped regions blanked to spaces, inline markup kept
-masked  struct with comments and inline markup blanked, code spans and URLs
+floor   struct with comments and inline markup blanked, code spans and URLs
         replaced by placeholder characters
+masked  floor with every token longer than MAX_TOKEN replaced by the code
+        placeholder. The punctuation around such a token stays, so a period
+        after it still ends a sentence. A run of CJK characters is never one
+        token, since each character counts as a word.
 
-Detectors read masked, so nothing can fire inside code or a URL. Unit text
-comes from struct, so it stays a literal piece of the draft.
+The floor rules read floor, so a long token hides nothing from them. Every
+other detector reads masked, so nothing can fire inside code, a URL or a
+pasted blob. No prose pattern ever meets a token longer than MAX_TOKEN.
+Unit text comes from struct, so it stays a literal piece of the draft (with
+the normalization above). A unit longer than MAX_UNIT is too long to read as
+prose; the detectors leave it to the floor and report it once (U-TOOLONG).
 """
 
 import bisect
@@ -20,6 +41,27 @@ from dataclasses import dataclass, field
 CODE_CH = "\ue000"
 URL_CH = "\ue001"
 PLACEHOLDERS = CODE_CH + URL_CH
+
+# Normalization for matching (see the module docstring).
+MAX_SPACE_RUN = 200
+_INLINE_SPACE = " \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\x0b\x0c"
+_JOINERS = "\u00ad\u200c\u200d\u2060\ufeff"
+RE_NORMALIZE = re.compile("(?<![" + _INLINE_SPACE + "])[" + _INLINE_SPACE + "]{%d,}|[" % (MAX_SPACE_RUN + 1)
+                          + _JOINERS + "]+|\u200b")
+# Han, kana, bopomofo, Hangul, CJK punctuation and fullwidth forms. Each character is a word.
+CJK = ("\u2e80-\u2fdf\u3001-\u303f\u3040-\u30ff\u3100-\u312f\u3130-\u318f\u31a0-\u31ff"
+       "\u3200-\u32ff\u3300-\u33ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7af"
+       "\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U0003134f")
+# A token is a run of characters other than spaces, placeholders and CJK.
+MAX_TOKEN = 200
+_TOKEN_CH = "[^\\s" + PLACEHOLDERS + CJK + "]"
+RE_LONG_RUN = re.compile("(?<!" + _TOKEN_CH + ")" + _TOKEN_CH + "{%d,}" % (MAX_TOKEN + 1))
+TOKEN_OPENERS = "([{<\"'\u201c\u2018"
+TOKEN_CLOSERS = ".,;:!?)]}>\"'\u201d\u2019\u2026"
+# A unit longer than this is not read as prose (see detect.U-TOOLONG).
+MAX_UNIT = 20000
+RE_WORD_PIECE = re.compile("[" + CJK + "]|[^\\s" + CJK + "]+")
+RE_ANY_CJK = re.compile("[" + CJK + "]")
 
 UNIT_KINDS = ("heading", "sentence", "list-item", "table-cell", "caption",
               "blockquote", "code-lead-in")
@@ -46,15 +88,19 @@ RE_HTML_BLOCK_OPEN = re.compile(r"^ {0,3}</?([A-Za-z][\w-]*)(?=[\s/>]|$)")
 # These only abbreviate when a number follows, as in "No. 5" or "p. 12".
 ABBREV_BEFORE_DIGIT = {"no", "nos", "nr", "p", "art", "para", "ex", "v", "ver"}
 
-RE_FENCE_OPEN = re.compile(r"^[ \t]*(?:>[ \t]?)*[ \t]*(`{3,}|~{3,})(.*)$")
+# Whitespace after a quote marker belongs to that marker, so no two runs of [ \t]* sit side by side to
+# backtrack against each other on a long indent.
+RE_FENCE_OPEN = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)$")
+RE_FENCE_CLOSE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*$")
 RE_ATX = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)")
 RE_SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 RE_HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 RE_LIST = re.compile(r"^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+(?:\[[ xX]\][ \t]+)?|[ \t]*$)")
 RE_QUOTE = re.compile(r"^[ \t]{0,3}(?:>[ \t]?)+")
+_SEP_CELL = r":?-+:?[ \t]*"
 RE_TABLE_SEP = re.compile(
-    r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$"
-    r"|^[ \t]*\|[ \t]*:?-+:?[ \t]*\|[ \t]*$")
+    r"^[ \t]*(?:\|[ \t]*)?" + _SEP_CELL + r"(?:\|[ \t]*" + _SEP_CELL + r")+(?:\|[ \t]*)?$"
+    r"|^[ \t]*\|[ \t]*" + _SEP_CELL + r"\|[ \t]*$")
 RE_HTML_LINE = re.compile(r"^[ \t]*(?:</?[A-Za-z][\w:-]*(?:\s[^<>]*)?/?>[ \t]*)+$")
 RE_LINKDEF = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:[ \t]+\S")
 RE_FOOTDEF = re.compile(r"^ {0,3}\[\^[^\]]+\]:[ \t]*")
@@ -64,10 +110,6 @@ RE_CAPTION_LEAD = re.compile(
 RE_EMPH_LINE = re.compile(r"^\s*([*_])[^*_\s].*\1\s*$")
 
 RE_TICKS = re.compile(r"`+")
-# A run of non-space characters longer than this is opaque to prose detectors, like code.
-MAX_TOKEN = 200
-RE_LONG_TOKEN = re.compile(r"(?<!\S)\S{%d,}" % (MAX_TOKEN + 1))
-RE_NOT_CODE = re.compile("[^\ue000]+")
 RE_AUTOLINK = re.compile(r"<(?:https?|ftp|mailto):[^>\s]+>|<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>")
 # Link text and nested brackets are bounded, so an unclosed '[' cannot make the scan quadratic.
 RE_LINK = re.compile(
@@ -84,8 +126,17 @@ RE_HTML_TAG = re.compile(r"</?[A-Za-z][\w:-]*(?:\s[^<>\n]*)?/?>")
 RE_ESCAPE = re.compile(r"\\(?=[!-/:-@\[-`{-~])")
 RE_EMPH = re.compile(r"\*{1,3}(?=\S)|(?<=\S)\*{1,3}|~~(?=\S)|(?<=\S)~~"
                      r"|(?<![\w\\])_{1,3}(?=\S)|(?<=\S)_{1,3}(?![\w])")
-RE_BOUND = re.compile(r"([.?!\u2026]+)([\"')\]]*)(\s+)")
-RE_WORDTOK = re.compile(r"\S+")
+RE_BOUND = re.compile(r"(?<![.?!\u2026])([.?!\u2026]+)([\"')\]]*)(\s+)")
+RE_WS = re.compile(r"\s+")
+RE_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+RE_ATX_TAIL = re.compile(r"(?<![ \t])(?:[ \t]+#+)?[ \t]*$")
+RE_HTML_CLOSE = re.compile(r"</([A-Za-z][\w-]*)\s*>")
+RE_LOWER_DOTTED = re.compile(r"(?:[a-z]\.)+[a-z]")
+RE_ONE_CAP = re.compile(r"[A-Z]")
+RE_CAP_DOT_SPACE = re.compile(r"[A-Z]\.\s")
+RE_CAP_DOT = re.compile(r"[A-Z]\.")
+RE_CODE_WORD = re.compile(r"[\w.+-]+")
+RE_FIND_SEP = r"(?:[ \t]*\n[ \t>]*|[ \t]+)"
 
 
 @dataclass
@@ -134,23 +185,44 @@ class Block:
 
 
 class Doc:
-    """A segmented document. Units are in reading order."""
+    """A segmented document. Units are in reading order.
 
-    def __init__(self, source):
+    Every offset is into the normalized text (source). to_orig and
+    to_orig_end map one back to the text as given (original).
+    """
+
+    def __init__(self, source, original=None, offset_map=None):
         self.source = source
+        self.original = source if original is None else original
+        # (normalized offset, original offset) at each point where the two drift apart.
+        self._map_norm = [p for p, _ in offset_map] if offset_map else [0]
+        self._map_orig = [q for _, q in offset_map] if offset_map else [0]
         self.struct = ""
+        self.floor = ""
         self.masked = ""
         self.units = []
         self.blocks = []
         self.line_starts = []
         self.comments = []      # (start, end) of HTML comments
         self.url_spans = []     # (start, end) of masked URLs
-        self.opaque_spans = []  # (start, end) of tokens longer than MAX_TOKEN, masked as code
         self.front_matter = None
         self.warnings = []      # problems the reader should hear about, such as an unclosed fence
 
     def line_of(self, offset):
         return bisect.bisect_right(self.line_starts, offset)
+
+    @property
+    def normalized(self):
+        return self.source is not self.original and self.source != self.original
+
+    def to_orig(self, i):
+        """The offset in the original text of normalized offset i (a start)."""
+        k = bisect.bisect_right(self._map_norm, i) - 1
+        return self._map_orig[k] + (i - self._map_norm[k])
+
+    def to_orig_end(self, e):
+        """The original offset that ends a span ending at normalized offset e."""
+        return self.to_orig(e - 1) + 1 if e > 0 else 0
 
     def m(self, unit):
         return self.masked[unit.start:unit.end]
@@ -195,12 +267,50 @@ class Doc:
 
 
 def count_words(text):
-    return sum(1 for t in RE_WORDTOK.findall(text)
-               if any(c.isalnum() or c in PLACEHOLDERS for c in t))
+    """Words in text. A CJK character is one word. So is a run of code or URL placeholders."""
+    n = 0
+    for t in RE_WORD_PIECE.findall(text):
+        if len(t) == 1 and RE_ANY_CJK.match(t):
+            n += 1
+        elif any(c.isalnum() or c in PLACEHOLDERS for c in t):
+            n += 1
+    return n
 
 
 def normalize_ws(text):
-    return re.sub(r"\s+", " ", text).strip()
+    return RE_WS.sub(" ", text).strip()
+
+
+def normalize(text):
+    """The text as the detectors match it, with the map back to the original.
+
+    Returns (normalized, offset_map). offset_map lists (normalized offset,
+    original offset) pairs from (0, 0) on, one after every change.
+    """
+    out = []
+    pairs = [(0, 0)]
+    pos = 0
+    npos = 0
+    for m in RE_NORMALIZE.finditer(text):
+        a, b = m.start(), m.end()
+        out.append(text[pos:a])
+        npos += a - pos
+        run = m.group(0)
+        if run == "\u200b":
+            repl = " "
+        elif run[0] in _JOINERS:
+            repl = ""
+        elif a == 0 or text[a - 1] == "\n":
+            repl = run[:MAX_SPACE_RUN]
+        else:
+            repl = " "
+        out.append(repl)
+        npos += len(repl)
+        pos = b
+        if len(repl) != b - a:
+            pairs.append((npos, b))
+    out.append(text[pos:])
+    return "".join(out), pairs
 
 
 def _split_lines(text):
@@ -294,10 +404,10 @@ def _guarded(region, punct_idx, next_idx):
         return True
     if tl in ABBREV_BEFORE_DIGIT and region[next_idx].isdigit():
         return True
-    if re.fullmatch(r"(?:[a-z]\.)+[a-z]", tl):
+    if RE_LOWER_DOTTED.fullmatch(tl):
         return True
-    if re.fullmatch(r"[A-Z]", t):
-        if re.match(r"[A-Z]\.\s", region[next_idx:next_idx + 3]):
+    if RE_ONE_CAP.fullmatch(t):
+        if RE_CAP_DOT_SPACE.match(region, next_idx, next_idx + 3):
             return True
         j = k
         while j > 0 and region[j - 1].isspace():
@@ -305,9 +415,22 @@ def _guarded(region, punct_idx, next_idx):
         if j == k or j == 0:
             return True
         p = region[_word_before(region, j):j].lstrip("(\"'[")
-        if p[:1].isupper() or re.fullmatch(r"[A-Z]\.", p):
+        if p[:1].isupper() or RE_CAP_DOT.fullmatch(p):
             return True
     return False
+
+
+def _ends_sentence(s, a, b):
+    """True when s[a:b] ends with sentence punctuation, perhaps followed by quotes."""
+    k = b
+    while k > a and s[k - 1] in "\"'":
+        k -= 1
+    return k > a and s[k - 1] in ".?!\u2026"
+
+
+def _closes(text, tag):
+    """True when text holds a closing tag for tag."""
+    return any(m.group(1).lower() == tag for m in RE_HTML_CLOSE.finditer(text))
 
 
 def _bracket_pairs(s):
@@ -352,7 +475,7 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
             continue
         if ch == "(":
             close = closing.get(nxt)
-            if close is not None and re.search(r"[.?!\u2026][\"']*$", region[nxt + 1:close]):
+            if close is not None and _ends_sentence(region, nxt + 1, close):
                 # A whole sentence in parentheses stays with the sentence it follows.
                 continue
         cuts.append(p)
@@ -374,9 +497,10 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
     return spans
 
 
-def segment(source):
+def segment(text):
     """Segment markdown text into a Doc."""
-    doc = Doc(source)
+    source, offset_map = normalize(text)
+    doc = Doc(source, text, offset_map)
     lines = _split_lines(source)
     doc.line_starts = [ls for ls, _ in lines]
     struct = list(source)
@@ -411,9 +535,8 @@ def segment(source):
                 code_open[i] = True
         else:
             is_code[i] = True
-            close = re.match(r"^[ \t]*(?:>[ \t]?)*[ \t]*(" + re.escape(fence[0]) + r"{"
-                             + str(len(fence)) + r",})[ \t]*$", text)
-            if close:
+            close = RE_FENCE_CLOSE.match(text)
+            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence):
                 fence = None
                 fence_line = None
             continue
@@ -429,7 +552,7 @@ def segment(source):
     masked = list(struct)
     # HTML comments, only outside code.
     flat = "".join(masked)
-    for m in re.finditer(r"<!--.*?(?:-->|\Z)", flat, re.S):
+    for m in RE_COMMENT.finditer(flat):
         doc.comments.append((m.start(), m.end()))
         _blank(masked, m.start(), m.end())
 
@@ -506,7 +629,7 @@ def segment(source):
         if html_until is not None:
             _blank(masked, ls, le)
             _blank(struct, ls, le)
-            if html_until and re.search(r"</" + re.escape(html_until) + r"\s*>", text, re.I):
+            if html_until and _closes(text, html_until):
                 html_until = None
             prev_blank = False
             continue
@@ -515,7 +638,7 @@ def segment(source):
             tag = hm.group(1).lower()
             skip_line(i, "html")
             if tag in HTML_RAW_TAGS:
-                if not re.search(r"</" + tag + r"\s*>", text, re.I):
+                if not _closes(text, tag):
                     html_until = tag
             else:
                 html_until = ""
@@ -545,7 +668,7 @@ def segment(source):
             close()
             cs = ls + m.end()
             body = "".join(masked[cs:le])
-            tail = re.search(r"(?:[ \t]+#+)?[ \t]*$", body)
+            tail = RE_ATX_TAIL.search(body)
             ce = cs + tail.start() if tail else le
             while cs < ce and masked[cs] in " \t":
                 cs += 1
@@ -621,7 +744,8 @@ def segment(source):
         masked[a:e] = list(seg)
 
     doc.struct = "".join(struct)
-    doc.masked = "".join(masked)
+    doc.floor = "".join(masked)
+    doc.masked = mask_long_tokens(doc.floor)
 
     # Captions and image paragraphs.
     prev_prose = None
@@ -647,7 +771,7 @@ def segment(source):
     lower = set(LOWER_STARTS)
     for _, _, cs, ce in code_spans(source):
         w = source[cs:ce].strip()
-        if re.fullmatch(r"[\w.+-]+", w):
+        if RE_CODE_WORD.fullmatch(w):
             lower.add(w)
     para = 0
     units = []
@@ -763,25 +887,34 @@ def code_spans(text):
     return out
 
 
+def mask_long_tokens(text):
+    """text with every token longer than MAX_TOKEN replaced by the code placeholder.
+
+    The opening and closing punctuation around a token stays as it is, so the
+    comma, colon or period after a pasted hash reads exactly as before.
+    """
+    out = []
+    pos = 0
+    for m in RE_LONG_RUN.finditer(text):
+        a, b = m.start(), m.end()
+        while a < b and text[a] in TOKEN_OPENERS:
+            a += 1
+        while b > a and text[b - 1] in TOKEN_CLOSERS:
+            b -= 1
+        if b - a > MAX_TOKEN:
+            out.append(text[pos:a])
+            out.append(CODE_CH * (b - a))
+            pos = b
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _mask_inline(seg, base, doc):
     seg = _sub_same_len(RE_ESCAPE, seg, lambda m: " ")
     chars = list(seg)
     for a, b, _, _ in code_spans(seg):
         chars[a:b] = CODE_CH * (b - a)
     seg = "".join(chars)
-
-    # A pasted blob or hash longer than MAX_TOKEN reads as code, which keeps every detector linear on it.
-    # The floor still reads the parts outside code (doc.opaque_spans, or doc.url_spans for a long URL),
-    # so a long token cannot hide a dash or an attribution.
-    def opaque(m):
-        t = m.group(0)
-        is_url = RE_URL.match(t.lstrip("(<\"'"), 0) is not None
-        for p in RE_NOT_CODE.finditer(t):
-            (doc.url_spans if is_url else doc.opaque_spans).append((base + m.start() + p.start(),
-                                                                  base + m.start() + p.end()))
-        return CODE_CH * len(t)
-
-    seg = _sub_same_len(RE_LONG_TOKEN, seg, opaque)
 
     def url(m):
         doc.url_spans.append((base + m.start(), base + m.end()))
@@ -800,8 +933,10 @@ def _mask_inline(seg, base, doc):
         t = m.group(0)
         keep = len(t.rstrip(".,;:!?)"))
         # Keep a closing parenthesis that the URL itself opened.
-        while keep < len(t) and t[keep] == ")" and t[:keep].count("(") > t[:keep].count(")"):
+        opened, closed = t.count("(", 0, keep), t.count(")", 0, keep)
+        while keep < len(t) and t[keep] == ")" and opened > closed:
             keep += 1
+            closed += 1
         doc.url_spans.append((base + m.start(), base + m.start() + keep))
         return URL_CH * keep + t[keep:]
 
@@ -826,5 +961,5 @@ def find_span(source, text):
     parts = [re.escape(w) for w in text.split()]
     if not parts:
         return None
-    m = re.search(r"(?:[ \t]*\n[ \t>]*|[ \t]+)".join(parts), source)
+    m = re.search(RE_FIND_SEP.join(parts), source)
     return (m.start(), m.end()) if m else None

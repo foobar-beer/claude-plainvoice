@@ -13,6 +13,12 @@ from .segment import segment
 
 LOW_CONFIDENCE_SENTENCES = 60
 JOINERS = ("and", "so", "but", "because", "which", "that")
+RE_ELLIPSIS = re.compile(r"\.\.\.|\u2026")
+RE_SPACED_HYPHEN = re.compile(r"(?<=\S) - (?=\S)")
+RE_RATHER = re.compile(r"\brather\s+than\b", re.I)
+RE_INSTEAD = re.compile(r"\binstead\s+of\b", re.I)
+RE_NUMBER = re.compile(r"(?<![\w.])\d+(?:[.,]\d+)*(?![\w])")
+RE_COMMA_AND = re.compile(r",\s*and\b", re.I)
 FIRST_PERSON = re.compile(r"(?<![\w'-])(?:I|I'm|I've|I'd|I'll|my|My|me|Me|we|We|our|Our|we're|We're|"
                           r"we've|We've)(?![\w'-])")
 
@@ -111,24 +117,24 @@ def _compute(pairs, short_words):
                     stack -= 1
                     depth_pairs += 1
             counts["paren"] += depth_pairs
-            counts["ell"] += len(re.findall(r"\.\.\.|\u2026", mt))
-            counts["hyph"] += len(re.findall(r"(?<=\S) - (?=\S)", mt))
+            counts["ell"] += len(RE_ELLIPSIS.findall(mt))
+            counts["hyph"] += len(RE_SPACED_HYPHEN.findall(mt))
             if u.text.rstrip("*_)\"' ").endswith("?"):
                 counts["q"] += 1
-            counts["rather"] += len(re.findall(r"\brather\s+than\b", mt, re.I))
-            counts["instead"] += len(re.findall(r"\binstead\s+of\b", mt, re.I))
+            counts["rather"] += len(RE_RATHER.findall(mt))
+            counts["instead"] += len(RE_INSTEAD.findall(mt))
             if FIRST_PERSON.search(mt):
                 counts["fp"] += 1
             toks = [t.lower() for t in RE_TOK.findall(mt)]
             for j in JOINERS:
                 joiners[j] += toks.count(j)
-            counts["num"] += len(re.findall(r"(?<![\w.])\d+(?:[.,]\d+)*(?![\w])", mt))
+            counts["num"] += len(RE_NUMBER.findall(mt))
             counts["spelled"] += sum(1 for t in toks if t in lex.number_words
                                      or (("-" in t) and all(p in lex.number_words or p == "one"
                                                             for p in t.split("-"))))
             counts["overt"] += overt_relatives(mt)
             counts["zero"] += len(zero_relatives(mt))
-            counts["comma_and"] += len(re.findall(r",\s*and\b", mt, re.I))
+            counts["comma_and"] += len(RE_COMMA_AND.findall(mt))
         para_counts.extend(per_para.values())
     n = len(lens)
     words = sum(lens)

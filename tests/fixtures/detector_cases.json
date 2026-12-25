@@ -3,17 +3,17 @@
   "cases": {
     "F-DASH": {
       "pos": [
-        "The fix was small \u2014 one line in the parser.",
-        "We ran it from 2019\u20132024 without a break in service.",
-        "# Release notes \u2014 March",
-        "- One item \u2013 with an en dash",
-        "---\ntitle: Notes \u2014 March\n---\n\nPlain text here for the body."
+        "The fix was small — one line in the parser.",
+        "We ran it from 2019–2024 without a break in service.",
+        "# Release notes — March",
+        "- One item – with an en dash",
+        "---\ntitle: Notes — March\n---\n\nPlain text here for the body."
       ],
       "neg": [
         "The fix was small - one line in the parser.",
-        "Use `a \u2014 b` inside code spans only.",
-        "```\nx \u2014 y\n```",
-        "> Quoted \u2014 someone else said it.",
+        "Use `a — b` inside code spans only.",
+        "```\nx — y\n```",
+        "> Quoted — someone else said it.",
         "The range is 2019 to 2024 and it was quiet."
       ]
     },
@@ -275,7 +275,7 @@
         "Forget the architecture diagrams, because the real system lives in the cron jobs.",
         "It would be wrong to treat the outage as bad luck when it was a design choice.",
         "The migration was less about speed and more about getting rid of a vendor.",
-        "They\u2019re not bugs, they are decisions somebody made under pressure.",
+        "They’re not bugs, they are decisions somebody made under pressure.",
         "The hardware was never the problem; the deployment script was."
       ],
       "neg": [
@@ -503,15 +503,15 @@
     },
     "L-EMOJI": {
       "pos": [
-        "- \u2705 Tests pass",
-        "# Release notes \ud83d\ude80",
-        "\ud83d\udd25 Hot path is faster now."
+        "- ✅ Tests pass",
+        "# Release notes 🚀",
+        "🔥 Hot path is faster now."
       ],
       "neg": [
         "- Tests pass",
         "# Release notes",
         "The tests pass and the team is pleased.",
-        "- Use `\u2705` in code"
+        "- Use `✅` in code"
       ]
     },
     "L-TRIAD": {
@@ -672,6 +672,20 @@
         "So we moved the cron job to the morning shift.",
         "But the patch from March still applies cleanly.",
         "And that build took nine minutes, which is twice what it took in January."
+      ]
+    },
+    "U-TOOLONG": {
+      "pos": [
+        "{HUGE}",
+        "{L} {HUGE}",
+        "- {HUGE}",
+        "| {HUGE} |\n|---|\n| cell |"
+      ],
+      "neg": [
+        "{BIG}",
+        "{FILL} {FILL} {FILL}",
+        "```\n{HUGE}\n```",
+        "> {HUGE}"
       ]
     }
   }

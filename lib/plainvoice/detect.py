@@ -5,12 +5,22 @@ and tuned for recall. When a hit is uncertain it is emitted as a candidate,
 which an independent reader then accepts or rejects one by one. A detector
 never stays quiet just to avoid a false alarm.
 
-Detectors read the masked view of a segmented Doc, so code, inline code and
-URLs never match. Quoted blocks are skipped because they hold someone else's
-words.
+Detectors read the masked view of a segmented Doc, so code, inline code,
+URLs and tokens longer than segment.MAX_TOKEN never match. The floor rules
+(the F- codes) read the floor view instead, in which a long token is plain
+text, so nothing can hide a dash or an attribution from them. Quoted blocks
+are skipped because they hold someone else's words.
+
+Two bounds hold whatever a pattern does. The segmenter collapses every run
+of more than segment.MAX_SPACE_RUN blanks inside a line (see segment). A
+unit longer than segment.MAX_UNIT characters is not read by any prose
+detector. It gets one U-TOOLONG finding and the floor rules still scan it.
+Every pattern in this module and in the lexicon is also run against a battery
+of repeated inputs by the test suite, which fails on any that is not linear.
 """
 
 import bisect
+import copy
 import json
 import re
 import statistics
@@ -18,9 +28,20 @@ from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from pathlib import Path
 
-from .segment import PLACEHOLDERS
+from .segment import CJK, MAX_UNIT, PLACEHOLDERS
 from .segment import _sentence_spans as seg_sentence_spans
 from .segment import count_words as seg_count_words
+
+# Small patterns the detectors share. Every pattern lives at module level, where the regex audit in the
+# test suite finds it.
+RE_BY_END = re.compile(r"\bby\s+$")
+RE_RATHER = re.compile(r"\brather\s+than\b", re.I)
+RE_INSTEAD = re.compile(r"\binstead\s+of\b", re.I)
+RE_NONSPACE = re.compile(r"\S")
+RE_DIGIT = re.compile(r"\d")
+RE_CVC_END = re.compile(r"[^aeiou][aeiou][bdgmnpt]$")
+RE_TEMPER_COMPOUND = re.compile(r"-(?:tempered|minded|hearted|natured|spirited|willed)$")
+RE_VERB_TRIAD = re.compile(r"^(?P<a>[^,;:]+?),\s+(?P<b>[^,;:]+?),?\s+(?:and|or)\s+(?P<c>[^,;:]+)$")
 
 SEVERITIES = ("block", "warn", "candidate")
 # Below this many corpus sentences a measured voice rate is too thin to judge against.
@@ -32,7 +53,8 @@ OVERRIDE_SEVERITIES = ("block", "warn", "candidate", "off")
 LOCKED_BLOCK = ("F-DASH", "F-ATTR")
 DEFAULTS_DIR = Path(__file__).resolve().parents[2] / "defaults"
 
-RE_TOK = re.compile(r"[^\W_](?:[\w'-]*[^\W_])?")
+# A word, or a single CJK character, which counts as a word of its own.
+RE_TOK = re.compile("[" + CJK + "]|[^\\W_" + CJK + "](?:(?:[^\\W" + CJK + "]|['-])*[^\\W_" + CJK + "])?")
 DASHES = "\u2012\u2013\u2014\u2015\u2e3a\u2e3b\ufe58\ufe31\ufe32"
 RE_DASH = re.compile("[" + DASHES + "]")
 
@@ -248,17 +270,18 @@ class Lexicon:
         sp = sorted(data.get("signposts", []), key=len, reverse=True)
         self.signpost = re.compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
                                    + r")(?![\w'-])", re.I)
-        self.animate = re.compile(r"(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
+        # Every entry opens with a letter. The lookahead turns every other position away at once.
+        self.animate = re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
                                   + r")(?![\w'-])", re.I)
         base = "|".join(data.get("animate_after_aux", []))
         self.animate_aux = re.compile(
-            r"(?<![\w'\ue000\ue001-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
+            r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
             r"cannot|could|couldn't|should|shouldn't|may|might|must|never|always|really|actually|"
             r"still|also|just|to)\s+(?:not\s+|really\s+|actually\s+|even\s+|truly\s+)*(" + base
             + r")(?![\w'-])", re.I)
         self.persons = set(data.get("person_nouns", []))
         self.abstractions = set(data.get("abstractions", []))
-        self.verdicts = [re.compile(r"(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
+        self.verdicts = [re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
                          for v in data.get("verdicts", [])]
         self.number_words = set(data.get("number_words", []))
         spell = data.get("spelling", {})
@@ -280,7 +303,7 @@ def is_person(word, persons, before=""):
     for cand in (w, w[:-1] if w.endswith("s") else w, w[:-2] if w.endswith("es") else w):
         if cand in persons:
             return True
-    if word[:1].isupper() and re.search(r"\bby\s+$", before):
+    if word[:1].isupper() and RE_BY_END.search(before):
         return True
     return False
 
@@ -367,8 +390,45 @@ def metric_sentences(doc):
     return out
 
 
+# The required literal of each pattern the prose detectors scan (see Ctx.scan).
+_LITERALS = {}
+_KEEP = []  # holds every pattern in _LITERALS alive, so its id is never reused
+
+
+def literal_of(regex):
+    # The cache is keyed by id, because hashing a compiled pattern rehashes its source every time.
+    lit = _LITERALS.get(id(regex))
+    if lit is None:
+        lit = _LITERALS[id(regex)] = (required_literal(regex.pattern), regex)[0]
+        _KEEP.append(regex)
+    return lit
+
+
+def prose_view(doc):
+    """doc as the prose detectors see it, without units longer than MAX_UNIT.
+
+    A block holding such a unit becomes a break, so it also ends a run of
+    short sentences. The doc itself is returned when nothing is that long.
+    """
+    if not any(u.end - u.start > MAX_UNIT for u in doc.units):
+        return doc
+    view = copy.copy(doc)
+    view.units = [u for u in doc.units if u.end - u.start <= MAX_UNIT]
+    blocks = []
+    for b in doc.blocks:
+        if any(u.end - u.start > MAX_UNIT for u in b.units):
+            b = dc_replace(b, kind="break", units=[])
+        blocks.append(b)
+    view.blocks = blocks
+    return view
+
+
 class Ctx:
     """Everything a detector needs: the doc, merged dials, lexicon, rules and voice data.
+
+    doc is the prose view (see prose_view) and full the whole document. The
+    floor rules read full through funits and fm, every other detector reads
+    doc through units and m.
 
     The habits argument is the profile of the author's own confirmed corpus
     (see voice.Store.habit_profile), or None. With include_quotes the
@@ -377,7 +437,8 @@ class Ctx:
 
     def __init__(self, doc, dials, lexicon=None, rules=(), voice_metrics=None, habits=None,
                  include_quotes=False):
-        self.doc = doc
+        self.full = doc
+        self.doc = prose_view(doc)
         self.dials = dials
         self.lex = lexicon or load_lexicon()
         self.rules = list(rules or [])
@@ -393,10 +454,13 @@ class Ctx:
             if r.get("origin") == "default" and code in self.sev_over:
                 continue
             self.bound.setdefault(code, r)
-        self.units = list(doc.units) if include_quotes else doc.prose_units()
+        self.units = list(self.doc.units) if include_quotes else self.doc.prose_units()
+        self.funits = list(doc.units) if include_quotes else doc.prose_units()
         extra = self.dial("personification", "person_nouns", default=[]) or []
         self.persons = set(self.lex.persons) | {str(x).lower() for x in extra}
         self._m = {}
+        self._fm = {}
+        self._low = {}
         self._tk = {}
 
     def habit_rate(self, code):
@@ -444,6 +508,14 @@ class Ctx:
             t = self._m[key] = self.doc.masked[u.start:u.end].replace("\u2019", "'").replace("\u2018", "'")
         return t
 
+    def fm(self, u):
+        """A unit's floor view. It is masked like m(u), except that long tokens stay plain text."""
+        key = (u.start, u.end)
+        t = self._fm.get(key)
+        if t is None:
+            t = self._fm[key] = self.full.floor[u.start:u.end].replace("\u2019", "'").replace("\u2018", "'")
+        return t
+
     def tk(self, u):
         """The token index of a unit's masked text, built once per unit."""
         key = (u.start, u.end)
@@ -456,9 +528,40 @@ class Ctx:
         r = self.bound.get(code)
         return Hit(code, sev, s, e, message, fix, r["id"] if r else None, whole, key)
 
+    def low(self, u):
+        """A unit's masked text in lowercase, for the literal prefilter in scan."""
+        key = (u.start, u.end)
+        t = self._low.get(key)
+        if t is None:
+            t = self._low[key] = self.m(u).lower()
+        return t
+
+    def scan(self, regex, u):
+        """regex.finditer over a unit's masked text, skipped when a letter run every match needs is absent."""
+        lit = literal_of(regex)
+        if lit and lit not in self.low(u):
+            return ()
+        return regex.finditer(self.m(u))
+
+    def scan_all(self, regexes, u):
+        """(regex, match) for every regex in regexes over one unit, with the same prefilter as scan."""
+        low, mt = self.low(u), self.m(u)
+        for rx in regexes:
+            lit = literal_of(rx)
+            if lit and lit not in low:
+                continue
+            for m in rx.finditer(mt):
+                yield rx, m
+
     def finditer(self, regex, units=None):
         for u in (self.units if units is None else units):
-            for m in regex.finditer(self.m(u)):
+            for m in self.scan(regex, u):
+                yield u, m
+
+    def ffinditer(self, regex):
+        """finditer for the floor rules: every unit, read in the floor view."""
+        for u in self.funits:
+            for m in regex.finditer(self.fm(u)):
                 yield u, m
 
 
@@ -497,14 +600,11 @@ def d_dash(ctx):
     sev = ctx.severity("F-DASH", ctx.dial("floor", "long_dash", default="block"))
     msg = "long dash in prose"
     fix = "use a spaced hyphen, a comma, a parenthesis or two sentences (use 'to' for a range)"
-    for u, m in ctx.finditer(RE_DASH):
+    for u, m in ctx.ffinditer(RE_DASH):
         yield ctx.hit("F-DASH", sev, u.start + m.start(), u.start + m.end(), msg, fix)
-    for a, b in ctx.doc.opaque_spans:
-        for m in RE_DASH.finditer(ctx.doc.source, a, b):
-            yield ctx.hit("F-DASH", sev, m.start(), m.end(), msg + " (inside a long token)", fix)
-    fm = ctx.doc.front_matter
+    fm = ctx.full.front_matter
     if fm:
-        for m in RE_DASH.finditer(ctx.doc.source, fm[0], fm[1]):
+        for m in RE_DASH.finditer(ctx.full.source, fm[0], fm[1]):
             yield ctx.hit("F-DASH", sev, m.start(), m.end(), msg + " (front matter)", fix)
 
 
@@ -517,18 +617,18 @@ def d_attr(ctx):
     msg = "AI attribution"
     fix = "remove it; the text is published under the author's name alone"
     seen = set()
-    regions = [(u.start, u.end, ctx.m(u)) for u in ctx.units]
-    src = ctx.doc.source
-    regions += [(a, b, src[a:b]) for a, b in ctx.doc.comments]
-    regions += [(a, b, src[a:b]) for a, b in ctx.doc.url_spans]
-    regions += [(a, b, src[a:b]) for a, b in ctx.doc.opaque_spans]
-    if ctx.doc.front_matter:
-        a, b = ctx.doc.front_matter
+    regions = [(u.start, u.end, ctx.fm(u)) for u in ctx.funits]
+    full = ctx.full
+    src = full.source
+    regions += [(a, b, src[a:b]) for a, b in full.comments]
+    regions += [(a, b, src[a:b]) for a, b in full.url_spans]
+    if full.front_matter:
+        a, b = full.front_matter
         regions.append((a, b, src[a:b]))
-    for b in ctx.doc.blocks:
+    for b in full.blocks:
         if b.kind in ("html",):
             for ln, cs, _ in b.lines:
-                ls = ctx.doc.line_starts[ln - 1]
+                ls = full.line_starts[ln - 1]
                 le = src.find("\n", ls)
                 le = len(src) if le < 0 else le
                 regions.append((ls, le, src[ls:le]))
@@ -541,6 +641,11 @@ def d_attr(ctx):
                     yield ctx.hit("F-ATTR", sev, key[0], key[1], msg, fix)
 
 
+RE_COMMA_AND = re.compile(r",[ \t\n]*(?=and\b)", re.I)
+RE_AND_NEG = re.compile(r"\band\s+(?:not|no|never|nothing|none|neither|nor|nobody|nowhere)\b", re.I)
+RE_DIGIT_UNDER_TEN = re.compile(r"(?<![\w.,:/#-])[0-9](?![\w.,:/%-]|\.\d)")
+
+
 @detector(("F-COMMA-AND", "floor",
            "A comma directly before the word 'and', in a list or joining two clauses. Severity from "
            "floor.comma_before_and (off by default)."))
@@ -548,8 +653,7 @@ def d_comma_and(ctx):
     sev = ctx.severity("F-COMMA-AND", ctx.dial("floor", "comma_before_and", default="off"))
     if not _sev_ok(sev):
         return
-    rx = re.compile(r",[ \t\n]*(?=and\b)", re.I)
-    for u, m in ctx.finditer(rx):
+    for u, m in ctx.ffinditer(RE_COMMA_AND):
         yield ctx.hit("F-COMMA-AND", sev, u.start + m.start(), u.start + m.end() + 3,
                       "comma before 'and'",
                       "drop the comma, or split the sentence in two")
@@ -562,29 +666,121 @@ def d_and_neg(ctx):
     sev = ctx.severity("F-AND-NEG", ctx.dial("floor", "and_negation", default="off"))
     if not _sev_ok(sev):
         return
-    rx = re.compile(r"\band\s+(?:not|no|never|nothing|none|neither|nor|nobody|nowhere)\b", re.I)
-    for u, m in ctx.finditer(rx):
+    for u, m in ctx.ffinditer(RE_AND_NEG):
         yield ctx.hit("F-AND-NEG", sev, u.start + m.start(), u.start + m.end(),
                       "'and' joined to a negation",
                       "say the positive thing, or make the negation its own plain sentence")
 
 
-RE_DET_START = re.compile(r"^[\s\"'(*_]*(?:the|a|an|my|our|your|his|her|their|its|this|that|one|"
-                          r"another|every|each|here's|here\s+is|what|why|how)\b", re.I)
-RE_LIST_TAIL = re.compile(r"\b(?:following|as\s+follows|these|those|include|includes|including|"
-                          r"namely|such\s+as|example|examples|e\.g|i\.e|steps|options|parts|"
-                          r"things|reasons|ways|kinds|types|rules|ones|two|three|four|five|six|"
-                          r"several|both|list|items|fields|values|flags|commands)\s*$", re.I)
+# A determiner or question word that opens a label, as in 'The fix:' or 'What changed:'. Quotes and markup
+# before it are skipped in Python by _det_start, so the pattern never runs a class over a blank run.
+RE_DET_WORD = re.compile(r"(?:the|a|an|my|our|your|his|her|their|its|this|that|one|"
+                         r"another|every|each|here's|here\s+is|what|why|how)\b", re.I)
+DET_LEAD = " \t\n\r\f\v\"'(*_"
+# Words that introduce a list when they come right before a colon: 'the steps:', 'as follows:'.
+LIST_TAIL_WORDS = {"following", "these", "those", "include", "includes", "including", "namely", "example",
+                   "examples", "e.g", "i.e", "steps", "options", "parts", "things", "reasons", "ways", "kinds",
+                   "types", "rules", "ones", "two", "three", "four", "five", "six", "several", "both", "list",
+                   "items", "fields", "values", "flags", "commands"}
+LIST_TAIL_PAIRS = {("as", "follows"), ("such", "as")}
 
 
 RE_COLON = re.compile(r":(?=[ \t\n]+\S)")
-COLON_WINDOW = 400
+RE_LIST_SEP = re.compile(r"[,;]|(?<!\s)\s+(?:and|or)\s+")
+RE_CHUNK = re.compile(r"\S+")
+LABEL_STRIP = " \t\n*_\"'"
+# How far back from a colon the label and list-tail checks look. A key label is a word or two,
+# and the longest list tail is 'as follows'.
+LABEL_REACH = 64
+TAIL_REACH = 40
 
 
-def _looks_like_list(rest):
-    rest = re.sub(r"[.!?]+\s*$", "", rest)
-    items = [p for p in re.split(r",|;|\s+and\s+|\s+or\s+", rest) if p.strip()]
-    return len(items) >= 3 and all(len(p.split()) <= 4 for p in items)
+def _det_start(mt, a, b):
+    """True when mt[a:b] opens with a determiner (RE_DET_WORD) after any quotes, markup or blanks."""
+    while a < b and (mt[a] in DET_LEAD or mt[a].isspace()):
+        a += 1
+    return RE_DET_WORD.match(mt, a, b) is not None
+
+
+def _word_run_before(mt, end):
+    """The start of the run of word characters and periods that ends at end."""
+    k = end
+    while k > 0 and end - k < TAIL_REACH and (mt[k - 1].isalnum() or mt[k - 1] in "._"):
+        k -= 1
+    return k
+
+
+def _list_tail(mt, end):
+    """True when the words that end at end introduce a list (see LIST_TAIL_WORDS)."""
+    k = _word_run_before(mt, end)
+    run = mt[k:end].lower()
+    # A word starts at the run start or right after a period inside it: 'see.e.g' ends with 'e.g'.
+    cands = [run] + [run[p + 1:] for p in range(len(run)) if run[p] == "."]
+    if any(c in LIST_TAIL_WORDS for c in cands if c):
+        return True
+    if run in ("follows", "as"):
+        g = k
+        while g > 0 and k - g < TAIL_REACH and mt[g - 1].isspace():
+            g -= 1
+        if g < k:
+            prev = mt[_word_run_before(mt, g):g].lower()
+            return (prev.rsplit(".", 1)[-1], run) in LIST_TAIL_PAIRS
+    return False
+
+
+class _ColonIndex:
+    """What F-COLON-DASH needs to know about one unit, found in one pass.
+
+    Every question about a colon (how many words come before it, whether the
+    rest of the unit after it reads as a list) is then answered with a
+    bisect, so a unit with thousands of colons still costs one pass.
+    """
+
+    def __init__(self, mt):
+        self.mt = mt
+        chunks = [(m.start(), m.end()) for m in RE_CHUNK.finditer(mt)]
+        self.cstarts = [a for a, _ in chunks]
+        self.cends = [b for _, b in chunks]
+        lead = 0
+        while lead < len(mt) and mt[lead] in LABEL_STRIP:
+            lead += 1
+        self.lead = lead
+        # The list after a colon ends before trailing whitespace and sentence punctuation.
+        e = len(mt)
+        while e > 0 and mt[e - 1].isspace():
+            e -= 1
+        while e > 0 and mt[e - 1] in ".!?":
+            e -= 1
+        self.rest_end = e
+        seps = [(m.start(), m.end()) for m in RE_LIST_SEP.finditer(mt) if m.end() <= e]
+        self.sstarts = [a for a, _ in seps]
+        n = len(seps)
+        # cnt[j] counts the non-empty items after separator j. ok[j] says whether every one of them
+        # has at most four words.
+        self.cnt = [0] * (n + 1)
+        self.ok = [True] * (n + 1)
+        for j in range(n - 1, -1, -1):
+            a = seps[j][1]
+            b = seps[j + 1][0] if j + 1 < n else e
+            w = self.words(a, b)
+            self.cnt[j] = self.cnt[j + 1] + (1 if w else 0)
+            self.ok[j] = self.ok[j + 1] and w <= 4
+
+    def words(self, a, b):
+        """Whitespace-separated words in mt[a:b], as len(mt[a:b].split()) counts them."""
+        if b <= a:
+            return 0
+        return bisect.bisect_left(self.cstarts, b) - bisect.bisect_right(self.cends, a)
+
+    def looks_like_list(self, r0):
+        """True when the rest of the unit from r0 is a list of three or more short items."""
+        e = self.rest_end
+        if r0 >= e:
+            return False
+        j0 = bisect.bisect_left(self.sstarts, r0)
+        b = self.sstarts[j0] if j0 < len(self.sstarts) else e
+        w0 = self.words(r0, b)
+        return (1 if w0 else 0) + self.cnt[j0] >= 3 and w0 <= 4 and self.ok[j0]
 
 
 @detector(("F-COLON-DASH", "floor",
@@ -596,39 +792,65 @@ def d_colon_dash(ctx):
     sev = ctx.severity("F-COLON-DASH", ctx.dial("floor", "colon_as_dash", default="candidate"))
     if not _sev_ok(sev):
         return
-    for u in ctx.units:
+    for u in ctx.funits:
         if u.kind == "code-lead-in":
             continue
-        mt = ctx.m(u)
+        mt = ctx.fm(u)
+        idx = None
         for m in RE_COLON.finditer(mt):
-            # Each colon reads a bounded window on each side, so many colons in one sentence stay linear.
-            far = m.start() > COLON_WINDOW
-            before = mt[max(0, m.start() - COLON_WINDOW):m.start()]
-            after = mt[m.end():m.end() + COLON_WINDOW]
-            if not before.strip():
+            x = m.start()
+            j = x - 1
+            while j >= 0 and mt[j].isspace():
+                j -= 1
+            if j < 0:
                 continue
-            last = before.rstrip()[-1]
+            last = mt[j]
             if not (last.isalnum() or last in "\"')*_"):
                 continue
-            rest = after.strip()
-            first = rest[0]
+            r0 = m.end()
+            while mt[r0].isspace():
+                r0 += 1
+            first = mt[r0]
             if first in PLACEHOLDERS or first in "\"'`([" or first.isdigit():
                 continue
-            label = before.strip(" \t\n*_\"'")
-            if not far and label.lower() in KEY_LABELS:
+            if idx is None:
+                idx = _ColonIndex(mt)
+            lead = idx.lead
+            # The label is the text before the colon with markup and quotes stripped from both ends.
+            end = x
+            while end > lead and end > x - LABEL_REACH and mt[end - 1] in LABEL_STRIP:
+                end -= 1
+            if end > lead and mt[end - 1] in LABEL_STRIP:
+                nlabel = 99  # a label that long is no label
+            else:
+                nlabel = idx.words(lead, end)
+            if end - lead <= LABEL_REACH and mt[lead:end].lower() in KEY_LABELS:
                 continue
-            nlabel = 99 if far else len(label.split())
-            if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not RE_DET_START.match(label):
+            det = nlabel <= 5 and _det_start(mt, lead, end)
+            if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not det:
                 continue
-            if RE_LIST_TAIL.search(before) or _looks_like_list(rest):
+            if _list_tail(mt, j + 1) or idx.looks_like_list(r0):
                 continue
-            s = u.start + m.start()
+            s = u.start + x
             if first.islower():
                 yield ctx.hit("F-COLON-DASH", sev, s, s + 1, "colon used as a dash before a clause",
                               "use a period, a comma or 'because'; or rewrite as one plain sentence")
-            elif RE_DET_START.match(label) and nlabel <= 5:
+            elif det:
                 yield ctx.hit("F-COLON-DASH", sev, s, s + 1, "colon reveal after a short noun phrase",
                               "say it as a plain sentence, for example 'The fix is to ...'")
+
+
+_BANNED_CACHE = {}
+
+
+def banned_pattern(phrase):
+    """The pattern for one floor.banned_phrases entry, or None for an empty one."""
+    p = str(phrase)
+    if p not in _BANNED_CACHE:
+        words = [re.escape(w) for w in p.split()]
+        _BANNED_CACHE[p] = re.compile(r"(?<![\w'\ue000\ue001-])" + r"\s+".join(words) + r"(?![\w'-])",
+                                      re.I) if words else None
+    return _BANNED_CACHE[p]
 
 
 @detector(("F-BANNED", "floor",
@@ -637,11 +859,10 @@ def d_banned(ctx):
     phrases = ctx.dial("floor", "banned_phrases", default=[]) or []
     sev = ctx.severity("F-BANNED", "block")
     for p in phrases:
-        words = [re.escape(w) for w in str(p).split()]
-        if not words:
+        rx = banned_pattern(p)
+        if rx is None:
             continue
-        rx = re.compile(r"(?<![\w'\ue000\ue001-])" + r"\s+".join(words) + r"(?![\w'-])", re.I)
-        for u, m in ctx.finditer(rx):
+        for u, m in ctx.ffinditer(rx):
             yield ctx.hit("F-BANNED", sev, u.start + m.start(), u.start + m.end(),
                           "banned phrase '%s'" % p, "remove it or say the plain thing it replaces")
 
@@ -655,8 +876,8 @@ def d_spell(ctx):
         return
     table = ctx.lex.uk_to_us if mode == "us" else ctx.lex.us_to_uk
     sev = ctx.severity("F-SPELL", "warn")
-    for u in ctx.units:
-        for t, s, e in tokens(ctx.m(u), u.start):
+    for u in ctx.funits:
+        for t, s, e in tokens(ctx.fm(u), u.start):
             alt = table.get(t.lower())
             if alt:
                 yield ctx.hit("F-SPELL", sev, s, e, "%s spelling '%s'" % ("UK" if mode == "us" else "US", t),
@@ -672,17 +893,39 @@ def d_num(ctx):
     sev = ctx.severity("F-NUM", "warn")
     if mode == "digits":
         nw = ctx.lex.number_words
-        for u in ctx.units:
-            toks = tokens(ctx.m(u), u.start)
+        for u in ctx.funits:
+            toks = tokens(ctx.fm(u), u.start)
             for i, (t, s, e) in enumerate(toks):
                 parts = t.lower().split("-")
                 if all(p in nw or p == "one" for p in parts) and any(p in nw for p in parts) and i > 0:
                     yield ctx.hit("F-NUM", sev, s, e, "spelled-out number '%s'" % t, "use numerals")
     elif mode == "words-under-ten":
-        rx = re.compile(r"(?<![\w.,:/#-])[0-9](?![\w.,:/%-]|\.\d)")
-        for u, m in ctx.finditer(rx):
+        for u, m in ctx.ffinditer(RE_DIGIT_UNDER_TEN):
             yield ctx.hit("F-NUM", sev, u.start + m.start(), u.start + m.end(),
                           "digit under ten", "spell it out")
+
+
+# Units too long to read ---------------------------------------------
+
+@detector(("U-TOOLONG", "unit",
+           "A sentence, list item or cell longer than %d characters, with no sentence break in it. No "
+           "prose detector reads it; the floor rules still do. Warn." % MAX_UNIT))
+def d_toolong(ctx):
+    sev = ctx.severity("U-TOOLONG", "warn")
+    if not _sev_ok(sev):
+        return
+    full = ctx.full
+    for u in ctx.funits:
+        if u.end - u.start > MAX_UNIT:
+            n = full.to_orig_end(u.end) - full.to_orig(u.start)
+            # The finding marks how the unit opens, so its excerpt stays short.
+            e = min(u.end, u.start + 60)
+            while e < u.end and e < u.start + 120 and not full.source[e].isspace():
+                e += 1
+            where = "line %d" % u.line if u.line == u.end_line else "lines %d to %d" % (u.line, u.end_line)
+            yield ctx.hit("U-TOOLONG", sev, u.start, e,
+                          "%d characters without a sentence break (%s) cannot be read as prose" % (n, where),
+                          "break it up, or fence it as code if it is data", whole=True)
 
 
 # Rhythm --------------------------------------------------------------
@@ -993,14 +1236,11 @@ def d_notbut(ctx):
     fix = "say the positive claim once; drop the thing it is not"
     spans = []
     for u in ctx.units:
-        mt = ctx.m(u)
-        for rx in RE_NOTBUT_STRONG:
-            for m in rx.finditer(mt):
-                spans.append((u.start + m.start(), u.start + m.end(), strong, "not X but Y"))
+        for _, m in ctx.scan_all(RE_NOTBUT_STRONG, u):
+            spans.append((u.start + m.start(), u.start + m.end(), strong, "not X but Y"))
         if weak:
-            for rx in RE_NOTBUT_WEAK:
-                for m in rx.finditer(mt):
-                    spans.append((u.start + m.start(), u.start + m.end(), weak, "contrast frame"))
+            for _, m in ctx.scan_all(RE_NOTBUT_WEAK, u):
+                spans.append((u.start + m.start(), u.start + m.end(), weak, "contrast frame"))
     prev = None
     for u, brk in ctx.doc.flow():
         if prev is not None and RE_NEG_ASSERT.search(ctx.m(prev)):
@@ -1050,7 +1290,7 @@ def _density_hits(ctx, code, phrase_rx, dial_key, label):
            "count exceeds contrast.rather_than_per_1000 per 1000 words, or 1.5 times the author's own "
            "corpus rate when that is higher."))
 def d_rather(ctx):
-    yield from _density_hits(ctx, "C-RATHER", re.compile(r"\brather\s+than\b", re.I),
+    yield from _density_hits(ctx, "C-RATHER", RE_RATHER,
                              "rather_than_per_1000", "rather than")
 
 
@@ -1059,7 +1299,7 @@ def d_rather(ctx):
            "count exceeds contrast.instead_of_per_1000 per 1000 words, or 1.5 times the author's own "
            "corpus rate when that is higher."))
 def d_instead(ctx):
-    yield from _density_hits(ctx, "C-INSTEAD", re.compile(r"\binstead\s+of\b", re.I),
+    yield from _density_hits(ctx, "C-INSTEAD", RE_INSTEAD,
                              "instead_of_per_1000", "instead of")
 
 
@@ -1180,7 +1420,7 @@ RE_ADJ_SHAPE = re.compile(r"(?:ed|en|ing|al|ive|ful|ous|ic|able|ible|less|ent|an
 RE_PARTICIPLE = re.compile(r"(?:ed|en|wn|ght|ood|ost|elt|eft)$")
 
 
-RE_PUNCT_AHEAD = re.compile(r"\s*[,;:.!?]")
+RE_PUNCT_AHEAD = re.compile(r"(?<!\s)\s*[,;:.!?]")
 
 
 def _not_a_predicate(tk, vs, ve):
@@ -1240,9 +1480,9 @@ def d_anim(ctx):
         if u.kind == "heading":
             continue
         mt = ctx.m(u)
-        tk = ctx.tk(u)
         found = [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate.finditer(mt)]
         found += [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate_aux.finditer(mt)]
+        tk = ctx.tk(u) if found else None
         for vs, ve, ms in found:
             if ms == vs and _not_a_predicate(tk, vs, ve):
                 continue
@@ -1362,7 +1602,7 @@ def zero_relatives(text, base=0):
     out = []
 
     def clean_gap(a, b):
-        return not re.search(r"[^\s]", text[toks[a].end():toks[b].start()])
+        return not RE_NONSPACE.search(text, toks[a].end(), toks[b].start())
 
     for i, w in enumerate(low):
         if w in ZR_HEADS and i + 1 < len(toks) and clean_gap(i, i + 1):
@@ -1584,7 +1824,7 @@ RE_CLAUSE_PUNCT = re.compile(r"[,;]")
 RE_AND_OR = re.compile(r"\b(?:and|or)\b", re.I)
 RE_END_PUNCT = re.compile(r"[.!?]")
 RE_AND_OR_DET = re.compile(r"\b(?:and|or)\s+(?:a|an|the)\b", re.I)
-RE_COMMA_AHEAD = re.compile(r"[ \t]*,")
+RE_COMMA_AHEAD = re.compile(r"(?<![ \t])[ \t]*,")
 
 
 def _next_at(positions, x):
@@ -1860,8 +2100,9 @@ RE_TRIAD = re.compile(r"(?<![\w'\ue000\ue001-])[\w'-]+(?![\w'-])(?:[ \t]+[\w'-]+
 RE_ANAPHORA = re.compile(r"(?<![\w'\ue000\ue001-])(?P<w>[A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*)?)\s+[^,;.!?]{1,40}?,\s+(?P=w)\s+"
                          r"[^,;.!?]{1,40}?,?\s+(?:(?:and|or)\s+)?(?P=w)\b", re.I)
 ANAPHORA_SKIP = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "is"}
-RE_TAIL = re.compile(r"[.!?\s\"')*_]+$")
-RE_LIST_SPLIT = re.compile(r",|\s+(?:and|or)\s+")
+# A run that may repeat starts only where the run starts, so a long run is scanned once, not once per character.
+RE_TAIL = re.compile(r"(?<![.!?\s\"')*_])[.!?\s\"')*_]+$")
+RE_LIST_SPLIT = re.compile(r",|(?<!\s)\s+(?:and|or)\s+")
 # Every word is bounded on both sides, so the engine never retries a shorter piece of a long word.
 _W = r"[\w'-]+(?![\w'-])"
 RE_PRED_LIST = re.compile(r"(?<![\w'\ue000\ue001-])(?P<a>" + _W + r"(?:[ \t]+" + _W + r")?),[ \t]+(?P<b>" + _W + r"(?:[ \t]+" + _W
@@ -1891,7 +2132,7 @@ def _verb_triad(tk):
     """The span of one subject with three verbs, or None: 'The service owns its data, exposes an API and publishes events'."""
     mt = tk.text
     body = RE_TAIL.sub("", mt.strip())
-    m = re.match(r"^(?P<a>[^,;:]+?),\s+(?P<b>[^,;:]+?),?\s+(?:and|or)\s+(?P<c>[^,;:]+)$", body)
+    m = RE_VERB_TRIAD.match(body)
     if not m:
         return None
     a = RE_TOK.findall(m.group("a"))
@@ -2159,7 +2400,7 @@ def _restates_generically(tk, prev_tk, prev_text):
     k = 1 if low and low[0] in ("and", "but", "so", "then") else 0
     if len(low) - k < 3:
         return False
-    if any(t[:1].isupper() for t in (x.group(0) for x in tk.m[k + 1:])) or re.search(r"\d", tk.text):
+    if any(t[:1].isupper() for t in (x.group(0) for x in tk.m[k + 1:])) or RE_DIGIT.search(tk.text):
         return False
     if any(p in tk.text for p in PLACEHOLDERS):
         return False
@@ -2206,7 +2447,7 @@ def d_restate(ctx):
             names = [t for t, _, _ in tokens(mt)[1:] if t[:1].isupper() and t.lower() not in
                      {x.lower() for x, _, _ in tokens(ctx.m(prev))}]
             if u.n in last_in_para and mine and shared and len(shared) * 3 >= len(mine) \
-                    and not re.search(r"\d", mt) and not names:
+                    and not RE_DIGIT.search(mt) and not names:
                 yield ctx.hit("R-RESTATE", sev, u.start, u.end,
                               "short sentence that restates the one before it (%s)" % ", ".join(sorted(set(shared))),
                               "cut it, or make it add the fact the reader does not have yet", whole=True)
@@ -2581,7 +2822,7 @@ def _degrees(a):
         out.update({a[:-1] + "ier", a[:-1] + "iest"})
     elif a.endswith("e"):
         out.update({a + "r", a + "st"})
-    elif re.search(r"[^aeiou][aeiou][bdgmnpt]$", a) and len(a) <= 4:
+    elif RE_CVC_END.search(a) and len(a) <= 4:
         out.update({a + a[-1] + "er", a + a[-1] + "est"})
     elif len(a) <= 6:
         out.update({a + "er", a + "est"})
@@ -2604,11 +2845,11 @@ RE_TEMPER = re.compile(
 def temper_hits(ctx, u):
     """Spans where a thing is given a mood or temperament: 'the scheduler gets grumpy under load'."""
     mt = ctx.m(u)
-    tk = ctx.tk(u)
     out = []
     for m in RE_TEMPER.finditer(mt):
+        tk = ctx.tk(u)
         adj = m.group(2).lower()
-        compound = bool(re.search(r"-(?:tempered|minded|hearted|natured|spirited|willed)$", adj))
+        compound = bool(RE_TEMPER_COMPOUND.search(adj))
         if not compound and adj not in TEMPER_WORDS:
             continue
         if adj in _TEMPER_ONLY_WITH_COMPLEMENT and not m.group(3):
@@ -2628,10 +2869,10 @@ def temper_hits(ctx, u):
 def trait_hits(ctx, u):
     """Spans where a thing owns a human trait: 'the router has a short temper', 'its moods'."""
     mt = ctx.m(u)
-    tk = ctx.tk(u)
-    first_it = next((tk.starts[k] for k, w in enumerate(tk.low) if w in ("it", "they")), None)
     out = []
     for m in RE_TRAIT.finditer(mt):
+        tk = ctx.tk(u)
+        first_it = next((tk.starts[k] for k, w in enumerate(tk.low) if w in ("it", "they")), None)
         phrase = m.group(1).lower()
         if phrase.startswith(("its ", "their ")):
             if phrase.startswith("their ") and not (first_it is not None and first_it < m.start()):
@@ -2663,6 +2904,23 @@ def _rule_flags(flags):
     return f
 
 
+_RULE_CACHE = {}
+
+
+def rule_pattern(p):
+    """The compiled pattern of one voice rule pattern entry, or None when it does not compile."""
+    try:
+        key = (p["regex"], p.get("flags"))
+    except (KeyError, TypeError, AttributeError):
+        return None
+    if key not in _RULE_CACHE:
+        try:
+            _RULE_CACHE[key] = re.compile(p["regex"], _rule_flags(p.get("flags")))
+        except (re.error, TypeError):
+            _RULE_CACHE[key] = None
+    return _RULE_CACHE[key]
+
+
 @detector(("V-RULE", "voice",
            "Every regex in the patterns of every voice rule. For ban and prefer rules a match is a "
            "finding; for require rules a scope (sentence, paragraph or piece) with no match is a "
@@ -2686,16 +2944,20 @@ def d_vrule(ctx):
             regions = [(b.units[0].start, b.units[-1].end) for b in paras]
         else:
             regions = [(ctx.units[0].start, ctx.units[-1].end)] if ctx.units else []
-        quoted = [(u.start, u.end) for u in doc.units if u.kind == "blockquote"]
+        quoted = sorted((u.start, u.end) for u in doc.units if u.kind == "blockquote")
+        qstarts = [qa for qa, _ in quoted]
+
+        def in_quote(x):
+            k = bisect.bisect_right(qstarts, x) - 1
+            return k >= 0 and quoted[k][0] <= x < quoted[k][1]
+
         for p in pats:
-            try:
-                rx = re.compile(p["regex"], _rule_flags(p.get("flags")))
-            except (re.error, KeyError, TypeError):
+            rx = rule_pattern(p)
+            if rx is None:
                 continue
             for a, b in regions:
                 text = doc.masked[a:b]
-                ms = [m for m in rx.finditer(text) if m.end() > m.start()
-                      and not any(qa <= a + m.start() < qb for qa, qb in quoted)]
+                ms = [m for m in rx.finditer(text) if m.end() > m.start() and not in_quote(a + m.start())]
                 if kind in ("ban", "prefer"):
                     for m in ms:
                         h = Hit("V-RULE", sev, a + m.start(), a + m.end(), r.get("title", r["id"]),

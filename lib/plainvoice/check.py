@@ -1,5 +1,6 @@
 """Run the detectors over a draft and produce findings."""
 
+import bisect
 import copy
 import hashlib
 import json
@@ -30,9 +31,12 @@ def deep_merge(base, over):
 
 
 def _unit_at(doc, pos):
-    for u in doc.units:
-        if u.start <= pos < u.end:
-            return u
+    starts = getattr(doc, "_unit_starts", None)
+    if starts is None or len(starts) != len(doc.units):
+        starts = doc._unit_starts = [u.start for u in doc.units]
+    k = bisect.bisect_right(starts, pos) - 1
+    if k >= 0 and doc.units[k].start <= pos < doc.units[k].end:
+        return doc.units[k]
     return None
 
 
@@ -133,7 +137,7 @@ class CheckResult:
         return {
             "schema": "plainvoice.check.v1",
             "draft": self.path,
-            "draft_sha256": self.source_sha or hashlib.sha256(self.doc.source.encode("utf-8")).hexdigest(),
+            "draft_sha256": self.source_sha or hashlib.sha256(self.doc.original.encode("utf-8")).hexdigest(),
             "warnings": list(self.doc.warnings),
             "units": len(self.doc.units),
             "counts": self.counts(),
@@ -166,7 +170,7 @@ class CheckResult:
 
 # Codes whose severity is the author's own decision or already measured
 # against the voice. Corpus habits never lower them.
-HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD")
+HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD", "U-TOOLONG")
 
 
 def apply_habits(hits, doc, ctx, habits_for=None):
@@ -270,6 +274,8 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
             continue
         xs, xe = excerpt_span(doc, h)
         kept.append(h)
+        # Offsets are into the normalized text; the finding reports the file's own.
+        xs, xe = doc.to_orig(xs), doc.to_orig_end(xe)
         findings.append({
             "id": "c%03d" % (len(findings) + 1),
             "instrument": "check",
@@ -281,8 +287,8 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
             "excerpt": text[xs:xe],
             "message": h.message,
             "fix_hint": h.fix_hint,
-            "start": h.start,
-            "end": h.end,
+            "start": doc.to_orig(h.start),
+            "end": doc.to_orig_end(h.end),
         })
     return CheckResult(doc, findings, path, kept, source_sha)
 

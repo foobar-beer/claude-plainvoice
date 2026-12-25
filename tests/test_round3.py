@@ -15,10 +15,10 @@ from plainvoice.detect import content_words, stem
 from plainvoice.segment import segment
 from plainvoice.voice import PvError, Store
 
-# Codes that may report above candidate with shipped defaults and no voice. Each is a floor
+# Codes that may report above candidate with shipped defaults when no voice is set. Each is a floor
 # item, a literal lexicon phrase, or a threshold the spec sets through a dial.
 ABOVE_CANDIDATE = {"F-DASH", "F-ATTR", "F-COMMA-AND", "F-AND-NEG", "F-BANNED", "F-SPELL", "F-NUM",
-                   "L-MACHINE", "L-SIGNPOST", "R-RUN2", "R-RUN3", "C-RATHER", "C-INSTEAD", "V-RULE"}
+                   "L-MACHINE", "L-SIGNPOST", "R-RUN2", "R-RUN3", "C-RATHER", "C-INSTEAD", "V-RULE", "U-TOOLONG"}
 
 
 def sev_of(res, code):
@@ -83,7 +83,7 @@ class SeverityOverrides(unittest.TestCase):
                          {"warn"})
 
     def test_dash_and_attribution_cannot_be_lowered(self):
-        res = check_text("A — B is here.", dials={"severity": {"F-DASH": "candidate"}})
+        res = check_text("A \u2014 B is here.", dials={"severity": {"F-DASH": "candidate"}})
         self.assertEqual(sev_of(res, "F-DASH"), ["block"])
         res = check_text("Generated with ChatGPT.", dials={"severity": {"F-ATTR": "off"}})
         self.assertEqual(sev_of(res, "F-ATTR"), ["block"])
@@ -219,6 +219,15 @@ class Speed(unittest.TestCase):
         "a b,": "a b, ", "think of": "think of ", "not x but": "not x but ", "the thing we": "the thing we ",
         "x, y and": "x, y and ", "It works.": "It works. ", "brackets": "(a) [b] \"c\" ",
         "grumpy": "is grumpy about ", "errors users see": "the errors users see ",
+        "spaces only": " ",
+        "tabs only": "\t",
+        "NBSP run": "\u00a0",
+        "indent then text": " " * 8000 + "the parser reads it\n",
+        "text, 8,000 spaces, text": "the parser reads" + " " * 8000 + "every line. ",
+        "a: repeated": "a: ",
+        "one-word sentences": "Done. ",
+        "zero-width joined words": "word\u2060",
+        "CJK run": "\u6f22\u5b57\u306e\u6587",
     }
     SMALL, LARGE = 50000, 200000
     LIMIT = 1.0

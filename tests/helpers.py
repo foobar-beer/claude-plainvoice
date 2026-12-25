@@ -33,10 +33,15 @@ os.environ.update(HERMETIC_ENV)
 L = "We moved the parser into its own module last spring because the old layout kept breaking the release build."
 L2 = "The new layout puts every format behind one small interface, which made the tests far easier to read and run."
 FILL = " ".join([L, L2] * 8)
+# One unit just over and one just under the 20,000 character limit a prose detector reads.
+_RUN = "the parser reads every line and writes "
+HUGE = (_RUN * 520)[:20500].rstrip() + "."
+BIG = (_RUN * 520)[:19900].rstrip() + "."
 
 
 def expand(text):
-    return text.replace("{L2}", L2).replace("{L}", L).replace("{FILL}", FILL)
+    return (text.replace("{L2}", L2).replace("{L}", L).replace("{FILL}", FILL)
+            .replace("{HUGE}", HUGE).replace("{BIG}", BIG))
 
 
 def load_cases():

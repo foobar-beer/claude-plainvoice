@@ -118,6 +118,14 @@ class Txn:
             self.orig[path] = path.read_bytes() if path.exists() else None
         atomic_write(path, data)
 
+    def remove(self, path):
+        """Remove a file. A rollback writes it back."""
+        path = Path(path)
+        if path not in self.orig:
+            self.orig[path] = path.read_bytes() if path.exists() else None
+        if path.exists():
+            path.unlink()
+
     def __enter__(self):
         return self
 
@@ -369,6 +377,15 @@ class Store:
     def eligible_corpus(self):
         return [e for e in self.index() if e.get("confirmed") is True and e.get("provenance") in PROVENANCES]
 
+    def corpus_for_packs(self):
+        """The confirmed corpus entries a pack shows, each text once.
+
+        The own side of a teach pair is also stored as corpus so that it counts
+        for metrics and habits. Its index entry carries from_pair with the pair
+        id. A pack that shows the pair already skips it here.
+        """
+        return [e for e in self.eligible_corpus() if not e.get("from_pair")]
+
     def corpus_texts(self):
         out = []
         for e in self.eligible_corpus():
@@ -469,10 +486,20 @@ class Store:
                 E(where + " date must be a string")
             if "note" in e and not isinstance(e["note"], str):
                 E(where + " note must be a string")
+            if "from_pair" in e and not (isinstance(e["from_pair"], str) and re.fullmatch(r"p\d{4,}", e["from_pair"])):
+                E(where + " from_pair must be a pair id such as p0001")
         if self.corpus_dir.is_dir():
             for p in self.corpus_dir.iterdir():
                 if p.is_file() and p.name != "index.json" and not p.name.startswith(".") and p.name not in files:
                     W("corpus/%s is not listed in corpus/index.json" % p.name)
+        try:
+            pair_ids = {p.get("id") for p in self.pairs()}
+        except ValueError:
+            pair_ids = None
+        if pair_ids is not None:
+            for e in idx:
+                if isinstance(e, dict) and e.get("from_pair") and e["from_pair"] not in pair_ids:
+                    W("corpus/%s names pair %s, which pairs.jsonl does not hold" % (e.get("file"), e["from_pair"]))
 
         # Pairs and flags.
         for fname, prefix, required in (("pairs.jsonl", "p", ("machine", "own")),
@@ -559,7 +586,8 @@ class Store:
         if not self.exists():
             raise PvError("no voice at %s; run pv voice init first" % self.path)
 
-    def corpus_add(self, src, provenance, register, note="", date=None, confirmed=True, name=None, txn=None):
+    def corpus_add(self, src, provenance, register, note="", date=None, confirmed=True, name=None, txn=None,
+                   from_pair=None):
         self._require()
         if provenance not in PROVENANCES:
             raise PvError("provenance must be one of %s; machine text never enters the corpus"
@@ -575,6 +603,9 @@ class Store:
         for e in idx:
             p = self.corpus_dir / e["file"]
             if p.is_file() and p.read_bytes() == data:
+                if from_pair and not e.get("from_pair"):
+                    # The same text is already corpus. It is now also a pair's own side, so packs show it once.
+                    self._set_from_pair(e["file"], from_pair, txn)
                 return e["file"], False
         stem, suffix = os.path.splitext(base)
         cand, k = base, 2
@@ -583,6 +614,8 @@ class Store:
             k += 1
         entry = {"file": cand, "provenance": provenance, "register": register, "date": date or today(),
                  "confirmed": bool(confirmed), "note": note or "", "sha256": hashlib.sha256(data).hexdigest()}
+        if from_pair:
+            entry["from_pair"] = from_pair
 
         def run(t):
             t.write(self.corpus_dir / cand, data)
@@ -595,6 +628,54 @@ class Store:
             with Txn(self) as t:
                 run(t)
         return cand, True
+
+    def _set_from_pair(self, fname, pair_id, txn=None):
+        idx = [dict(e, from_pair=pair_id) if e.get("file") == fname else e for e in self.index()]
+
+        def run(t):
+            t.write(self.index_file, _json_bytes(idx))
+            self._touch(t)
+
+        if txn is not None:
+            run(txn)
+        else:
+            with Txn(self) as t:
+                run(t)
+
+    def corpus_remove(self, fname):
+        """Take a file out of the corpus. It moves to corpus/removed/ and is never deleted.
+
+        Returns the path it moved to, relative to the voice directory.
+        """
+        self._require()
+        name = str(fname)
+        given = Path(name)
+        if given.is_absolute() and given.parent.resolve() == self.corpus_dir.resolve():
+            name = given.name
+        elif name.startswith("corpus/"):
+            name = name[len("corpus/"):]
+        if not name or "/" in name or name.startswith("."):
+            raise PvError("name a corpus file as pv corpus list shows it, such as notes.md")
+        fname = name
+        idx = self.index()
+        entry = next((e for e in idx if e.get("file") == fname), None)
+        if entry is None:
+            raise PvError("corpus/%s is not in the corpus index; pv corpus list shows what is" % fname)
+        src = self.corpus_dir / fname
+        removed = self.corpus_dir / "removed"
+        stem, suffix = os.path.splitext(fname)
+        dest, k = removed / fname, 2
+        while dest.exists():
+            dest = removed / ("%s-%d%s" % (stem, k, suffix))
+            k += 1
+        data = src.read_bytes() if src.is_file() else None
+        with Txn(self) as t:
+            if data is not None:
+                t.write(dest, data)
+                t.remove(src)
+            t.write(self.index_file, _json_bytes([e for e in idx if e is not entry]))
+            self._touch(t)
+        return dest.relative_to(self.path).as_posix() if data is not None else None
 
     def rule_add(self, rule, txn=None):
         self._require()
@@ -916,12 +997,18 @@ class Store:
                     source = "import:pairs/%s" % name
                     if (source, machine) in existing:
                         report["skipped"] += 1
+                        # A store imported before from_pair existed gets the link now.
+                        pid = next((p["id"] for p in self.pairs()
+                                    if p.get("source") == source and p.get("machine") == machine), None)
+                        if pid:
+                            self.corpus_add(o, "own-rewrite", register, name="pair-%s.own.md" % name,
+                                            note="own side of pair %s" % name, txn=t, from_pair=pid)
                         continue
-                    self.teach_add(machine, rewrite=own_text, source=source, txn=t,
-                                   capture=compute_capture(self, machine, mode="import"))
+                    item = self.teach_add(machine, rewrite=own_text, source=source, txn=t,
+                                          capture=compute_capture(self, machine, mode="import"))
                     report["pairs"] += 1
                     _, added = self.corpus_add(o, "own-rewrite", register, name="pair-%s.own.md" % name,
-                                               note="own side of pair %s" % name, txn=t)
+                                               note="own side of pair %s" % name, txn=t, from_pair=item["id"])
                     report["corpus" if added else "skipped"] += 1
                 for o in sorted(pdir.glob("*.own.md")):
                     if not (pdir / (o.name[:-len(".own.md")] + ".machine.md")).is_file():
