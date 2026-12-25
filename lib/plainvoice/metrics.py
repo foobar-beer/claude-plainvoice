@@ -8,7 +8,7 @@ import math
 import re
 import statistics
 
-from .detect import RE_TOK, load_lexicon, overt_relatives, zero_relatives
+from .detect import RE_TOK, load_lexicon, metric_sentences, overt_relatives, zero_relatives
 from .segment import segment
 
 LOW_CONFIDENCE_SENTENCES = 60
@@ -67,12 +67,12 @@ def _per(n, d, scale):
 
 def compute_units(doc, short_words=8):
     """Compute the metrics for one segmented Doc."""
-    ss = doc.sentences()
+    ss = metric_sentences(doc)
     return _compute([(doc, ss)], short_words)
 
 
 def compute_docs(docs, short_words=8):
-    return _compute([(d, d.sentences()) for d in docs], short_words)
+    return _compute([(d, metric_sentences(d)) for d in docs], short_words)
 
 
 def _compute(pairs, short_words):
@@ -85,21 +85,23 @@ def _compute(pairs, short_words):
     joiners = {j: 0 for j in JOINERS}
     for doc, ss in pairs:
         run = 0
-        prev_para = None
+        prev = None
         flow = {u.n: brk for u, brk in doc.flow()}
         per_para = {}
         for u in ss:
             mt = doc.masked[u.start:u.end]
             lens.append(u.words)
             per_para[u.para] = per_para.get(u.para, 0) + 1
-            if flow.get(u.n, True) and prev_para is not None:
+            # Units of one block continue each other; otherwise the flow decides.
+            brk = False if prev is not None and u.block == prev.block else flow.get(u.n, True)
+            if brk and prev is not None:
                 run = 0
             if u.words <= short_words:
                 run += 1
                 runs_max = max(runs_max, run)
             else:
                 run = 0
-            prev_para = u.para
+            prev = u
             depth_pairs = 0
             stack = 0
             for c in mt:

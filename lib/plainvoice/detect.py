@@ -14,11 +14,16 @@ import json
 import re
 import statistics
 from dataclasses import dataclass
+from dataclasses import replace as dc_replace
 from pathlib import Path
 
 from .segment import PLACEHOLDERS
+from .segment import _sentence_spans as seg_sentence_spans
+from .segment import count_words as seg_count_words
 
 SEVERITIES = ("block", "warn", "candidate")
+# Below this many corpus sentences a measured voice rate is too thin to judge against.
+HABIT_MIN_SENTENCES = 60
 SEV_RANK = {"candidate": 0, "warn": 1, "block": 2}
 DEFAULTS_DIR = Path(__file__).resolve().parents[2] / "defaults"
 
@@ -123,6 +128,7 @@ class Hit:
     fix_hint: str
     rule_id: str = None
     whole: bool = False  # the excerpt is the whole span, not a window around it
+    key: str = None  # the lexicon entry behind a lexicon finding, for corpus habits
 
 
 @dataclass
@@ -209,12 +215,14 @@ class Lexicon:
         self.us_to_uk = {v: k for k, v in uk.items()}
 
 
-def is_person(word, lex, before=""):
+def is_person(word, persons, before=""):
+    """True for a personal pronoun, a role noun from persons, or a name after 'by'."""
+    persons = persons.persons if isinstance(persons, Lexicon) else persons
     w = word.lower()
     if w in PERSON_PRONOUNS:
         return True
     for cand in (w, w[:-1] if w.endswith("s") else w, w[:-2] if w.endswith("es") else w):
-        if cand in lex.persons:
+        if cand in persons:
             return True
     if word[:1].isupper() and re.search(r"\bby\s+$", before):
         return True
@@ -230,20 +238,84 @@ def content_words(text):
             and not t.isdigit()]
 
 
-class Ctx:
-    """Everything a detector needs: the doc, merged dials, lexicon, rules and voice metrics."""
+RE_SENTENCE_END = re.compile(r"[.?!\u2026][\"')\]*_]*$")
 
-    def __init__(self, doc, dials, lexicon=None, rules=(), voice_metrics=None):
+
+RE_WHOLE_QUOTE = re.compile(r"^[*_]*([\"\u201c'\u2018])[\s\S]*[.?!\u2026]([\"\u201d'\u2019])[*_]*$")
+QUOTE_PAIRS = {"\"": "\"", "\u201c": "\u201d", "'": "'", "\u2018": "\u2019"}
+
+
+def _split_quoted(doc, u):
+    """Split a unit that is one quotation holding several sentences.
+
+    The segmenter keeps a quotation whole, which is right for reading. For
+    measuring, '"I wrote it down. It still holds."' is two sentences.
+    """
+    text = doc.struct[u.start:u.end]
+    m = RE_WHOLE_QUOTE.match(text)
+    if not m or QUOTE_PAIRS.get(m.group(1)) != m.group(2):
+        return [u]
+    a, b = u.start + m.end(1), u.start + m.start(2)
+    spans = seg_sentence_spans(doc.masked, doc.struct, a, b)
+    if len(spans) < 2:
+        return [u]
+    out = []
+    for s, e in spans:
+        out.append(dc_replace(u, kind="sentence", text=doc.struct[s:e], start=s, end=e,
+                              line=doc.line_of(s), end_line=doc.line_of(max(s, e - 1)),
+                              words=seg_count_words(doc.masked[s:e])))
+    return out
+
+
+def metric_sentences(doc):
+    """The units measured as sentences.
+
+    Plain sentences, plus list items and quoted units that end with sentence
+    punctuation, since an author who writes in quoted lists still writes
+    sentences. A unit that is one quotation of several sentences counts each.
+    """
+    out = []
+    for u in doc.units:
+        if u.kind == "sentence" or (u.kind in ("list-item", "blockquote")
+                                    and RE_SENTENCE_END.search(u.text)):
+            out.extend(_split_quoted(doc, u))
+    return out
+
+
+class Ctx:
+    """Everything a detector needs: the doc, merged dials, lexicon, rules and voice data.
+
+    The habits argument is the profile of the author's own confirmed corpus
+    (see voice.Store.habit_profile), or None. With include_quotes the
+    detectors read quoted units too, which is right only for that corpus.
+    """
+
+    def __init__(self, doc, dials, lexicon=None, rules=(), voice_metrics=None, habits=None,
+                 include_quotes=False):
         self.doc = doc
         self.dials = dials
         self.lex = lexicon or load_lexicon()
         self.rules = list(rules or [])
         self.voice_metrics = voice_metrics
+        self.habits = habits
         self.bound = {}
         for r in self.rules:
             if r.get("detector"):
                 self.bound.setdefault(r["detector"], r)
-        self.units = doc.prose_units()
+        self.units = list(doc.units) if include_quotes else doc.prose_units()
+        extra = self.dial("personification", "person_nouns", default=[]) or []
+        self.persons = set(self.lex.persons) | {str(x).lower() for x in extra}
+
+    def habit_rate(self, code):
+        """The corpus rate of a code per 1000 words, or None without a corpus."""
+        h = self.habits
+        if not h or not h.get("words"):
+            return None
+        return h.get("codes", {}).get(code, 0) * 1000.0 / h["words"]
+
+    def habits_reliable(self):
+        """True when the corpus has enough sentences to judge a rate against."""
+        return (self.habits or {}).get("sentences", 0) >= HABIT_MIN_SENTENCES
 
     def dial(self, *path, default=None):
         d = self.dials
@@ -263,9 +335,9 @@ class Ctx:
     def m(self, u):
         return self.doc.masked[u.start:u.end]
 
-    def hit(self, code, sev, s, e, message, fix, whole=False):
+    def hit(self, code, sev, s, e, message, fix, whole=False, key=None):
         r = self.bound.get(code)
-        return Hit(code, sev, s, e, message, fix, r["id"] if r else None, whole)
+        return Hit(code, sev, s, e, message, fix, r["id"] if r else None, whole, key)
 
     def finditer(self, regex, units=None):
         for u in (self.units if units is None else units):
@@ -687,7 +759,7 @@ def d_share(ctx):
     if vshare is None:
         return
     sw = ctx.dial("rhythm", "short_words", default=8)
-    ss = ctx.doc.sentences()
+    ss = metric_sentences(ctx.doc)
     if len(ss) < 5:
         return
     short = [u for u in ss if u.words <= sw]
@@ -773,6 +845,10 @@ def _density_hits(ctx, code, phrase_rx, dial_key, label):
         return
     words = max(ctx.doc.word_count(), 1)
     per = ctx.dial("contrast", dial_key, default=2.0)
+    own = ctx.habit_rate(code)
+    if own:
+        # The author's own measured rate is never a defect.
+        per = max(per, 1.5 * own)
     allowed = max(1.0, per * words / 1000.0)
     base = "candidate" if len(hits) <= allowed else "block"
     sev = ctx.severity(code, base) if code in ctx.bound and base == "candidate" else base
@@ -784,7 +860,8 @@ def _density_hits(ctx, code, phrase_rx, dial_key, label):
 
 @detector(("C-RATHER", "contrast",
            "Every 'rather than'. Candidate each; block when the count exceeds "
-           "contrast.rather_than_per_1000 per 1000 words (at least one is always allowed)."))
+           "contrast.rather_than_per_1000 per 1000 words, or 1.5 times the author's own corpus rate "
+           "when that is higher. At least one is always allowed."))
 def d_rather(ctx):
     yield from _density_hits(ctx, "C-RATHER", re.compile(r"\brather\s+than\b", re.I),
                              "rather_than_per_1000", "rather than")
@@ -792,7 +869,8 @@ def d_rather(ctx):
 
 @detector(("C-INSTEAD", "contrast",
            "Every 'instead of'. Candidate each; block when the count exceeds "
-           "contrast.instead_of_per_1000 per 1000 words (at least one is always allowed)."))
+           "contrast.instead_of_per_1000 per 1000 words, or 1.5 times the author's own corpus rate "
+           "when that is higher. At least one is always allowed."))
 def d_instead(ctx):
     yield from _density_hits(ctx, "C-INSTEAD", re.compile(r"\binstead\s+of\b", re.I),
                              "instead_of_per_1000", "instead of")
@@ -893,12 +971,58 @@ NOUN_CUE = {"is", "are", "was", "were", "be", "been", "being", "am", "the", "a",
             "blind", "full", "mutual", "zero", "little", "much", "self"}
 
 
+# Lexicon words that also stand as nouns, so 'an implied thought' is no predicate.
+NOUNABLE = {"thought", "thoughts", "trust", "hope", "hopes", "love", "care", "cares", "fear", "fears",
+            "lie", "lies", "struggle", "struggles", "promise", "promises", "demand", "demands", "dream",
+            "dreams", "guess", "judge", "smile", "smiles", "laugh", "laughs", "sigh", "sighs", "shrug",
+            "wink", "cries", "insists", "want", "wants", "like", "likes", "forgets", "breathes", "sleep",
+            "sleeps", "choice", "learn", "feel", "feels", "doubt"}
+RE_ADJ_SHAPE = re.compile(r"(?:ed|en|ing|al|ive|ful|ous|ic|able|ible|less|ent|ant|ary|ish|ly)$|-")
+RE_PARTICIPLE = re.compile(r"(?:ed|en|wn|ght|ood|ost|elt|eft)$")
+
+
+def _not_a_predicate(mt, vs, ve):
+    """True when the lexicon word at mt[vs:ve] is used as a noun or an adjective.
+
+    In 'was trust' or 'a hope' the determiner or copula right before the word
+    makes it a noun. In 'an implied thought' adjectives sit between the
+    determiner and the word. In 'the expected result' or 'use trusted keys' a
+    participle modifies the noun right after it, so it is no predicate.
+    """
+    word = mt[vs:ve].strip().lower()
+    if word.startswith(("is ", "are ", "was ", "were ")):
+        return False
+    before = [t.lower() for t in RE_TOK.findall(mt[:vs])]
+    if before and before[-1] in NOUN_CUE:
+        return True
+    k = len(before) - 1
+    steps = 0
+    while word in NOUNABLE and k >= 0 and steps < 3 and RE_ADJ_SHAPE.search(before[k]) \
+            and before[k] not in AUX_SKIP:
+        k -= 1
+        steps += 1
+    if steps and k >= 0 and before[k] in NOUN_CUE:
+        return True
+    if " " not in word and RE_PARTICIPLE.search(word):
+        after = RE_TOK.findall(mt[ve:])
+        nxt = after[0].lower() if after else ""
+        noun_next = (bool(nxt) and nxt.isalpha() and nxt not in STOP and nxt not in PREPS
+                     and nxt not in PERSON_PRONOUNS and nxt not in AUX_SKIP and not nxt.endswith("ly")
+                     and not re.match(r"\s*[,;:.!?]", mt[ve:]))
+        if noun_next and (not before or before[-1] in PREPS or before[-1] in BASE_VERBS
+                          or before[-1] in CLAUSE_WORDS):
+            return True
+    return False
+
+
 @detector(("P-ANIM", "personification",
            "A thing given a mind, meaning a non-person subject with a verb or predicate from the animate "
            "lexicon (wants, knows, decides, cares, refuses, insists, hopes, tries to, expects, "
            "remembers, is happy, earns its keep, tells you, does the heavy lifting and kin). A "
            "subject is a person when it is a personal pronoun, who, someone, people, a name after "
-           "'by', or a role noun from the lexicon. Candidate."))
+           "'by', a role noun from the lexicon, or a noun the voice adds in "
+           "personification.person_nouns. A participle that modifies the noun after it ('the expected "
+           "result', 'an implied thought') is no predicate. Candidate."))
 def d_anim(ctx):
     sev = ctx.severity("P-ANIM", "candidate")
     seen = []
@@ -909,18 +1033,14 @@ def d_anim(ctx):
         found = [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate.finditer(mt)]
         found += [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate_aux.finditer(mt)]
         for vs, ve, ms in found:
-            if ms == vs:
-                before = RE_TOK.findall(mt[:vs])
-                # In 'was trust', 'the cares' or 'a hope' the word is a noun.
-                if before and before[-1].lower() in NOUN_CUE and not mt[vs:ve].lower().startswith(
-                        ("is ", "are ", "was ", "were ")):
-                    continue
+            if ms == vs and _not_a_predicate(mt, vs, ve):
+                continue
             subj, prefix = _subject_before(mt[:ms] if ms < vs else mt[:vs], ctx.lex)
             if subj is None:
                 continue
             if subj.lower() in DETS or subj.lower() in PREPS or subj.lower() in RELS:
                 continue
-            if is_person(subj, ctx.lex, prefix or ""):
+            if is_person(subj, ctx.persons, prefix or ""):
                 continue
             s, e = u.start + vs, u.start + ve
             key = (u.n, len(prefix or ""))
@@ -1049,7 +1169,8 @@ def d_appos(ctx):
            "Words and phrases typical of generated prose, from defaults/lexicon.json (delve, "
            "tapestry, seamless, robust, leverage, crucial, navigate the, at its core, the real X, "
            "here's the thing, think of it as, under the hood, the result?, let's dive and about 240 "
-           "more). Severity from lexicon.machine_words or per entry."))
+           "more). Severity from lexicon.machine_words or per entry. With a voice, an entry the "
+           "author's confirmed corpus uses is a candidate that says how often."))
 def d_machine(ctx):
     default = ctx.dial("lexicon", "machine_words", default="warn")
     seen = set()
@@ -1066,12 +1187,14 @@ def d_machine(ctx):
                 seen.add(key)
                 yield ctx.hit("L-MACHINE", sev, key[0], key[1],
                               "machine-prose phrase '%s'" % m.group(1).strip(),
-                              "say the concrete thing this phrase stands in for, or cut it")
+                              "say the concrete thing this phrase stands in for, or cut it",
+                              key=rx.pattern)
 
 
 @detector(("L-SIGNPOST", "lexicon",
            "A sentence that opens with a signpost: Moreover, Furthermore, Additionally, Importantly, "
-           "In conclusion, Ultimately, In summary, Overall and kin. Severity from lexicon.signposts."))
+           "In conclusion, Ultimately, In summary, Overall and kin. Severity from lexicon.signposts. "
+           "With a voice, a signpost the author's confirmed corpus uses is a candidate that says how often."))
 def d_signpost(ctx):
     sev = ctx.severity("L-SIGNPOST", ctx.dial("lexicon", "signposts", default="warn"))
     if not _sev_ok(sev):
@@ -1082,7 +1205,8 @@ def d_signpost(ctx):
         m = ctx.lex.signpost.match(ctx.m(u))
         if m:
             yield ctx.hit("L-SIGNPOST", sev, u.start + m.start(1), u.start + m.end(1),
-                          "signpost opener '%s'" % m.group(1), "cut it; the order already shows the link")
+                          "signpost opener '%s'" % m.group(1), "cut it; the order already shows the link",
+                          key=" ".join(m.group(1).lower().split()))
 
 
 @detector(("L-QA", "layout",
@@ -1198,12 +1322,8 @@ RE_TRIAD = re.compile(r"(?<![\w'-])[\w'-]+(?:[ \t]+[\w'-]+){0,2},[ \t\n]+[\w'-]+
                       r"[ \t\n]+(?:and|or)[ \t\n]+[\w'-]+")
 
 
-@detector(("L-TRIAD", "layout",
-           "Three or more 'X, Y and Z' triples within any 300-word stretch, each reported as a warn. "
-           "A short sentence that is nothing but a three-part list ('Less code, fewer bugs, happier "
-           "users.') is a candidate on its own."))
-def d_triad(ctx):
-    sev = ctx.severity("L-TRIAD", "warn")
+def find_triads(ctx):
+    """(word position, start, end) of every 'X, Y and Z' triple in the units read."""
     found = []
     pos = 0
     for u in ctx.units:
@@ -1212,6 +1332,17 @@ def d_triad(ctx):
             w = pos + len(RE_TOK.findall(mt[:m.start()]))
             found.append((w, u.start + m.start(), u.start + m.end()))
         pos += u.words
+    return found
+
+
+@detector(("L-TRIAD", "layout",
+           "'X, Y and Z' triples. With a voice of at least 60 corpus sentences every triple warns once "
+           "the draft has two or more and its rate per 1000 words exceeds 1.5 times the voice's own "
+           "rate. Without a voice, with a smaller corpus or within that rate, triples that come three or "
+           "more to a 300-word stretch are candidates. A short sentence that is nothing but a three-part list ('Less code, "
+           "fewer bugs, happier users.') is a candidate on its own."))
+def d_triad(ctx):
+    found = find_triads(ctx)
     # A sentence that is nothing but a three-part list: 'Less code, fewer bugs, happier users.'
     limit = ctx.dial("rhythm", "split_candidate_words", default=12)
     for u in ctx.units:
@@ -1226,15 +1357,31 @@ def d_triad(ctx):
                 yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "candidate"), u.start, u.end,
                               "a sentence made of a bare three-part list", "say which of the three matters",
                               whole=True)
+    fix = "cut a list to the item that matters, or vary the shape"
+    words = max(ctx.doc.word_count(), 1)
+    rate = len(found) * 1000.0 / words
+    h = ctx.habits or {}
+    if ctx.habits_reliable() and h.get("words"):
+        vrate = h.get("triads", 0) * 1000.0 / h["words"]
+        if len(found) >= 2 and rate > 1.5 * vrate:
+            for _, s, e in found:
+                yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "warn"), s, e,
+                              "triples at %.1f per 1000 words against %.1f in the voice" % (rate, vrate), fix)
+            return
+        note = "within 1.5 times the voice's %.1f per 1000 words" % vrate
+    elif ctx.habits:
+        note = "the voice corpus is too small to compare"
+    else:
+        note = "no voice rate to compare"
     flagged = set()
-    for i, (w, _, _) in enumerate(found):
+    for w, _, _ in found:
         window = [k for k, f in enumerate(found) if w <= f[0] < w + 300]
         if len(window) >= 3:
             flagged.update(window)
     for k in sorted(flagged):
         _, s, e = found[k]
-        yield ctx.hit("L-TRIAD", sev, s, e, "one of %d triples in a short stretch" % len(found),
-                      "cut a list to the item that matters, or vary the shape")
+        yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "candidate"), s, e,
+                      "one of %d triples in a short stretch (%s)" % (len(found), note), fix)
 
 
 # Voice rules ---------------------------------------------------------

@@ -139,25 +139,53 @@ def audit_capture(store, draft_path, span):
     return False, False
 
 
+_HABIT_CACHE = {}
+_CODE_SHA = []
+
+
+def cache_dir(env=None):
+    """Where derived data is cached: PLAINVOICE_CACHE, else the XDG cache home."""
+    env = os.environ if env is None else env
+    if env.get("PLAINVOICE_CACHE"):
+        return Path(env["PLAINVOICE_CACHE"]).expanduser()
+    base = env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base).expanduser() / "plainvoice"
+
+
+def code_sha():
+    """A digest of the library code and shipped defaults, so a cache dies with a code change."""
+    if not _CODE_SHA:
+        h = hashlib.sha256()
+        here = Path(__file__).resolve().parent
+        for p in sorted(here.glob("*.py")) + sorted((here.parent.parent / "defaults").glob("*.json")):
+            h.update(p.name.encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+        _CODE_SHA.append(h.hexdigest())
+    return _CODE_SHA[0]
+
 # Codes that only fire because a line is checked on its own, with no
 # surrounding paragraph. They say nothing about the line itself.
 ISOLATION_ARTIFACTS = {"R-ONELINE"}
 
 
-def isolated_findings(text, store):
+def normalize_space(text):
+    return " ".join(str(text).split())
+
+
+def isolated_findings(text, store, habits=True):
+    """Findings on text checked on its own, minus codes that only fire on a lone line."""
     from .check import check_with_voice
-    res = check_with_voice(text, store)
+    res = check_with_voice(text, store, habits=habits)
     return [f for f in res.findings if f["code"] not in ISOLATION_ARTIFACTS]
 
 
-def context_findings(draft_text, text, store):
+def context_findings(draft_text, text, store, habits=True):
     """Findings in a draft that overlap the given text, or None if it is not there."""
     from .check import check_with_voice
     from .segment import find_span
     span = find_span(draft_text, text)
     if span is None:
         return None, None
-    res = check_with_voice(draft_text, store)
+    res = check_with_voice(draft_text, store, habits=habits)
     return [f for f in res.findings if f["start"] < span[1] and f["end"] > span[0]], span
 
 
@@ -665,6 +693,87 @@ class Store:
                 run(t)
         return item
 
+    def habit_parts(self):
+        """The corpus profile of each confirmed corpus file, as (entry, text, part).
+
+        The detectors run over each file with the voice's dials and rules,
+        reading quoted units too, since every word in the corpus is the
+        author's. A part holds the count of each code, of each lexicon entry
+        and signpost and of the triples, plus the words and the measured
+        sentences. Parts add up, so a profile that leaves a file out is cheap.
+        Cached in memory and on disk (see cache_dir), keyed on the corpus, the
+        rules, the dials and the code, so a change to any of them recomputes it.
+        """
+        h = hashlib.sha256()
+        for part in (code_sha().encode("ascii"), self.corpus_sha().encode("ascii"),
+                     self.rules_file.read_bytes() if self.rules_file.exists() else b"",
+                     self.dials_file.read_bytes() if self.dials_file.exists() else b""):
+            h.update(part + b"\0")
+        key = h.hexdigest()
+        if key in _HABIT_CACHE:
+            return _HABIT_CACHE[key]
+        texts = self.corpus_texts()
+        disk = cache_dir() / ("habits-%s.json" % hashlib.sha256(
+            str(self.path.resolve()).encode("utf-8")).hexdigest()[:16])
+        try:
+            cached = json.loads(disk.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cached = None
+        if isinstance(cached, dict) and cached.get("key") == key:
+            by_file = cached.get("parts", {})
+            if all(e["file"] in by_file for e, _ in texts):
+                parts = [(e, t, by_file[e["file"]]) for e, t in texts]
+                _HABIT_CACHE[key] = parts
+                return parts
+        from .check import check_text, deep_merge, default_dials
+        from .detect import Ctx, find_triads, metric_sentences
+        dials, rules = self.dials_override(), self.rules()
+        merged = deep_merge(default_dials(), dials)
+        parts = []
+        for e, text in texts:
+            res = check_text(text, dials=dials, rules=rules, include_quotes=True)
+            doc = res.doc
+            part = {"words": sum(u.words for u in doc.units), "sentences": len(metric_sentences(doc)),
+                    "triads": len(find_triads(Ctx(doc, merged, include_quotes=True))), "codes": {},
+                    "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+            for h in res.hits:
+                part["codes"][h.code] = part["codes"].get(h.code, 0) + 1
+                if h.code in part["phrases"] and h.key:
+                    bucket = part["phrases"][h.code]
+                    bucket[h.key] = bucket.get(h.key, 0) + 1
+            parts.append((e, text, part))
+        _HABIT_CACHE[key] = parts
+        try:
+            atomic_write(disk, json.dumps({"schema": "plainvoice.habits.v1", "key": key,
+                                           "parts": {e["file"]: p for e, _, p in parts}}))
+        except OSError:
+            pass  # a cache that cannot be written only costs time
+        return parts
+
+    def habit_profile(self, leave_out=None):
+        """What the author's own confirmed corpus does, for corpus-aware severity.
+
+        leave_out is a corpus file name or a piece of text. A file with that
+        name, or whose text contains that text, is left out, so a measurement
+        never judges a text by the habits of the text itself. Returns None
+        when nothing is left.
+        """
+        probe = normalize_space(leave_out) if leave_out else None
+        prof = {"words": 0, "sentences": 0, "triads": 0, "files": 0, "codes": {},
+                "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+        for e, text, part in self.habit_parts():
+            if probe and (e["file"] == leave_out or probe in normalize_space(text)):
+                continue
+            prof["files"] += 1
+            for k in ("words", "sentences", "triads"):
+                prof[k] += part[k]
+            for c, n in part["codes"].items():
+                prof["codes"][c] = prof["codes"].get(c, 0) + n
+            for code, bucket in part["phrases"].items():
+                for ph, n in bucket.items():
+                    prof["phrases"][code][ph] = prof["phrases"][code].get(ph, 0) + n
+        return prof if prof["words"] else None
+
     def compute_metrics(self, write=True):
         from . import metrics as M
         from .segment import segment
@@ -937,6 +1046,9 @@ def validate_dials(merged, raw=None):
             errs.append("dial %s.%s must be a number of zero or more" % (sec, key))
     if not isinstance(merged.get("contrast", {}).get("candidates"), bool):
         errs.append("dial contrast.candidates must be true or false")
+    pn = merged.get("personification", {}).get("person_nouns")
+    if not isinstance(pn, list) or not all(isinstance(x, str) and x.strip() for x in pn):
+        errs.append("dial personification.person_nouns must be a list of words")
     ext = merged.get("external", {})
     if not isinstance(ext.get("enabled"), bool):
         errs.append("dial external.enabled must be true or false")

@@ -3,6 +3,10 @@
 Section 1 reads what was recorded at capture time and is never recomputed.
 Sections 2 to 4 rerun the check now. Only held-out items count as evidence
 that a detector generalizes; dev items were available while tuning.
+
+The check is corpus-aware, so every measurement here leaves the measured
+text out of the habit profile. A corpus file is judged by the habits of the
+other corpus files. A pair's own side never vouches for itself.
 """
 
 import hashlib
@@ -11,6 +15,7 @@ import random
 from pathlib import Path
 
 from .check import check_with_voice, display_excerpt
+from .detect import metric_sentences
 from .segment import normalize_ws, segment
 from .voice import NO_LABEL, ISOLATION_ARTIFACTS, PvError, context_findings, isolated_findings, primary_label
 
@@ -51,14 +56,15 @@ def _recall(items, store):
     detail = []
     for it in items:
         text = _item_text(it)
-        iso = isolated_findings(text, store)
+        habits = store.habit_profile(leave_out=text)
+        iso = isolated_findings(text, store, habits=habits)
         any_c = bool(iso)
         beyond = any(f["code"] != "R-SHORT" for f in iso)
         bw = any(f["severity"] in ("block", "warn") for f in iso)
         ctx = None
         draft = it.get("draft")
         if draft and Path(draft).is_file():
-            hits, _ = context_findings(Path(draft).read_text(encoding="utf-8"), text, store)
+            hits, _ = context_findings(Path(draft).read_text(encoding="utf-8"), text, store, habits=habits)
             if hits is not None:
                 ctx = bool(hits)
         detail.append({"id": it["id"], "label": primary_label(it), "caught": any_c, "caught_beyond_short": beyond,
@@ -81,32 +87,56 @@ def _recall(items, store):
 
 
 def false_alarms(store):
-    blocks, warns, cands, words = [], 0, 0, 0
+    """Check each confirmed corpus file with the habits of the other files.
+
+    Every block and warn is listed, since each one is either a detector fault
+    or a habit the calibration has to record.
+    """
+    blocks, warns, cands, words = [], [], 0, 0
     files = 0
     for e, text in store.corpus_texts():
         files += 1
-        res = check_with_voice(text, store)
+        res = check_with_voice(text, store, habits=store.habit_profile(leave_out=e["file"]))
         words += res.doc.word_count()
         for f in res.findings:
+            row = {"file": e["file"], "line": f["line"], "code": f["code"], "excerpt": f["excerpt"],
+                   "message": f["message"]}
             if f["severity"] == "block":
-                blocks.append({"file": e["file"], "line": f["line"], "code": f["code"],
-                               "excerpt": f["excerpt"]})
+                blocks.append(row)
             elif f["severity"] == "warn":
-                warns += 1
+                warns.append(row)
             else:
                 cands += 1
     per = (lambda n: round(n * 1000.0 / words, 2) if words else None)
     return {"files": files, "words": words, "blocks": blocks, "warns": warns, "candidates": cands,
-            "warns_per_1000": per(warns), "candidates_per_1000": per(cands)}
+            "warns_per_1000": per(len(warns)), "candidates_per_1000": per(cands)}
+
+
+def _side(text, store, habits):
+    fs = isolated_findings(text, store, habits=habits)
+    words = max(segment(text).word_count(), 1)
+    bw = sum(1 for f in fs if f["severity"] in ("block", "warn"))
+    cand = len(fs) - bw
+    return {"words": words, "block_warn": bw, "candidates": cand,
+            "bw_per_100": round(bw * 100.0 / words, 2), "cand_per_100": round(cand * 100.0 / words, 2)}
 
 
 def pair_direction(store, pairs):
+    """Compare the two sides of each pair by block and warn findings per 100 words.
+
+    A rate, since raw counts punish whichever side is longer. Candidates are
+    reported per 100 words beside it and do not decide the direction.
+    """
     out = []
     for p in pairs:
-        m = len(isolated_findings(p["machine"], store))
-        o = len(isolated_findings(p["own"], store))
-        out.append({"id": p["id"], "machine": m, "own": o, "diff": m - o})
-    return {"pairs": out, "machine_worse": sum(1 for x in out if x["diff"] > 0),
+        habits = store.habit_profile(leave_out=p["own"])
+        m = _side(p["machine"], store, habits)
+        o = _side(p["own"], store, habits)
+        diff = round(m["bw_per_100"] - o["bw_per_100"], 2)
+        out.append({"id": p["id"], "machine": m, "own": o, "diff": diff,
+                    "cand_diff": round(m["cand_per_100"] - o["cand_per_100"], 2)})
+    return {"pairs": out, "basis": "block and warn findings per 100 words",
+            "machine_worse": sum(1 for x in out if x["diff"] > 0),
             "tie": sum(1 for x in out if x["diff"] == 0), "own_worse": sum(1 for x in out if x["diff"] < 0)}
 
 
@@ -117,7 +147,7 @@ def report(store):
     pairs = [i for i in items if i["_kind"] == "pair"]
     held = [i for i in items if i.get("split") == "heldout"]
     dev = [i for i in items if i.get("split") == "dev"]
-    corpus_sentences = sum(len(segment(t).sentences()) for _, t in store.corpus_texts())
+    corpus_sentences = sum(len(metric_sentences(segment(t))) for _, t in store.corpus_texts())
     labels = {}
     for i in items:
         labels.setdefault(primary_label(i), {"heldout": 0, "dev": 0})[i.get("split", "dev")] += 1
@@ -157,7 +187,9 @@ def render(rep):
     L.append("2. Held-out now (pv check today on each held-out flag and pair machine side)")
     L.append("   each line is checked on its own; %s is left out because it only fires on a line"
              " standing alone" % ", ".join(rep["isolation_excluded"]))
-    L.append("   any short line alone draws R-SHORT, so 'beyond R-SHORT' is the stricter figure")
+    L.append("   the figures run from strict to loose, starting with block or warn, then any code beyond R-SHORT,"
+             " then any severity")
+    L.append("   flagged lines are often fragments, so R-SHORT on a fragment proves nothing")
     for title, sec in (("held-out", rep["heldout"]), ("dev", rep["dev"])):
         if title == "dev":
             L.append("   dev items (seen while tuning, not evidence that the detectors generalize):")
@@ -168,8 +200,8 @@ def render(rep):
         for k in _label_order(rows):
             r = rows[k]
             ctx = ("; in context %s" % _pct(r["ctx"], r["ctx_n"])) if r["ctx_n"] else ""
-            L.append("   %-20s recall any severity %s; beyond R-SHORT %s; block or warn %s%s"
-                     % (k, _pct(r["any"], r["n"]), _pct(r["beyond"], r["n"]), _pct(r["bw"], r["n"]), ctx))
+            L.append("   %-20s recall block or warn %s; beyond R-SHORT %s; any severity %s%s"
+                     % (k, _pct(r["bw"], r["n"]), _pct(r["beyond"], r["n"]), _pct(r["any"], r["n"]), ctx))
         if sec["codes"]:
             L.append("   caught by: " + ", ".join("%s %d" % (c, n) for c, n in
                                                   sorted(sec["codes"].items(), key=lambda x: (-x[1], x[0]))))
@@ -179,19 +211,28 @@ def render(rep):
     L.append("")
     fa = rep["false_alarms"]
     L.append("3. False alarms (pv check over the confirmed corpus, %d files, %d words)" % (fa["files"], fa["words"]))
-    L.append("   block findings: %d (should be 0)" % len(fa["blocks"]))
-    for b in fa["blocks"]:
-        ex, more = display_excerpt(b["excerpt"])
-        L.append('     %s L%d %s "%s"%s' % (b["file"], b["line"], b["code"], ex, "..." if more else ""))
-    L.append("   warns: %d (%s per 1000 words)" % (fa["warns"], fa["warns_per_1000"]))
+    L.append("   each file is checked with the habits of the other corpus files")
+    L.append("   each block or warn below is a detector fault or a habit the calibration must record")
+    for title, rows, extra in (("block findings", fa["blocks"], " (should be 0)"),
+                               ("warns", fa["warns"], " (%s per 1000 words)" % fa["warns_per_1000"])):
+        L.append("   %s: %d%s" % (title, len(rows), extra))
+        for b in rows:
+            ex, more = display_excerpt(b["excerpt"])
+            L.append('     %s L%d %s "%s"%s' % (b["file"], b["line"], b["code"], ex, "..." if more else ""))
     L.append("   candidates: %d (%s per 1000 words)" % (fa["candidates"], fa["candidates_per_1000"]))
     L.append("")
     pdir = rep["pair_direction"]
-    L.append("4. Pair direction (findings on the machine side minus findings on the own side)")
+    L.append("4. Pair direction (block and warn findings per 100 words, machine side against own side)")
+    L.append("   a rate, since raw counts punish the longer side; candidates are shown apart and decide nothing")
     L.append("   machine side worse in %s; tie %d; own side worse %d"
              % (_pct(pdir["machine_worse"], len(pdir["pairs"])), pdir["tie"], pdir["own_worse"]))
     for p in pdir["pairs"]:
-        L.append("     %s machine %d, own %d, difference %+d" % (p["id"], p["machine"], p["own"], p["diff"]))
+        m, o = p["machine"], p["own"]
+        L.append("     %s block or warn per 100 words, machine %.2f (%d in %d words) against own %.2f (%d in %d"
+                 " words), difference %+.2f" % (p["id"], m["bw_per_100"], m["block_warn"], m["words"],
+                                        o["bw_per_100"], o["block_warn"], o["words"], p["diff"]))
+        L.append("       candidates per 100 words, machine %.2f against own %.2f" % (m["cand_per_100"],
+                                                                                o["cand_per_100"]))
     L.append("")
     sz = rep["sizes"]
     L.append("5. Sample sizes")

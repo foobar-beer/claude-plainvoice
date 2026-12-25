@@ -84,10 +84,11 @@ def display_excerpt(excerpt):
 
 
 class CheckResult:
-    def __init__(self, doc, findings, path=None):
+    def __init__(self, doc, findings, path=None, hits=None):
         self.doc = doc
         self.findings = findings
         self.path = path
+        self.hits = hits or []  # the Hit behind each finding, in the same order
 
     def counts(self):
         c = {"block": 0, "warn": 0, "candidate": 0}
@@ -130,30 +131,82 @@ class CheckResult:
         return "\n".join(lines)
 
 
+# Codes whose severity is the author's own decision or already measured
+# against the voice. Corpus habits never lower them.
+HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD")
+
+
+def apply_habits(hits, doc, ctx):
+    """Lower warn findings that are the author's own habit to candidate.
+
+    A lexicon entry or signpost the corpus uses becomes a candidate that says
+    how often the author uses it. Any other warn code the corpus shows
+    becomes a candidate unless the corpus is large enough to judge (at least
+    HABIT_MIN_SENTENCES sentences) and the draft has it at least twice and
+    above 1.5 times the corpus rate. One instance of something the author
+    does is never above their rate. Floor codes, voice rules and codes bound to a rule are left
+    alone, since those are settings the author chose.
+    """
+    prof = ctx.habits
+    if not prof or not prof.get("words"):
+        return hits
+    words = max(doc.word_count(), 1)
+    per_code = {}
+    for h in hits:
+        per_code[h.code] = per_code.get(h.code, 0) + 1
+    for h in hits:
+        if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT:
+            continue
+        if h.code in ("L-MACHINE", "L-SIGNPOST"):
+            n = prof["phrases"].get(h.code, {}).get(h.key, 0) if h.key else 0
+            if n:
+                h.message += "; the author uses this %d time%s in the corpus" % (n, "" if n == 1 else "s")
+                h.severity = "candidate"
+            continue
+        if h.severity != "warn":
+            continue
+        n = prof["codes"].get(h.code, 0)
+        if not n:
+            continue
+        own = n * 1000.0 / prof["words"]
+        mine = per_code[h.code] * 1000.0 / words
+        if ctx.habits_reliable() and per_code[h.code] >= 2 and mine > 1.5 * own:
+            h.message += " (%.1f per 1000 words here against %.1f in the corpus)" % (mine, own)
+            continue
+        h.severity = "candidate"
+        h.message += "; the author's corpus has this %d time%s (%.1f per 1000 words)" % (
+            n, "" if n == 1 else "s", own)
+    return hits
+
+
 def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
-               lexicon=None):
+               lexicon=None, habits=None, include_quotes=False):
     """Check text and return a CheckResult.
 
     dials are merged over the shipped defaults. rules default to the shipped
     universal rules when None. lines is an optional (first, last) filter.
+    habits is a corpus profile from Store.habit_profile; with it the author's
+    own habits are never reported above candidate.
     """
     doc = segment(text)
     merged = deep_merge(default_dials(), dials or {})
     rules = default_rules() if rules is None else rules
-    ctx = Ctx(doc, merged, lexicon, rules, voice_metrics)
-    hits = run_detectors(ctx, only)
+    ctx = Ctx(doc, merged, lexicon, rules, voice_metrics, habits, include_quotes)
+    hits = apply_habits(run_detectors(ctx, only), doc, ctx)
     uniq = {}
     for h in hits:
         key = (h.code, h.start, h.end)
         if key not in uniq or SEV_RANK[h.severity] > SEV_RANK[uniq[key].severity]:
             uniq[key] = h
     ordered = sorted(uniq.values(), key=lambda h: (h.start, h.code, h.end))
+    kept = []
     findings = []
     for h in ordered:
         line, end_line = doc.line_of(h.start), doc.line_of(max(h.start, h.end - 1))
         if lines and (end_line < lines[0] or line > lines[1]):
             continue
         xs, xe = excerpt_span(doc, h)
+        kept.append(h)
         findings.append({
             "id": "c%03d" % (len(findings) + 1),
             "instrument": "check",
@@ -168,15 +221,21 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
             "start": h.start,
             "end": h.end,
         })
-    return CheckResult(doc, findings, path)
+    return CheckResult(doc, findings, path, kept)
 
 
-def check_with_voice(text, store=None, **kw):
-    """Check text against a voice store, or against the defaults when store is None."""
+def check_with_voice(text, store=None, habits=True, **kw):
+    """Check text against a voice store, or against the defaults when store is None.
+
+    habits is True for the profile of the whole confirmed corpus, False for
+    none, or a profile from Store.habit_profile (the eval passes one that
+    leaves out the text under measurement).
+    """
     if store is None:
         return check_text(text, **kw)
+    prof = store.habit_profile() if habits is True else (habits or None)
     return check_text(text, dials=store.dials_override(), rules=store.rules(),
-                      voice_metrics=store.metrics_values(), **kw)
+                      voice_metrics=store.metrics_values(), habits=prof, **kw)
 
 
 def explain(code=None):
@@ -185,7 +244,12 @@ def explain(code=None):
     s = detect.CODES.get(code)
     if s is None:
         raise KeyError(code)
-    return "%s (%s)\n%s" % (s.code, s.family, s.explain)
+    out = "%s (%s)\n%s" % (s.code, s.family, s.explain)
+    if not code.startswith("F-") and code not in HABIT_EXEMPT and code not in ("L-MACHINE", "L-SIGNPOST"):
+        out += ("\nWith a voice, a warn from this code drops to candidate when the author's confirmed "
+                "corpus shows it too, unless the corpus has at least %d sentences and the draft has it "
+                "at least twice and above 1.5 times the corpus rate." % detect.HABIT_MIN_SENTENCES)
+    return out
 
 
 def dumps(obj):
