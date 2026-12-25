@@ -197,7 +197,7 @@ def apply_habits(hits, doc, ctx, habits_for=None):
     for h in hits:
         per_code[h.code] = per_code.get(h.code, 0) + 1
     for h in hits:
-        if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT:
+        if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT or h.code in ctx.sev_over:
             continue
         prof = habits_for(h)
         if not prof or not prof.get("words"):

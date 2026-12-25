@@ -1,0 +1,229 @@
+{
+  "about": "Round 3 shapes. Each shape has five positive and five negative synthetic sentences that share no content word stem with the round 3 probe lines, apart from the marker words the shape itself is defined by. Every positive must draw the code; no negative may.",
+  "shapes": {
+    "restate-generic": {
+      "code": "R-RESTATE",
+      "markers": [],
+      "pos": [
+        "The nightly backup stalls whenever the shared disk fills up with old snapshots. Everything stalls on the disk.",
+        "Our cron job retries the upload thrice before it gives up and alerts nobody. We get no alert.",
+        "Customers on the legacy plan cannot export invoices from the billing dashboard anymore. Folks lose the export.",
+        "The mobile client drops every queued message when the radio switches networks mid-sync. Messages vanish for everybody.",
+        "Shifting the thumbnail step out of the request path cut page loads roughly in half on mobile. Pages load quicker for folks."
+      ],
+      "neg": [
+        "The nightly backup stalls whenever the shared disk fills up with old snapshots. We shifted the snapshots to cold storage on Friday.",
+        "Our cron job retries the upload thrice before it gives up and alerts nobody. We added a pager hook.",
+        "Customers on the legacy plan cannot export invoices from the billing dashboard anymore. Folks lose 4 reports.",
+        "The mobile client drops every queued message when the radio switches networks mid-sync. It held.",
+        "Shifting the thumbnail step out of the request path cut page loads roughly in half on mobile. Folks noticed the `cdn` swap."
+      ]
+    },
+    "meta-text-subject": {
+      "code": "L-META",
+      "markers": [],
+      "pos": [
+        "This article covers the retry policy for webhooks.",
+        "Above is an overview of our deploy pipeline.",
+        "This guide walks you through rotating the signing keys.",
+        "Above is a recap of the incident timeline.",
+        "This tutorial describes how we shard the queue."
+      ],
+      "neg": [
+        "The article on webhooks was written by the platform group.",
+        "The guide has no examples yet.",
+        "Our runbook covers every alert we page on.",
+        "This route covers the admin pages.",
+        "Under the fold, the pricing table shrinks on tablets."
+      ]
+    },
+    "lesson-hindsight": {
+      "code": "L-LESSON",
+      "markers": [],
+      "pos": [
+        "In hindsight, the rollback plan deserved more attention.",
+        "What that outage showed us is that alerts need owners.",
+        "In retrospect, the cutover deserved a dry run.",
+        "The deeper lesson was about ownership.",
+        "What the incident told us is that queue depth matters most."
+      ],
+      "neg": [
+        "We undid the cutover on Tuesday.",
+        "The lesson plan for the workshop is on the wiki.",
+        "What that dashboard shows is queue depth per region.",
+        "In the retro, we listed four action items.",
+        "Hindsight bias renders postmortems obvious."
+      ]
+    },
+    "teaser-surprise": {
+      "code": "L-TEASER",
+      "markers": [],
+      "pos": [
+        "The profiler output stunned us.",
+        "This chart may shock you.",
+        "Nobody foresaw how it would go.",
+        "We never anticipated what the audit turned up.",
+        "You won't believe how tiny the patch was."
+      ],
+      "neg": [
+        "The profiler output stunned us with a 40 percent drop in allocations.",
+        "We anticipated the load spike and added a node.",
+        "Nobody saw the alert because the pager was muted.",
+        "I believe the lookup key is wrong.",
+        "The chart shocked the board into funding the rewrite."
+      ]
+    },
+    "analogy-general": {
+      "code": "L-ANALOGY",
+      "markers": [
+        "like",
+        "consider"
+      ],
+      "pos": [
+        "Sharding is like a library with many reading rooms.",
+        "It's like having a spare key under the mat.",
+        "Consider an airport that routes every bag through one belt.",
+        "Postgres is the Toyota Corolla of databases.",
+        "Type checking is the seatbelt of the codebase."
+      ],
+      "neg": [
+        "Postgres is the main store of the platform.",
+        "This is the size of the payload once compressed.",
+        "Consider an index on the email column.",
+        "Ada is the author of the parser.",
+        "It seems the token expired."
+      ]
+    },
+    "anim-temperament": {
+      "code": "P-ANIM",
+      "markers": [],
+      "pos": [
+        "The scheduler gets grumpy under heavy load.",
+        "Our proxy is fussy about trailing slashes.",
+        "The old printer was moody all winter.",
+        "The queue seems short-tempered at midnight.",
+        "The router holds a grudge against stale leases."
+      ],
+      "neg": [
+        "The regex is greedy.",
+        "Our designer is fussy about kerning.",
+        "Lazy loading keeps the bundle tiny.",
+        "The fan gets louder under heavy load.",
+        "We were happy with the rollout."
+      ]
+    },
+    "triad-predicate": {
+      "code": "L-TRIAD",
+      "markers": [],
+      "pos": [
+        "The new storage tier is durable, quiet and inexpensive.",
+        "Our group craved focus, calm and momentum.",
+        "It bends, it holds, it springs upright.",
+        "The dashboard felt cluttered, noisy and dated.",
+        "They ship, they measure, they adjust."
+      ],
+      "neg": [
+        "The outage, as it turns out, was a typo in a config map.",
+        "We bought eggs, milk and bread.",
+        "The formats are JSON, YAML and TOML.",
+        "It retried, and then it gave up.",
+        "Our router, an old one from the closet, rebooted twice."
+      ]
+    },
+    "steps-sequence": {
+      "code": "L-STEPS",
+      "markers": [],
+      "pos": [
+        "Open the panel, then pick a region, once that is done confirm the quota and finally save.",
+        "Install the agent, then register the host, once that is done enable the probe and finally restart.",
+        "Unpack the archive, go on to the config file, then run the installer and finish by restarting.",
+        "Clone the repo, then install the hooks, once that is done run the formatter and finally open a ticket.",
+        "Then copy the token into the shared vault for the ops group. Afterwards, rotate every old copy of it in the config. Finally, revoke the leaked one in the console."
+      ],
+      "neg": [
+        "Install the agent and then restart the host.",
+        "Lines must open with a hash and finish with a newline.",
+        "We went on to win the bid.",
+        "Once that is done, the host reboots.",
+        "Then the queue warmed up and latency dropped."
+      ]
+    },
+    "zerorel-plural": {
+      "code": "T-ZEROREL",
+      "markers": [],
+      "pos": [
+        "Most of the alerts operators silence are noise.",
+        "The reports managers request take a day to build.",
+        "All the tickets customers file get a reply within a day.",
+        "Half the scripts teams write never get merged.",
+        "The packages developers install drag in dozens of transitive deps."
+      ],
+      "neg": [
+        "The team members approve deploys daily.",
+        "The packages install cleanly.",
+        "Most alerts fire at night.",
+        "Operators silence most alerts at night.",
+        "The tests ran green."
+      ]
+    },
+    "notbut-far-anything": {
+      "code": "C-NOTBUT",
+      "markers": [
+        "far"
+      ],
+      "pos": [
+        "Far from slowing the team down, the audit freed up a whole afternoon.",
+        "The rollout was anything but calm.",
+        "This tool is more than a wrapper around curl.",
+        "Far from a bargain, the managed option doubled our bill.",
+        "The new pager rotation is anything but fair to the night shift."
+      ],
+      "neg": [
+        "The rollout was calm on the whole.",
+        "It took more than a day to rebuild the index.",
+        "Anything beyond the hash is ignored.",
+        "The delay was more than an hour.",
+        "From a distance the chart seems flat."
+      ]
+    },
+    "machine-result": {
+      "code": "L-MACHINE",
+      "markers": [
+        "result",
+        "involved"
+      ],
+      "pos": [
+        "The result is a cleaner workflow for every squad.",
+        "The net result was a calmer rotation.",
+        "The result is an improvement across the board.",
+        "It was a stressful quarter for all involved.",
+        "The net result is a simplification of the stack."
+      ],
+      "neg": [
+        "The result is a 40 percent lighter bundle.",
+        "The result was a timeout on every request.",
+        "Everybody involved signed off on Friday.",
+        "The result page lists every run.",
+        "We thanked each engineer involved."
+      ]
+    },
+    "appos-subject": {
+      "code": "A-APPOS",
+      "markers": [],
+      "pos": [
+        "The patch, a tiny change, landed on Monday.",
+        "Our router, the old one in the closet, rebooted twice.",
+        "The culprit, a stale DNS entry, took hours to track down.",
+        "Redis, the store every squad ran, was gone by noon.",
+        "The outage, an expired certificate, lasted an hour."
+      ],
+      "neg": [
+        "The outage, as it turns out, lasted an hour.",
+        "In the meantime, the tests pass.",
+        "The pears, the apples and a melon sat on the table.",
+        "When it failed, the squad reverted.",
+        "We kept the primary, the standby and a witness."
+      ]
+    }
+  }
+}

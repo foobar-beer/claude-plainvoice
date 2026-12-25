@@ -37,6 +37,7 @@
     "machine_words": "warn",
     "signposts": "warn"
   },
+  "severity": {},
   "facts": {
     "connective_max_share": 0.10,
     "connective_max_run": 1

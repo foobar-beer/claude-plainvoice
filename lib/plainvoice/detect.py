@@ -10,6 +10,7 @@ URLs never match. Quoted blocks are skipped because they hold someone else's
 words.
 """
 
+import bisect
 import json
 import re
 import statistics
@@ -24,7 +25,11 @@ from .segment import count_words as seg_count_words
 SEVERITIES = ("block", "warn", "candidate")
 # Below this many corpus sentences a measured voice rate is too thin to judge against.
 HABIT_MIN_SENTENCES = 60
-SEV_RANK = {"candidate": 0, "warn": 1, "block": 2}
+SEV_RANK = {"off": -1, "candidate": 0, "warn": 1, "block": 2}
+# dials.severity may set a code to any of these; off drops its findings.
+OVERRIDE_SEVERITIES = ("block", "warn", "candidate", "off")
+# Codes whose findings are always block, whatever a dial or rule says.
+LOCKED_BLOCK = ("F-DASH", "F-ATTR")
 DEFAULTS_DIR = Path(__file__).resolve().parents[2] / "defaults"
 
 RE_TOK = re.compile(r"[^\W_](?:[\w'-]*[^\W_])?")
@@ -180,15 +185,66 @@ def _wb(frag):
     return re.compile(r"(?<![\w'-])(" + frag + r")(?![\w'-])", re.I)
 
 
+def required_literal(pattern):
+    """The longest run of letters every match of pattern must contain, lowercased, or "".
+
+    Only the top level of the pattern counts. Groups, classes and escapes break
+    a run, a letter made optional by ?, * or {0, is dropped and a top-level
+    alternation means nothing is required. A detector can then skip a pattern
+    whose literal is absent from the text without running it.
+    """
+    runs, cur, depth, i, n = [], "", 0, 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            if cur:
+                runs.append(cur)
+            cur = ""
+            i += 2
+            continue
+        if c == "[":
+            j = pattern.find("]", i + 2)
+            if cur:
+                runs.append(cur)
+            cur = ""
+            i = n if j == -1 else j + 1
+            continue
+        if c == "(":
+            depth += 1
+            if cur:
+                runs.append(cur)
+            cur = ""
+        elif c == ")":
+            depth -= 1
+        elif depth == 0 and c == "|":
+            return ""
+        elif depth == 0 and c in "?*" or (depth == 0 and c == "{" and pattern[i + 1:i + 3] in ("0,", "0}")):
+            cur = cur[:-1]
+            if cur:
+                runs.append(cur)
+            cur = ""
+        elif depth == 0 and c.isalpha():
+            cur += c
+        else:
+            if cur:
+                runs.append(cur)
+            cur = ""
+        i += 1
+    if cur:
+        runs.append(cur)
+    best = max(runs, key=len) if runs else ""
+    return best.lower() if len(best) >= 3 else ""
+
+
 class Lexicon:
     def __init__(self, data):
         self.data = data
         self.machine = []
+        self.machine_lit = []
         for e in data.get("machine", []):
-            if isinstance(e, dict):
-                self.machine.append((_wb(e["re"]), e.get("severity")))
-            else:
-                self.machine.append((_wb(e), None))
+            frag = e["re"] if isinstance(e, dict) else e
+            self.machine.append((_wb(frag), e.get("severity") if isinstance(e, dict) else None))
+            self.machine_lit.append(required_literal(frag.lstrip("^")))
         sp = sorted(data.get("signposts", []), key=len, reverse=True)
         self.signpost = re.compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
                                    + r")(?![\w'-])", re.I)
@@ -227,6 +283,35 @@ def is_person(word, persons, before=""):
     if word[:1].isupper() and re.search(r"\bby\s+$", before):
         return True
     return False
+
+
+class Toks:
+    """The tokens of one text, found once and indexed by offset.
+
+    Detectors that look back from a match to its subject, or count the words
+    before it, ask this index instead of slicing and tokenizing the prefix
+    again, which kept them linear in the length of a sentence.
+    """
+
+    __slots__ = ("text", "m", "low", "starts", "ends")
+
+    def __init__(self, text):
+        self.text = text
+        self.m = list(RE_TOK.finditer(text))
+        self.low = [t.group(0).lower() for t in self.m]
+        self.starts = [t.start() for t in self.m]
+        self.ends = [t.end() for t in self.m]
+
+    def __len__(self):
+        return len(self.m)
+
+    def before(self, x):
+        """How many tokens end at or before offset x."""
+        return bisect.bisect_right(self.ends, x)
+
+    def at_or_after(self, x):
+        """The index of the first token that starts at or after offset x."""
+        return bisect.bisect_left(self.starts, x)
 
 
 def tokens(text, base=0):
@@ -305,6 +390,10 @@ class Ctx:
         self.units = list(doc.units) if include_quotes else doc.prose_units()
         extra = self.dial("personification", "person_nouns", default=[]) or []
         self.persons = set(self.lex.persons) | {str(x).lower() for x in extra}
+        self._m = {}
+        self._tk = {}
+        over = self.dial("severity", default={})
+        self.sev_over = {k: v for k, v in over.items() if v in OVERRIDE_SEVERITIES} if isinstance(over, dict) else {}
 
     def habit_rate(self, code):
         """The corpus rate of a code per 1000 words, or None without a corpus."""
@@ -326,15 +415,37 @@ class Ctx:
         return d
 
     def severity(self, code, default):
+        """The severity a code reports at.
+
+        A voice rule bound to the code decides first, then dials.severity,
+        then the detector's own default. F-DASH and F-ATTR are always block.
+        """
         r = self.bound.get(code)
-        sev = r["severity"] if r else default
-        if code in ("F-DASH", "F-ATTR"):
+        if r:
+            sev = r["severity"]
+        elif code in self.sev_over:
+            sev = self.sev_over[code]
+        else:
+            sev = default
+        if code in LOCKED_BLOCK:
             sev = "block"
         return sev
 
     def m(self, u):
         # Curly apostrophes read as straight ones; the length is the same, so offsets hold.
-        return self.doc.masked[u.start:u.end].replace("\u2019", "'").replace("\u2018", "'")
+        key = (u.start, u.end)
+        t = self._m.get(key)
+        if t is None:
+            t = self._m[key] = self.doc.masked[u.start:u.end].replace("\u2019", "'").replace("\u2018", "'")
+        return t
+
+    def tk(self, u):
+        """The token index of a unit's masked text, built once per unit."""
+        key = (u.start, u.end)
+        t = self._tk.get(key)
+        if t is None:
+            t = self._tk[key] = Toks(self.m(u))
+        return t
 
     def hit(self, code, sev, s, e, message, fix, whole=False, key=None):
         r = self.bound.get(code)
@@ -659,9 +770,9 @@ def d_split(ctx):
 
 @detector(("R-UNIFORM", "rhythm",
            "A paragraph of at least rhythm.uniform_min_sentences sentences whose lengths have a "
-           "standard deviation below rhythm.uniform_stdev words. Warn."))
+           "standard deviation below rhythm.uniform_stdev words. Candidate."))
 def d_uniform(ctx):
-    sev = ctx.severity("R-UNIFORM", "warn")
+    sev = ctx.severity("R-UNIFORM", "candidate")
     nmin = ctx.dial("rhythm", "uniform_min_sentences", default=4)
     limit = ctx.dial("rhythm", "uniform_stdev", default=3.0)
     for b in ctx.doc.blocks:
@@ -678,9 +789,9 @@ def d_uniform(ctx):
 
 @detector(("R-ONELINE", "rhythm",
            "A paragraph that is a single sentence of at most rhythm.one_line_paragraph_words words. "
-           "Warn."))
+           "Candidate."))
 def d_oneline(ctx):
-    sev = ctx.severity("R-ONELINE", "warn")
+    sev = ctx.severity("R-ONELINE", "candidate")
     limit = ctx.dial("rhythm", "one_line_paragraph_words", default=10)
     for b in ctx.doc.blocks:
         if b.kind == "paragraph" and len(b.units) == 1 and b.units[0].kind == "sentence":
@@ -732,9 +843,9 @@ RE_SO_MID = re.compile(r"(?<=[\s,;])so(?=\s+(?:I\b|(?i:you|we|they|he|she|it|the
 
 @detector(("R-SOCHAIN", "rhythm",
            "rhythm.so_chain or more clause joins with 'so' in one paragraph (sentence-initial So, "
-           "or ', so we ...'). Warn."))
+           "or ', so we ...'). Candidate."))
 def d_sochain(ctx):
-    sev = ctx.severity("R-SOCHAIN", "warn")
+    sev = ctx.severity("R-SOCHAIN", "candidate")
     limit = ctx.dial("rhythm", "so_chain", default=3)
     for b in ctx.doc.blocks:
         if b.kind not in ("paragraph", "list-item"):
@@ -809,6 +920,10 @@ RE_NOTBUT_STRONG = [re.compile(p, re.I) for p in (
     r"[\s\"')*_]*[.!]?[\s\"')*_]*$",
     # 'It is no longer a question of X but of Y.'
     r"\bno\s+longer\s+(?:a\s+(?:question|matter)\s+of|about)\b",
+    # 'Far from slowing us down, the audit sped things up.' 'Far from X, Y' opens on what it is not.
+    r"^[\s\"'(*_]*far\s+from\b[^.?!;]{1,80}?,",
+    # 'The rollout was anything but smooth.'
+    r"\banything\s+but\b",
     r"\b(?:is|are|was|were|does|do|did|has|have)n't\b[^.?!;]{1,80}?[,;]\s*(?:it|they|this|that|he|she|"
     r"we|you)(?:'s|'re|\s+is|\s+are|\s+was|\s+were)\b",
     r"\b(?:is|are|was|were)\s+not\b[^.?!;]{1,80}?[,;]\s*(?:it|they|this|that|he|she|we|you)(?:'s|'re|"
@@ -824,7 +939,8 @@ RE_NOTBUT_WEAK = [re.compile(p, re.I) for p in (
     r"\bnot\s+(?:just|only|merely|simply|so\s+much)\b",
     r"\bmore\s+than\s+(?:just|merely|simply)\b",
     r"\b(?:is|are|was|it's|that's|they're)\s+more\s+than\s+(?:a|an|the)\b(?!\s+(?:dozen|few|hundred|"
-    r"thousand|million|year|month|week|day|decade|minute|second|third|half|quarter|bit|handful)\b)",
+    r"thousand|million|year|month|week|day|hour|decade|minute|second|third|half|quarter|bit|handful|mile|meter|"
+    r"metre|foot|inch|gigabyte|megabyte|terabyte|percent)\b)",
     r"\bless\s+(?:about\s+)?(?!than\b)\w+(?:\s+\w+){0,4}?\s+than\b",
     r"\bin\s+reality\b",
     r"\bwhereas\b",
@@ -848,13 +964,15 @@ RE_AFFIRM_START = re.compile(r"^[\s\"'(*_]*(?:(?:it|this|that|they|he|she)(?:'s|
            "comma or a semicolon and any verb in the second half: 'We didn't add features, we removed "
            "them.'), 'doesn't just X, it Y', 'hardly X, it is Y', 'forget X', 'it would be a mistake to "
            "see X as Y', 'less X and more Y', 'when in reality', 'X was never the problem; Y was', 'no "
-           "longer a question of' or a negated sentence followed by one that reasserts ('It's not "
-           "about speed. It's about trust.'). These warn. The weaker 'not just', 'not only', 'more "
-           "than just', 'is more than a', 'less X than Y', 'in reality', 'whereas', 'far from', "
-           "'hardly', 'a distant second', 'comes second' and 'never the problem' are candidates when "
-           "contrast.candidates is on."))
+           "longer a question of', 'far from X, Y', 'anything but' or a negated sentence followed by one "
+           "that reasserts ('It's not about speed. It's about trust.'). The weaker 'not just', 'not "
+           "only', 'more than just', 'is more than a', 'less X than Y', 'in reality', 'whereas', 'is far "
+           "from', 'hardly', 'a distant second', 'comes second' and 'never the problem' are reported "
+           "only when contrast.candidates is on. All of them are candidates, since a contrast can be "
+           "honest, above all when it carries a reason; a voice rule bound to C-NOTBUT or "
+           "dials.severity raises them."))
 def d_notbut(ctx):
-    strong = ctx.severity("C-NOTBUT", "warn")
+    strong = ctx.severity("C-NOTBUT", "candidate")
     weak = ctx.severity("C-NOTBUT", "candidate") if ctx.dial("contrast", "candidates", default=True) else None
     fix = "say the positive claim once; drop the thing it is not"
     spans = []
@@ -878,11 +996,12 @@ def d_notbut(ctx):
             if RE_AFFIRM_START.match(ctx.m(u)) or same_subject:
                 spans.append((prev.start, u.end, strong, "negation then reassertion across two sentences"))
         prev = u
-    seen = []
+    reach = -1
     for s, e, sev, msg in sorted(spans, key=lambda x: (x[0], -SEV_RANK[x[2]])):
-        if any(a <= s < b for a, b in seen):
+        # Spans come in start order, so one overlaps an earlier one exactly when it starts before the furthest end.
+        if s < reach:
             continue
-        seen.append((s, e))
+        reach = e
         yield ctx.hit("C-NOTBUT", sev, s, e, msg, fix)
 
 
@@ -966,21 +1085,27 @@ def d_neg2(ctx):
 
 # Personification -----------------------------------------------------
 
-def _subject_before(text, lex):
-    """Find the subject head of the clause that ends where text ends.
+# How far back the subject search walks. A subject further away than this is no longer in reach.
+SUBJECT_REACH = 60
 
-    Returns (word, prefix) or (None, None) when there is no subject, as with an
-    imperative.
+
+def _subject_before(tk, x):
+    """Find the subject head of the clause that ends at offset x of tk's text.
+
+    Returns (word, offset of the word) or (None, None) when there is no
+    subject, as with an imperative.
     """
-    toks = list(RE_TOK.finditer(text))
-    i = len(toks) - 1
+    text, toks, low = tk.text, tk.m, tk.low
+    n = tk.before(x)
+    lo = max(-1, n - 1 - SUBJECT_REACH)
+    i = n - 1
     crossed = False
-    while i >= 0:
+    while i > lo:
         t = toks[i]
-        gap = text[t.end():toks[i + 1].start()] if i + 1 < len(toks) else text[t.end():]
-        if re.search(r"[,;:()\"]", gap):
+        gap = text[t.end():toks[i + 1].start()] if i + 1 < n else text[t.end():x]
+        if RE_SUBJ_GAP.search(gap):
             break
-        w = t.group(0).lower()
+        w = low[i]
         if w in ("and", "but", "or", "nor"):
             crossed = True
             break
@@ -990,26 +1115,32 @@ def _subject_before(text, lex):
             i -= 1
             continue
         if w in ("that", "which") and i > 0:
-            ante = toks[i - 1].group(0)
-            return ante, text[:toks[i - 1].start()]
-        return t.group(0), text[:t.start()]
+            return toks[i - 1].group(0), toks[i - 1].start()
+        return t.group(0), t.start()
     if crossed:
         # With a shared subject, take the head of the clause before the conjunction.
-        start = 0
-        for j in range(i - 1, -1, -1):
+        start = lo + 1
+        for j in range(i - 1, lo, -1):
             gap = text[toks[j].end():toks[j + 1].start()]
-            if re.search(r"[,;:()\"]", gap) or toks[j].group(0).lower() in CLAUSE_WORDS:
+            if RE_SUBJ_GAP.search(gap) or low[j] in CLAUSE_WORDS:
                 start = j + 1
                 break
-        clause = toks[start:i]
-        for k, t in enumerate(clause):
-            w = t.group(0).lower()
-            if k > 0 and (w in MODALS_AUX or w in IRREG_PAST or re.search(r"(?:s|ed)$", w)) \
-                    and clause[k - 1].group(0).lower() not in DETS:
-                return clause[k - 1].group(0), text[:clause[k - 1].start()]
-        if clause:
-            return clause[-1].group(0), text[:clause[-1].start()]
+        for k in range(start + 1, i):
+            w = low[k]
+            if (w in MODALS_AUX or w in IRREG_PAST or RE_S_ED.search(w)) and low[k - 1] not in DETS:
+                return toks[k - 1].group(0), toks[k - 1].start()
+        if i > start:
+            return toks[i - 1].group(0), toks[i - 1].start()
     return None, None
+
+
+RE_SUBJ_GAP = re.compile(r"[,;:()\"]")
+RE_S_ED = re.compile(r"(?:s|ed)$")
+
+
+def _before_window(text, at):
+    """The few characters before offset at, enough to see 'by ' in front of a name."""
+    return text[max(0, at - 16):at]
 
 
 NOUN_CUE = {"is", "are", "was", "were", "be", "been", "being", "am", "the", "a", "an", "my", "your",
@@ -1028,18 +1159,23 @@ RE_ADJ_SHAPE = re.compile(r"(?:ed|en|ing|al|ive|ful|ous|ic|able|ible|less|ent|an
 RE_PARTICIPLE = re.compile(r"(?:ed|en|wn|ght|ood|ost|elt|eft)$")
 
 
-def _not_a_predicate(mt, vs, ve):
-    """True when the lexicon word at mt[vs:ve] is used as a noun or an adjective.
+RE_PUNCT_AHEAD = re.compile(r"\s*[,;:.!?]")
+
+
+def _not_a_predicate(tk, vs, ve):
+    """True when the lexicon word at tk.text[vs:ve] is used as a noun or an adjective.
 
     In 'was trust' or 'a hope' the determiner or copula right before the word
     makes it a noun. In 'an implied thought' adjectives sit between the
     determiner and the word. In 'the expected result' or 'use trusted keys' a
     participle modifies the noun right after it, so it is no predicate.
     """
+    mt = tk.text
     word = mt[vs:ve].strip().lower()
     if word.startswith(("is ", "are ", "was ", "were ")):
         return False
-    before = [t.lower() for t in RE_TOK.findall(mt[:vs])]
+    n = tk.before(vs)
+    before = tk.low[max(0, n - 5):n]
     if before and before[-1] in NOUN_CUE:
         return True
     k = len(before) - 1
@@ -1051,11 +1187,11 @@ def _not_a_predicate(mt, vs, ve):
     if steps and k >= 0 and before[k] in NOUN_CUE:
         return True
     if " " not in word and RE_PARTICIPLE.search(word):
-        after = RE_TOK.findall(mt[ve:])
-        nxt = after[0].lower() if after else ""
+        j = tk.at_or_after(ve)
+        nxt = tk.low[j] if j < len(tk) else ""
         noun_next = (bool(nxt) and nxt.isalpha() and nxt not in STOP and nxt not in PREPS
                      and nxt not in PERSON_PRONOUNS and nxt not in AUX_SKIP and not nxt.endswith("ly")
-                     and not re.match(r"\s*[,;:.!?]", mt[ve:]))
+                     and not RE_PUNCT_AHEAD.match(mt, ve))
         if noun_next and (not before or before[-1] in PREPS or before[-1] in BASE_VERBS
                           or before[-1] in CLAUSE_WORDS):
             return True
@@ -1070,7 +1206,11 @@ def _not_a_predicate(mt, vs, ve):
            "'by', a role noun from the lexicon, or a noun the voice adds in "
            "personification.person_nouns. A participle that modifies the noun after it ('the expected "
            "result', 'an implied thought') is no predicate. A thing that owns a human trait ('the "
-           "router has a short temper', 'a cache with a long memory', 'its moods') counts too. "
+           "router has a short temper', 'a cache with a long memory', 'holds a grudge', 'its moods') "
+           "counts too. So does a thing given a mood or temperament by a linking verb and an "
+           "adjective of emotion ('the scheduler gets grumpy under load', 'the parser is fussy about "
+           "whitespace', 'a short-tempered proxy'). Greedy, lazy, eager and kin count only with a "
+           "complement ('eager to retry'), since bare they are technical terms. "
            "Candidate."))
 def d_anim(ctx):
     sev = ctx.severity("P-ANIM", "candidate")
@@ -1079,20 +1219,21 @@ def d_anim(ctx):
         if u.kind == "heading":
             continue
         mt = ctx.m(u)
+        tk = ctx.tk(u)
         found = [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate.finditer(mt)]
         found += [(m.start(1), m.end(1), m.start(0)) for m in ctx.lex.animate_aux.finditer(mt)]
         for vs, ve, ms in found:
-            if ms == vs and _not_a_predicate(mt, vs, ve):
+            if ms == vs and _not_a_predicate(tk, vs, ve):
                 continue
-            subj, prefix = _subject_before(mt[:ms] if ms < vs else mt[:vs], ctx.lex)
+            subj, at = _subject_before(tk, ms if ms < vs else vs)
             if subj is None:
                 continue
             if subj.lower() in DETS or subj.lower() in PREPS or subj.lower() in RELS:
                 continue
-            if is_person(subj, ctx.persons, prefix or ""):
+            if is_person(subj, ctx.persons, _before_window(mt, at)):
                 continue
             s, e = u.start + vs, u.start + ve
-            key = (u.n, len(prefix or ""))
+            key = (u.n, at)
             if key in seen:
                 continue
             seen.append(key)
@@ -1111,17 +1252,58 @@ def d_anim(ctx):
 
 # Grammar habits ------------------------------------------------------
 
-def _is_finite(w, subj):
+BE_HAVE = {"is", "are", "was", "were", "am", "has", "had", "have"}
+COMMON_PAST = {"went", "came", "ran", "won", "did", "got", "sat", "stood", "fell", "grew", "rose", "drew",
+               "ended", "landed", "settled"}
+
+
+def verb_form(w):
+    """The finite form a word can take: past, aux, s, base or None.
+
+    This is the one finite-verb test every detector shares. past covers
+    irregular pasts and -ed words that are not nouns; aux covers modals,
+    be, have and their negations; s is a third-person -s form; base is a
+    plain verb from BASE_VERBS.
+    """
+    w = w.lower()
     if w in DETS or w in PREPS or w in RELS or w in CLAUSE_WORDS:
-        return False
-    if w in MODALS_AUX or w in IRREG_PAST:
+        return None
+    if w in MODALS_AUX or w in BE_HAVE or w in _NEG_AUX:
+        return "aux"
+    if w in IRREG_PAST or w in COMMON_PAST or (len(w) > 3 and w.endswith("ed") and w not in NOUNS_ED_ING):
+        return "past"
+    if len(w) > 2 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return "s"
+    if w in BASE_VERBS:
+        return "base"
+    return None
+
+
+def is_finite(w, subj="noun", strict=False):
+    """True when w can be the finite verb of a clause whose subject is subj.
+
+    subj is a pronoun (he, she, it, i, you, we, they) or "noun", which agrees
+    with both the -s form and the base form. strict asks for a word that is
+    hard to read as anything else, so it drops base forms and short -s words.
+    """
+    f = verb_form(w)
+    if f in ("past", "aux"):
         return True
-    if len(w) > 3 and w.endswith("ed"):
-        return True
-    if subj in ("he", "she", "it", "noun") and len(w) > 2 and w.endswith("s") and not w.endswith("ss"):
-        return True
-    if subj in ("i", "you", "we", "they", "noun") and w in BASE_VERBS:
-        return True
+    if f == "s":
+        return subj in ("he", "she", "it", "noun") and (not strict or (len(w) > 3 and w.lower() not in STOP))
+    if f == "base":
+        return not strict and subj in ("i", "you", "we", "they", "noun")
+    return False
+
+
+def finite_in(words):
+    """True when a run of lowercase words holds a finite verb: 'we moved the parser'."""
+    for k, w in enumerate(words):
+        f = verb_form(w)
+        if f == "aux" or (f == "past" and (k > 0 or w in IRREG_PAST or w in COMMON_PAST)):
+            return True
+        if f == "s" and k > 0 and len(w) > 3 and words[k - 1] not in DETS and words[k - 1] not in PREPS:
+            return True
     return False
 
 
@@ -1138,6 +1320,12 @@ ADVERB_GAP = {"never", "always", "really", "actually", "just", "still", "also", 
               "sometimes", "usually", "simply", "only", "even", "rarely", "seldom", "hardly", "now",
               "then", "almost", "nearly", "finally", "quietly", "barely", "not", "ever", "first", "later",
               "eventually", "probably", "certainly"}
+
+
+def _plural_noun(w):
+    """A bare plural noun that can open a clause: users, servers, customers."""
+    return (w.isalpha() and len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is"))
+            and w not in STOP and w not in PREPS and w not in DETS and w not in CLAUSE_WORDS)
 
 
 def _plain_verb(w):
@@ -1163,7 +1351,7 @@ def zero_relatives(text, base=0):
                 v = j + 1
                 while v < len(low) and low[v] in ADVERB_GAP and clean_gap(v - 1, v):
                     v += 1
-                if v < len(low) and clean_gap(v - 1, v) and _is_finite(low[v], low[j]):
+                if v < len(low) and clean_gap(v - 1, v) and is_finite(low[v], low[j]):
                     out.append((base + toks[i].start(), base + toks[v].end()))
             continue
         if w not in DETS:
@@ -1201,7 +1389,17 @@ def zero_relatives(text, base=0):
                 while v + 1 < len(toks) and low[v] in ADVERB_GAP and clean_gap(v, v + 1):
                     v += 1
                 agree = QUANT_SUBJ.get(subj, subj)
-                if _is_finite(low[v], agree) or (agree in ("i", "you", "we", "they") and _plain_verb(low[v])):
+                if is_finite(low[v], agree) or (agree in ("i", "you", "we", "they") and _plain_verb(low[v])):
+                    end = v
+            elif (low[j].endswith("s") and not low[j].endswith("ss") and low[j] not in STOP
+                  and _plural_noun(subj) and j + 2 < len(toks) and clean_gap(j + 1, j + 2)):
+                # In 'the errors users see' a plural head, a bare plural subject and a plural verb make the
+                # clause. A singular head ('the team members review') reads as a compound noun.
+                v = j + 2
+                while v + 1 < len(toks) and low[v] in ADVERB_GAP and clean_gap(v, v + 1):
+                    v += 1
+                if is_finite(low[v], "they") or (verb_form(low[v]) is None and _plain_verb(low[v])
+                                                 and not low[v].endswith("s")):
                     end = v
             elif subj in SUBJ_DET and j + 3 < len(toks) and clean_gap(j + 1, j + 2) and clean_gap(j + 2, j + 3):
                 noun = low[j + 2]
@@ -1209,7 +1407,7 @@ def zero_relatives(text, base=0):
                 if noun not in DETS and noun not in PREPS and noun not in RELS and noun not in STOP:
                     if verb in BASE_VERBS and verb not in IRREG_PAST and not noun.endswith("s"):
                         pass
-                    elif _is_finite(verb, "noun"):
+                    elif is_finite(verb, "noun"):
                         end = j + 3
             if end is not None:
                 out.append((base + toks[i].start(), base + toks[end].end()))
@@ -1282,18 +1480,6 @@ def _noun_before_that(low, i):
     return True
 
 
-def _verbish(w, plural_subject=True):
-    if w in MODALS_AUX or w in IRREG_PAST or w in _NEG_AUX:
-        return True
-    if w in DETS or w in PREPS or w in RELS or w in CLAUSE_WORDS or w in SUBJ_PRON:
-        return False
-    if len(w) > 3 and w.endswith("ed"):
-        return True
-    if len(w) > 2 and w.endswith("s") and not w.endswith("ss"):
-        return True
-    return plural_subject and w in BASE_VERBS
-
-
 def overt_relatives(text):
     """Count overt relative 'that', the counterpart of a zero relative.
 
@@ -1331,12 +1517,12 @@ def overt_relatives(text):
                 n += 1
             continue
         if nxt in SUBJ_DET and nxt != "a" and j + 2 < len(low):
-            if low[i - 1] not in COMPLEMENT_NOUNS and low[j + 1] not in STOP and _verbish(low[j + 2]):
+            if low[i - 1] not in COMPLEMENT_NOUNS and low[j + 1] not in STOP and is_finite(low[j + 2]):
                 n += 1
             continue
         plural = (low[i - 1].endswith("s") and not low[i - 1].endswith("ss")) or low[i - 1] in (
             "people", "those", "ones", "children", "men", "women", "data")
-        if _verbish(nxt, plural):
+        if is_finite(nxt, "noun" if plural else "he"):
             n += 1
         elif plural and nxt.isalpha() and nxt not in STOP and nxt not in PREPS and nxt not in CLAUSE_WORDS \
                 and not nxt.endswith("ly"):
@@ -1373,43 +1559,52 @@ APPOS_PREV_STOP = {"however", "though", "too", "yes", "no", "well", "now", "then
                    "indeed", "meanwhile", "otherwise", "said", "says", "asked", "wrote", "replied"}
 
 
-COMMON_PAST = {"went", "came", "ran", "won", "did", "got", "sat", "stood", "fell", "grew", "rose", "drew",
-               "ended", "landed", "settled"}
+RE_CLAUSE_PUNCT = re.compile(r"[,;]")
+RE_AND_OR = re.compile(r"\b(?:and|or)\b", re.I)
+RE_END_PUNCT = re.compile(r"[.!?]")
+RE_AND_OR_DET = re.compile(r"\b(?:and|or)\s+(?:a|an|the)\b", re.I)
+RE_COMMA_AHEAD = re.compile(r"[ \t]*,")
 
 
-def _has_finite(words):
-    for k, w in enumerate(words):
-        if w in MODALS_AUX or w in IRREG_PAST or w in COMMON_PAST or w in ("is", "are", "was", "were", "am", "has",
-                                                                            "had", "have"):
-            return True
-        if len(w) > 3 and w.endswith("ed") and k > 0:
-            return True
-        if k > 0 and len(w) > 3 and w.endswith("s") and not w.endswith("ss") and words[k - 1] not in DETS \
-                and words[k - 1] not in PREPS:
-            return True
-    return False
+def _next_at(positions, x):
+    """The first position at or after x, or None."""
+    i = bisect.bisect_left(positions, x)
+    return positions[i] if i < len(positions) else None
 
 
-def bare_appositives(mt):
+def bare_appositives(mt, tk=None):
     """Spans of ', the X ...' that renames the noun before the comma.
 
     The phrase runs from the comma to the end of the sentence or the next
     comma. It is no appositive when the text before the comma has no main
     verb ('In the end, the tests pass'), opens with a subordinator ('When it
     failed, the team rolled back'), when the phrase is itself a clause (det,
-    noun, finite verb) or when it is one item of a list.
+    noun, finite verb) or when it is one item of a list. Every position is
+    found once up front, so the cost grows with the text and not with the
+    square of it.
     """
+    tk = tk or Toks(mt)
+    punct = [m.start() for m in RE_CLAUSE_PUNCT.finditer(mt)]
+    andor = [m.start() for m in RE_AND_OR.finditer(mt)]
+    ends = [m.start() for m in RE_END_PUNCT.finditer(mt)]
     out = []
     for m in RE_APPOS_BARE.finditer(mt):
-        before = mt[:m.start()]
-        clause_start = max(before.rfind(","), before.rfind(";"))
-        head = [w.lower() for w in RE_TOK.findall(before[clause_start + 1:])]
+        i = bisect.bisect_left(punct, m.start())
+        clause_start = punct[i - 1] if i else -1
+        lo, hi = tk.at_or_after(clause_start + 1), tk.before(m.start())
+        head = tk.low[lo:hi]
         if not head or head[0] in SUBORDINATORS or head[-1] in APPOS_PREV_STOP or head[-1] in STOP \
                 or head[-1].endswith("ly") or head[-1].isdigit():
             continue
-        if clause_start == -1 and not _has_finite(head):
+        c = RE_COMMA_AHEAD.match(mt, m.end())
+        after = tk.at_or_after(c.end()) if c else len(tk)
+        # In 'The fix, a one-line patch, landed' an aside between commas follows the subject and its verb follows the aside.
+        subject_slot = (clause_start == -1 and c is not None and after < len(tk) and len(head) <= 4
+                        and (head[0] in DETS or tk.m[tk.at_or_after(0)].group(0)[:1].isupper())
+                        and is_finite(tk.low[after], "noun", strict=True))
+        if clause_start == -1 and not finite_in(head) and not subject_slot:
             continue
-        phrase = [w.lower() for w in RE_TOK.findall(m.group(0))]
+        phrase = tk.low[tk.at_or_after(m.start()):tk.before(m.end())]
         if len(phrase) < 2:
             continue
         # det noun verb: 'the tests passed' is a clause, not a name.
@@ -1417,15 +1612,16 @@ def bare_appositives(mt):
         while k < len(phrase) - 1 and RE_ADJ_SHAPE.search(phrase[k]) and phrase[k] not in STOP:
             k += 1
         nxt = phrase[k + 1] if k + 1 < len(phrase) else ""
-        if nxt and (nxt in MODALS_AUX or nxt in IRREG_PAST or nxt in ("is", "are", "was", "were", "has", "had")
-                    or (len(nxt) > 3 and nxt.endswith("ed"))
-                    or (nxt.endswith("s") and not nxt.endswith("ss") and len(nxt) > 3 and nxt not in STOP)):
+        if nxt and is_finite(nxt, "noun", strict=True):
             continue
-        rest = mt[m.end():]
         # A list such as 'apples, the pears and a melon' is no appositive.
-        if re.match(r"[ \t]*,[^.!?]*?\b(?:and|or)\b", rest) or re.search(r"\b(?:and|or)\s+(?:a|an|the)\b", m.group(0)):
+        if c and not subject_slot:
+            ao, stop = _next_at(andor, c.end()), _next_at(ends, c.end())
+            if ao is not None and (stop is None or ao < stop):
+                continue
+        if RE_AND_OR_DET.search(m.group(0)):
             continue
-        if clause_start != -1 and re.search(r"\b(?:and|or)\s*$", before[clause_start + 1:].strip() + " "):
+        if clause_start != -1 and head[-1] in ("and", "or"):
             continue
         out.append((m.start(), m.end()))
     return out
@@ -1447,7 +1643,7 @@ def d_appos(ctx):
     for u in ctx.units:
         if u.kind == "heading":
             continue
-        for s, e in bare_appositives(ctx.m(u)):
+        for s, e in bare_appositives(ctx.m(u), ctx.tk(u)):
             if u.start + s in seen:
                 continue
             yield ctx.hit("A-APPOS", sev, u.start + s, u.start + e, "bare appositive that renames the noun before it",
@@ -1464,22 +1660,43 @@ def d_appos(ctx):
            "author's confirmed corpus uses is a candidate that says how often."))
 def d_machine(ctx):
     default = ctx.dial("lexicon", "machine_words", default="warn")
-    seen = set()
+    # Unanchored entries run once over all units joined, which is far cheaper than once per unit.
+    # Anchored entries ('^...') only ever match at a unit's start.
+    sep = "\n\n"
+    texts, starts, pos = [], [], 0
     for u in ctx.units:
-        mt = ctx.m(u)
-        for rx, own in ctx.lex.machine:
-            sev = ctx.severity("L-MACHINE", own or default) if "L-MACHINE" in ctx.bound else (own or default)
-            if not _sev_ok(sev):
+        starts.append(pos)
+        texts.append(ctx.m(u))
+        pos += len(texts[-1]) + len(sep)
+    joined = sep.join(texts)
+    lower = joined.lower()
+    covered = bytearray(len(ctx.doc.masked) + 1)
+    found = []
+    for order, (rx, own) in enumerate(ctx.lex.machine):
+        lit = ctx.lex.machine_lit[order]
+        if lit and lit not in lower:
+            continue  # the entry cannot match without its literal
+        sev = ctx.severity("L-MACHINE", own or default)
+        if not _sev_ok(sev):
+            continue
+        if rx.pattern.startswith("^"):
+            hits = [(k, m) for k, mt in enumerate(texts) for m in [rx.match(mt)] if m]
+        else:
+            hits = []
+            for m in rx.finditer(joined):
+                k = bisect.bisect_right(starts, m.start(1)) - 1
+                if m.end(1) <= starts[k] + len(texts[k]):
+                    hits.append((k, m))
+        for k, m in hits:
+            off = ctx.units[k].start - starts[k] if not rx.pattern.startswith("^") else ctx.units[k].start
+            a, b = off + m.start(1), off + m.end(1)
+            if any(covered[a:b]):
                 continue
-            for m in rx.finditer(mt):
-                key = (u.start + m.start(1), u.start + m.end(1))
-                if any(a <= key[0] < b or key[0] <= a < key[1] for a, b in seen):
-                    continue
-                seen.add(key)
-                yield ctx.hit("L-MACHINE", sev, key[0], key[1],
-                              "machine-prose phrase '%s'" % m.group(1).strip(),
-                              "say the concrete thing this phrase stands in for, or cut it",
-                              key=rx.pattern)
+            covered[a:b] = b"\x01" * (b - a)
+            found.append((a, b, sev, m.group(1).strip(), rx.pattern))
+    for a, b, sev, phrase, pat in sorted(found):
+        yield ctx.hit("L-MACHINE", sev, a, b, "machine-prose phrase '%s'" % phrase,
+                      "say the concrete thing this phrase stands in for, or cut it", key=pat)
 
 
 @detector(("L-SIGNPOST", "lexicon",
@@ -1516,16 +1733,22 @@ def d_qa(ctx):
 
 
 RE_STEP_START = re.compile(r"^[\s\"'(*_]*(first(?:ly)?|second(?:ly)?|third(?:ly)?|then|next|after\s+that|"
-                           r"afterwards?|finally|lastly|last)\b(?!\s+(?:time|of|one|week|year|month|day|"
-                           r"night|thing|step)\b)", re.I)
-RE_STEP_MID = re.compile(r"(?:[,;]\s+|\band\s+|\s-\s+)(then|next|after\s+that|afterwards?|finally|lastly)\b"
+                           r"afterwards?|finally|lastly|last|to\s+(?:start|begin)(?:\s+with)?|"
+                           r"(?:(?:you|we|i)\s+(?:can\s+|should\s+|will\s+|'ll\s+)?)?(?:start|begin)(?:\s+off)?\s+"
+                           r"(?:by|with))\b(?!\s+(?:time|of|one|week|year|month|day|night|thing|step)\b)", re.I)
+RE_STEP_MID = re.compile(r"(?:[,;]\s+|\band\s+|\s-\s+)(then|next|after\s+that|afterwards?|finally|lastly|"
+                         r"(?:move|go)\s+on\s+to|(?:end|finish|wrap\s+up)\s+(?:by|with)|"
+                         r"once\s+(?:that|this|it)(?:'s|\s+is)\s+(?:done|in\s+place|finished)|"
+                         r"when\s+(?:that|this|it)(?:'s|\s+is)\s+done)\b"
                          r"|\bstep\s+(?:\d+|one|two|three|four)\b|(?<![\w(])\(?\d\)(?=\s)", re.I)
 
 
 @detector(("L-STEPS", "layout",
-           "Three or more sequential steps written inside one prose paragraph (first, then, next, "
-           "after that, finally, step 2, (3) ...). A candidate, since a numbered list or a table may serve "
-           "the reader better."))
+           "Three or more sequential steps written inside one prose paragraph, marked by sequence words "
+           "(first, start by, begin with, then, next, after that, move on to, end with, finally, once that "
+           "is done, step 2, (3) ...). One sentence can hold all three ('Begin with the tests, move on to "
+           "the docs and end with the changelog.'). A candidate, since a numbered list or a table may "
+           "serve the reader better."))
 def d_steps(ctx):
     sev = ctx.severity("L-STEPS", "candidate")
     for b in ctx.doc.blocks:
@@ -1544,9 +1767,10 @@ def d_steps(ctx):
 
 
 @detector(("L-TITLECASE", "layout",
-           "A heading in title case. It warns when two or more major words are capitalized, or a "
-           "minor word such as of, the or with. It is a candidate when only one major word is, since "
-           "that may be a name. All-caps words and words with inner capitals are ignored."))
+           "A heading in title case, meaning two or more major words are capitalized, a minor word such "
+           "as of, the or with is, or the one major word after the first is. All-caps words and words "
+           "with inner capitals are ignored. Candidate, since names and product titles are capitalized "
+           "too."))
 def d_titlecase(ctx):
     for u in ctx.units:
         if u.kind != "heading":
@@ -1558,13 +1782,11 @@ def d_titlecase(ctx):
         minor_cap = [t for t in rest if t[0].lower() in MINOR and t[0][0].isupper() and not t[0].isupper()]
         major = [t for t in rest if t[0].lower() not in MINOR and not t[0].isupper()
                  and not any(c.isupper() for c in t[0][1:])]
-        if minor_cap or (len(major) >= 2 and all(t[0][0].isupper() for t in major)):
-            sev = "warn"
-        elif len(major) == 1 and major[0][0][0].isupper():
-            sev = "candidate"
-        else:
+        if not (minor_cap or (len(major) >= 2 and all(t[0][0].isupper() for t in major))
+                or (len(major) == 1 and major[0][0][0].isupper())):
             continue
-        yield ctx.hit("L-TITLECASE", ctx.severity("L-TITLECASE", sev), u.start, u.end,
+        # Names and product titles are capitalized in honest headings too, so this stays a candidate.
+        yield ctx.hit("L-TITLECASE", ctx.severity("L-TITLECASE", "candidate"), u.start, u.end,
                       "title-case heading", "use sentence case", whole=True)
 
 
@@ -1574,9 +1796,9 @@ RE_BOLDLEAD = re.compile("^(?:[-*+]|\\d{1,9}[.)])[ \\t]+(?:\\[[ xX]\\][ \\t]+)?(
 
 @detector(("L-BOLDLEAD", "layout",
            "A bullet that opens with a bold label and a colon ('- **Speed**: ...' or "
-           "'- **Speed:** ...') or a bold label and a dash. Warn."))
+           "'- **Speed:** ...') or a bold label and a dash. Candidate."))
 def d_boldlead(ctx):
-    sev = ctx.severity("L-BOLDLEAD", "warn")
+    sev = ctx.severity("L-BOLDLEAD", "candidate")
     src = ctx.doc.source
     for b in ctx.doc.blocks:
         if b.kind != "list-item" or b.raw_start < 0:
@@ -1592,9 +1814,9 @@ def d_boldlead(ctx):
 
 @detector(("L-EMOJI", "layout",
            "An emoji used as a bullet (a list item or paragraph line that starts with one) or an "
-           "emoji anywhere in a heading. Warn."))
+           "emoji anywhere in a heading. Candidate."))
 def d_emoji(ctx):
-    sev = ctx.severity("L-EMOJI", "warn")
+    sev = ctx.severity("L-EMOJI", "candidate")
     msk = ctx.doc.masked
     for b in ctx.doc.blocks:
         if b.kind == "heading" and b.units:
@@ -1613,128 +1835,233 @@ RE_TRIAD = re.compile(r"(?<![\w'-])[\w'-]+(?:[ \t]+[\w'-]+){0,2},[ \t\n]+[\w'-]+
                       r"[ \t\n]+(?:and|or)[ \t\n]+[\w'-]+")
 
 
-def find_triads(ctx):
-    """(word position, start, end) of every 'X, Y and Z' triple in the units read."""
-    found = []
-    pos = 0
-    for u in ctx.units:
-        mt = ctx.m(u)
-        for m in RE_TRIAD.finditer(mt):
-            w = pos + len(RE_TOK.findall(mt[:m.start()]))
-            found.append((w, u.start + m.start(), u.start + m.end()))
-        pos += u.words
-    return found
-
-
 RE_ANAPHORA = re.compile(r"(?<![\w'-])(?P<w>[A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*)?)\s+[^,;.!?]{1,40}?,\s+(?P=w)\s+"
                          r"[^,;.!?]{1,40}?,?\s+(?:(?:and|or)\s+)?(?P=w)\b", re.I)
-ANAPHORA_SKIP = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "is", "it"}
+ANAPHORA_SKIP = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "is"}
+RE_TAIL = re.compile(r"[.!?\s\"')*_]+$")
+RE_LIST_SPLIT = re.compile(r",|\s+(?:and|or)\s+")
+RE_PRED_LIST = re.compile(r"(?P<a>[\w'-]+(?:[ \t]+[\w'-]+)?),[ \t]+(?P<b>[\w'-]+(?:[ \t]+[\w'-]+)?),?[ \t]+(?:and|or)"
+                          r"[ \t]+(?P<c>[\w'-]+(?:[ \t]+[\w'-]+)?)$")
+COPULAS = {"is", "are", "was", "were", "be", "been", "feels", "felt", "feel", "looks", "looked", "seems",
+           "seemed", "stays", "stayed", "remains", "remained", "becomes", "became", "sounds", "sounded"}
+RE_ABSTRACT = re.compile(r"(?:ity|ness|ion|ment|ance|ence|dom|ship|ism|cy|th)$")
 
 
-def anaphoric_triples(mt):
-    """Spans of three coordinated items that open with the same word: 'easier to X, easier to Y and easier to Z'."""
-    out = []
-    for m in RE_ANAPHORA.finditer(mt):
-        if m.group("w").lower() in ANAPHORA_SKIP:
-            continue
-        out.append((m.start(), m.end(), m.group("w")))
-    return out
+def _bare_items(items, participles=False):
+    """True when every item is one or two plain lowercase words with no determiner or verb.
+
+    After a linking verb a participle is an adjective ('felt cluttered, noisy and dated'), so
+    participles may be allowed.
+    """
+    for it in items:
+        ws = it.split()
+        if not ws or len(ws) > 2 or ws[0].lower() in DETS or ws[0].lower() in STOP:
+            return False
+        bad = ("aux",) if participles else ("aux", "past")
+        if any(not w.islower() or w in PREPS or verb_form(w) in bad for w in ws):
+            return False
+    return True
 
 
-def _verb_form(w):
-    w = w.lower()
-    if w in IRREG_PAST or (len(w) > 3 and w.endswith("ed")):
-        return "past"
-    if len(w) > 2 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
-        return "s"
-    if w in BASE_VERBS:
-        return "base"
-    return None
-
-
-def verb_triads(mt):
-    """Spans of one subject with three verbs: 'The service owns its data, exposes an API and publishes events'."""
-    body = re.sub(r"[.!?\s\"')*_]+$", "", mt.strip())
+def _verb_triad(tk):
+    """The span of one subject with three verbs, or None: 'The service owns its data, exposes an API and publishes events'."""
+    mt = tk.text
+    body = RE_TAIL.sub("", mt.strip())
     m = re.match(r"^(?P<a>[^,;:]+?),\s+(?P<b>[^,;:]+?),?\s+(?:and|or)\s+(?P<c>[^,;:]+)$", body)
     if not m:
-        return []
+        return None
     a = RE_TOK.findall(m.group("a"))
     b = RE_TOK.findall(m.group("b"))
     c = RE_TOK.findall(m.group("c"))
     if len(a) < 3 or len(b) < 2 or len(c) < 2:
-        return []
-    fb, fc = _verb_form(b[0]), _verb_form(c[0])
+        return None
+    fb, fc = verb_form(b[0]), verb_form(c[0])
     if not fb or fb != fc or b[0].lower() in STOP or c[0].lower() in STOP:
-        return []
+        return None
     # The first item is subject plus verb, so look for a verb of the same form in its first five words.
     for k in range(1, min(5, len(a) - 1)):
         w = a[k].lower()
         if a[k - 1].lower() in DETS or a[k - 1].lower() in PREPS:
             continue
-        if _verb_form(w) == fb and w not in STOP and a[0].lower() not in PREPS and a[0].lower() not in SUBORDINATORS:
+        if verb_form(w) == fb and w not in STOP and a[0].lower() not in PREPS and a[0].lower() not in SUBORDINATORS:
             # The objects after the second and third verbs must not be bare nouns of a noun list.
             if b[1].lower() in CLAUSE_WORDS or c[1].lower() in CLAUSE_WORDS:
-                return []
-            start = mt.find(a[k])
-            return [(start, len(mt.rstrip()))]
-    return []
+                return None
+            return (mt.find(a[k]), len(mt.rstrip()))
+    return None
+
+
+def _bare_list_sentence(tk, limit, words):
+    """True for a short sentence that is nothing but a three-part list: 'Less code, fewer bugs, happier users.'"""
+    if words > limit:
+        return False
+    body = RE_TAIL.sub("", tk.text.strip())
+    if "," not in body:
+        return False
+    parts = [p for p in RE_LIST_SPLIT.split(body) if p.strip()]
+    if len(parts) < 3 or any(len(p.split()) > 4 for p in parts):
+        return False
+    first = None
+    for k, p in enumerate(parts):
+        ws = [w.lower() for w in RE_TOK.findall(p)]
+        # A clause or an aside between commas ('as it turns out', 'was a typo') makes it a sentence, not a list.
+        if not ws or ws[0] in SUBJ_PRON or ws[0] == "there" or ws[0] in SUBORDINATORS or ws[0] in CLAUSE_WORDS:
+            return False
+        if any(w in SUBJ_PRON or verb_form(w) == "aux" for w in ws):
+            return False
+        if k == 0:
+            first = ws[0]
+            if any(w in IRREG_PAST or w in PREPS for w in ws) and first not in BASE_VERBS:
+                return False
+        elif first in DETS and verb_form(ws[0]) in ("past", "s"):
+            # 'The fix, a one-line patch, landed on Friday' is a subject, an aside and a verb.
+            return False
+    return True
+
+
+def _predicate_list(tk, abstractions):
+    """The span of a predicate that is one bare three-part list: 'The tool is small, quick and boring.'"""
+    body = RE_TAIL.sub("", tk.text.rstrip())
+    m = RE_PRED_LIST.search(body)
+    if not m:
+        return None
+    start = m.start("a")
+    first = m.group("a").split()
+    if len(first) == 2 and (first[0].lower() in COPULAS or is_finite(first[0])):
+        # In 'is fast, cheap and boring' the regex took the verb into the first item.
+        start = m.start("a") + m.group("a").index(first[1], len(first[0]))
+    items = [m.group("a")[start - m.start("a"):], m.group("b"), m.group("c")]
+    n = tk.before(start)
+    if n < 2:
+        return None
+    verb = tk.low[n - 1]
+    if tk.text[tk.ends[n - 1]:start].strip():
+        return None
+    if not _bare_items(items, participles=verb in COPULAS):
+        return None
+    if verb in COPULAS:
+        return (tk.starts[n - 1], m.end())
+    # After any other verb the items must read as abstractions: 'we wanted speed, focus and control'.
+    if not is_finite(verb) or verb in STOP:
+        return None
+    heads = [it.split()[-1].lower() for it in items]
+    abstract = sum(1 for h in heads if h in abstractions or RE_ABSTRACT.search(h))
+    # Three bare singular words after a verb read as qualities too: 'it wanted speed, clarity and control'.
+    singular = all(len(it.split()) == 1 and not it.lower().endswith("s") for it in items)
+    if abstract >= 2 or singular:
+        return (tk.starts[n - 1], m.end())
+    return None
+
+
+def _anaphoric(tk):
+    """Spans of three items or short clauses that open with the same word.
+
+    One example is 'easier to X, easier to Y and easier to Z'. With a pronoun
+    subject it is three clauses ('it bends, it holds, it springs upright').
+    """
+    out = []
+    for m in RE_ANAPHORA.finditer(tk.text):
+        w = m.group("w").lower()
+        if w in ANAPHORA_SKIP:
+            continue
+        if w in SUBJ_PRON or w in CONTRACTED_SUBJ:
+            # Three clauses need a verb right after each repeat.
+            k = tk.at_or_after(m.start())
+            idx = [j for j in range(k, tk.before(m.end()) + 1) if j < len(tk) and tk.low[j] == w]
+            if len(idx) < 3 or not all(j + 1 < len(tk) and (is_finite(tk.low[j + 1], w) or (
+                    w in ("i", "you", "we", "they") and _plain_verb(tk.low[j + 1]))) for j in idx[:3]):
+                continue
+            end = tk.ends[min(idx[2] + 1, len(tk) - 1)]
+            stop = RE_END_PUNCT.search(tk.text, end)
+            out.append((m.start(), stop.start() if stop else len(tk.text.rstrip()), m.group("w")))
+            continue
+        out.append((m.start(), m.end(), m.group("w")))
+    return out
+
+
+def triads(ctx):
+    """Every three-part shape L-TRIAD reads, found in one pass over the units.
+
+    Returns (kind, start, end, word position) tuples in document order, with
+    absolute offsets. The kinds are list for an 'X, Y and Z' triple anywhere
+    in a sentence, verbs for one subject with three verbs, anaphora for three
+    items or clauses that open with the same word, bare for a short sentence
+    that is nothing but a three-part list and predicate for a predicate that
+    is one list of bare adjectives or nouns.
+    The corpus habit profile counts the same tuples, so draft and corpus are
+    measured by one finder.
+    """
+    out = []
+    pos = 0
+    limit = ctx.dial("rhythm", "split_candidate_words", default=12)
+    for u in ctx.units:
+        mt = ctx.m(u)
+        tk = ctx.tk(u)
+        for m in RE_TRIAD.finditer(mt):
+            out.append(("list", u.start + m.start(), u.start + m.end(), pos + tk.before(m.start())))
+        if u.kind != "heading":
+            for s, e, _ in _anaphoric(tk):
+                out.append(("anaphora", u.start + s, u.start + e, pos + tk.before(s)))
+        if u.kind in ("sentence", "list-item", "blockquote"):
+            vt = _verb_triad(tk)
+            if vt:
+                out.append(("verbs", u.start + vt[0], u.start + vt[1], pos + tk.before(vt[0])))
+            if u.kind != "blockquote" and _bare_list_sentence(tk, limit, u.words):
+                out.append(("bare", u.start, u.end, pos))
+            elif not vt:
+                pl = _predicate_list(tk, ctx.lex.abstractions)
+                if pl:
+                    out.append(("predicate", u.start + pl[0], u.start + pl[1], pos + tk.before(pl[0])))
+        pos += u.words
+    return out
 
 
 @detector(("L-TRIAD", "layout",
-           "'X, Y and Z' triples. With a voice of at least 60 corpus sentences every triple warns once "
-           "the draft has two or more and its rate per 1000 words exceeds 1.5 times the voice's own "
-           "rate. Without a voice, with a smaller corpus or within that rate, triples that come three or "
-           "more to a 300-word stretch are candidates. A short sentence that is nothing but a three-part list ('Less code, "
-           "fewer bugs, happier users.') is a candidate on its own. Three coordinated items that open with "
-           "the same word ('faster to build, faster to test and faster to ship') are a candidate. A sentence "
-           "that is one subject with three verbs ('The worker reads the queue, retries failures and logs "
-           "the rest.') is a candidate that warns on the same corpus-rate terms as the triples."))
+           "Three-part shapes. With a voice of at least 60 corpus sentences every 'X, Y and Z' triple "
+           "warns once the draft has two or more and its rate per 1000 words exceeds 1.5 times the "
+           "voice's own rate. Otherwise triples that come three or more to a 300-word stretch are "
+           "candidates. Candidates on their own are a short sentence that is nothing but a three-part "
+           "list ('Less code, fewer bugs, happier users.'), a predicate that is one bare list ('The tool "
+           "is small, quick and boring.'), three items or clauses that open with the same word ('faster "
+           "to build, faster to test and faster to ship', 'it bends, it holds, it springs back') and one "
+           "subject with three verbs ('The worker reads the queue, retries failures and logs the rest.'). "
+           "An aside between commas ('The answer, as it turns out, was a typo') is no list. The verb triads "
+           "warn on the same corpus-rate terms as the triples."))
 def d_triad(ctx):
-    found = find_triads(ctx)
-    for u in ctx.units:
-        if u.kind == "heading":
-            continue
-        for s, e, w in anaphoric_triples(ctx.m(u)):
-            yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "candidate"), u.start + s, u.start + e,
-                          "three items that open with '%s'" % w, "keep the one that matters, or vary the shape")
-    vt = [(u, s, e) for u in ctx.units if u.kind in ("sentence", "list-item") for s, e in verb_triads(ctx.m(u))]
-    vwords = max(ctx.doc.word_count(), 1)
-    vrate = len(vt) * 1000.0 / vwords
+    found = triads(ctx)
+    cand = ctx.severity("L-TRIAD", "candidate")
+    notes = {"anaphora": ("three parts that open with the same word", "keep the one that matters, or vary the shape"),
+             "verbs": ("one subject with three verbs", "split it, or keep the two verbs that matter"),
+             "bare": ("a sentence made of a bare three-part list", "say which of the three matters"),
+             "predicate": ("a predicate that is one bare three-part list", "say which of the three matters")}
+    words = max(ctx.doc.word_count(), 1)
     h = ctx.habits or {}
-    v_sev, v_note = "candidate", "no voice rate to compare"
+    # Verb triads are measured against the voice the same way as the triples below.
+    nverbs = sum(1 for f in found if f[0] == "verbs")
+    v_sev, v_note = cand, "no voice rate to compare"
     if ctx.habits_reliable() and h.get("words"):
         own = h.get("vtriads", 0) * 1000.0 / h["words"]
-        if len(vt) >= 2 and vrate > 1.5 * own:
-            v_sev, v_note = "warn", "%.1f per 1000 words against %.1f in the voice" % (vrate, own)
+        if nverbs >= 2 and nverbs * 1000.0 / words > 1.5 * own:
+            v_sev = ctx.severity("L-TRIAD", "warn")
+            v_note = "%.1f per 1000 words against %.1f in the voice" % (nverbs * 1000.0 / words, own)
         else:
             v_note = "within 1.5 times the voice's %.1f per 1000 words" % own
     elif ctx.habits:
         v_note = "the voice corpus is too small to compare"
-    for u, s, e in vt:
-        yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", v_sev), u.start + s, u.start + e,
-                      "one subject with three verbs (%s)" % v_note, "split it, or keep the two verbs that matter")
-    # A sentence that is nothing but a three-part list: 'Less code, fewer bugs, happier users.'
-    limit = ctx.dial("rhythm", "split_candidate_words", default=12)
-    for u in ctx.units:
-        if u.kind in ("sentence", "list-item") and u.words <= limit:
-            body = re.sub(r"[.!?\s\"')*_]+$", "", ctx.m(u).strip())
-            parts = [p for p in re.split(r",|\s+(?:and|or)\s+", body) if p.strip()]
-            head = [w.lower() for w in RE_TOK.findall(parts[0])] if parts else []
-            clause = bool(head) and (head[0] in SUBJ_PRON or head[0] == "there" or head[0] in SUBORDINATORS
-                                     or any(w in MODALS_AUX or w in IRREG_PAST or w in PREPS for w in head)
-                                     or any(w.endswith("s") and not w.endswith("ss") for w in head[1:-1]))
-            if len(parts) >= 3 and all(len(p.split()) <= 4 for p in parts) and "," in body and not clause:
-                yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "candidate"), u.start, u.end,
-                              "a sentence made of a bare three-part list", "say which of the three matters",
-                              whole=True)
+    for kind, s, e, _ in found:
+        if kind in notes:
+            msg, fix = notes[kind]
+            if kind == "verbs":
+                yield ctx.hit("L-TRIAD", v_sev, s, e, "%s (%s)" % (msg, v_note), fix)
+            else:
+                yield ctx.hit("L-TRIAD", cand, s, e, msg, fix, whole=kind == "bare")
+    lists = [(w, s, e) for kind, s, e, w in found if kind == "list"]
     fix = "cut a list to the item that matters, or vary the shape"
-    words = max(ctx.doc.word_count(), 1)
-    rate = len(found) * 1000.0 / words
-    h = ctx.habits or {}
+    rate = len(lists) * 1000.0 / words
     if ctx.habits_reliable() and h.get("words"):
         vrate = h.get("triads", 0) * 1000.0 / h["words"]
-        if len(found) >= 2 and rate > 1.5 * vrate:
-            for _, s, e in found:
+        if len(lists) >= 2 and rate > 1.5 * vrate:
+            for _, s, e in lists:
                 yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "warn"), s, e,
                               "triples at %.1f per 1000 words against %.1f in the voice" % (rate, vrate), fix)
             return
@@ -1744,15 +2071,15 @@ def d_triad(ctx):
     else:
         note = "no voice rate to compare"
     flagged = set()
-    for w, _, _ in found:
-        window = [k for k, f in enumerate(found) if w <= f[0] < w + 300]
-        if len(window) >= 3:
-            flagged.update(window)
+    at = [f[0] for f in lists]
+    for k, w in enumerate(at):
+        # lists is in word order, so the triples within 300 words of this one are a contiguous run.
+        last = bisect.bisect_left(at, w + 300, k)
+        if last - k >= 3:
+            flagged.update(range(k, last))
     for k in sorted(flagged):
-        _, s, e = found[k]
-        yield ctx.hit("L-TRIAD", ctx.severity("L-TRIAD", "candidate"), s, e,
-                      "one of %d triples in a short stretch (%s)" % (len(found), note), fix)
-
+        _, s, e = lists[k]
+        yield ctx.hit("L-TRIAD", cand, s, e, "one of %d triples in a short stretch (%s)" % (len(lists), note), fix)
 
 
 # Restatement ---------------------------------------------------------
@@ -1789,11 +2116,54 @@ def _stem_match(a, bs):
     return False
 
 
+# Subjects and objects too general to add a fact: 'We lost time.', 'People leave early.'
+GENERIC_NOUNS = {"we", "i", "you", "they", "it", "this", "that", "people", "users", "user", "everyone",
+                 "everybody", "someone", "somebody", "nobody", "anyone", "things", "thing", "everything",
+                 "nothing", "something", "anything", "time", "stuff", "work", "folks", "customers", "teams",
+                 "us", "them", "me", "one", "ones", "way", "lot", "lots", "all", "most", "some", "others"}
+
+
+def _restates_generically(tk, prev_tk, prev_text):
+    """True for a short sentence with a generic subject or object that brings nothing new.
+
+    The sentence is subject, verb and a complement. Its subject or its object
+    is a pronoun or a generic noun. It carries no number, no name, no code
+    span and at most one content word that the sentence before does not have.
+    That one word has to sit beside a word the two sentences share.
+    """
+    low = tk.low
+    k = 1 if low and low[0] in ("and", "but", "so", "then") else 0
+    if len(low) - k < 3:
+        return False
+    if any(t[:1].isupper() for t in (x.group(0) for x in tk.m[k + 1:])) or re.search(r"\d", tk.text):
+        return False
+    if any(p in tk.text for p in PLACEHOLDERS):
+        return False
+    subj = low[k]
+    if subj in ("the", "a", "an", "our", "their", "your", "my") and k + 1 < len(low):
+        k += 1
+        subj = low[k]
+    verb = low[k + 1] if k + 1 < len(low) else ""
+    rest = [w for w in low[k + 2:] if w not in STOP]
+    if not rest:
+        return False
+    generic = subj in GENERIC_NOUNS or any(w in GENERIC_NOUNS for w in rest)
+    if not generic or verb in STOP and verb not in ("is", "are", "was", "were"):
+        return False
+    theirs = _stems(prev_text)
+    new = [w for w in rest if w not in GENERIC_NOUNS and not is_finite(w, "they") and not _stem_match(stem(w), theirs)]
+    shared = [w for w in rest + [subj] if _stem_match(stem(w), theirs)]
+    return not new or (len(new) == 1 and bool(shared))
+
+
 @detector(("R-RESTATE", "rhythm",
-           "A short sentence (at most rhythm.split_candidate_words words) that closes a paragraph by "
-           "saying again what the longer sentence before it said. At least one of its content-word stems "
-           "(and at least a third of them) comes from the previous sentence. It brings no number or name "
-           "of its own ('The cache now keeps every page for an hour. Pages stay cached.'). Candidate."))
+           "A short sentence (at most rhythm.split_candidate_words words) after a longer one that "
+           "says again what that sentence said. One form closes a paragraph, shares at least a third "
+           "of its content-word stems with the sentence before and brings no number or name ('The "
+           "cache now keeps every page for an hour. Pages stay cached.'). The other has a pronoun or a "
+           "generic noun as its subject or object (we, people, users, it, things, time) and adds no "
+           "number, name, code span or new noun beyond one beside a shared word ('The import stalls "
+           "whenever the disk fills up overnight. Things grind to a halt.'). Candidate."))
 def d_restate(ctx):
     sev = ctx.severity("R-RESTATE", "candidate")
     limit = ctx.dial("rhythm", "split_candidate_words", default=12)
@@ -1803,18 +2173,22 @@ def d_restate(ctx):
             last_in_para[b.units[-1].n] = True
     prev = None
     for u, brk in ctx.doc.flow():
-        if prev is not None and not brk and u.n in last_in_para and u.words <= limit \
-                and prev.words >= max(8, 2 * u.words):
+        if prev is not None and not brk and u.kind == "sentence" and u.words <= limit \
+                and prev.words >= max(8, 2 * u.words) and not ctx.m(u).rstrip().endswith("?"):
             mt = ctx.m(u)
             mine = _stems(mt)
             theirs = _stems(ctx.m(prev))
             shared = [x for x in mine if _stem_match(x, theirs)]
             names = [t for t, _, _ in tokens(mt)[1:] if t[:1].isupper() and t.lower() not in
                      {x.lower() for x, _, _ in tokens(ctx.m(prev))}]
-            if mine and shared and len(shared) * 3 >= len(mine) and not re.search(r"\d", mt) and not names \
-                    and not mt.rstrip().endswith("?"):
+            if u.n in last_in_para and mine and shared and len(shared) * 3 >= len(mine) \
+                    and not re.search(r"\d", mt) and not names:
                 yield ctx.hit("R-RESTATE", sev, u.start, u.end,
                               "short sentence that restates the one before it (%s)" % ", ".join(sorted(set(shared))),
+                              "cut it, or make it add the fact the reader does not have yet", whole=True)
+            elif _restates_generically(ctx.tk(u), ctx.tk(prev), ctx.m(prev)):
+                yield ctx.hit("R-RESTATE", sev, u.start, u.end,
+                              "short sentence with a generic subject that adds nothing to the one before",
                               "cut it, or make it add the fact the reader does not have yet", whole=True)
         prev = u
 
@@ -1844,26 +2218,38 @@ RE_CLEFT_REVERSE = re.compile(r"\b((?:is|are|was|were)\s+what\s+(?:really\s+|act
 @detector(("L-CLEFT", "layout",
            "A pseudo-cleft frame that delays the claim: 'What matters is', 'What counts is', 'What "
            "surprised me was', 'The point is', 'The thing is', 'The truth is' or 'The key is'. So does the "
-           "reverse 'X is what matters'. These warn. The general shape 'What the team needed was' is "
-           "a candidate."))
+           "reverse 'X is what matters' and the general shape 'What the team needed was'. Candidate, "
+           "since 'The point is that the lock is held' can be plain speech."))
 def d_cleft(ctx):
     for u in ctx.units:
         if u.kind == "heading":
             continue
         mt = ctx.m(u)
-        found = [(m.start(1), m.end(1), "warn") for m in RE_CLEFT_STOCK.finditer(mt)]
-        found += [(m.start(1), m.end(1), "warn") for m in RE_CLEFT_REVERSE.finditer(mt)]
-        found += [(m.start(1), m.end(1), "candidate") for m in RE_CLEFT_GENERAL.finditer(mt)]
+        found = [(m.start(1), m.end(1), 1) for m in RE_CLEFT_STOCK.finditer(mt)]
+        found += [(m.start(1), m.end(1), 1) for m in RE_CLEFT_REVERSE.finditer(mt)]
+        found += [(m.start(1), m.end(1), 0) for m in RE_CLEFT_GENERAL.finditer(mt)]
         taken = []
-        for s, e, sev in sorted(found, key=lambda x: (x[0], SEV_RANK[x[2]] * -1)):
+        # A stock frame wins over the general one at the same place; both are candidates.
+        for s, e, _ in sorted(found, key=lambda x: (x[0], -x[2])):
             if any(a <= s < b or s <= a < e for a, b in taken):
                 continue
             taken.append((s, e))
-            yield ctx.hit("L-CLEFT", ctx.severity("L-CLEFT", sev), u.start + s, u.start + e,
+            yield ctx.hit("L-CLEFT", ctx.severity("L-CLEFT", "candidate"), u.start + s, u.start + e,
                           "cleft frame '%s' delays the claim" % " ".join(mt[s:e].split()),
                           "start with the thing itself: 'Speed matters' rather than 'What matters is speed'")
 
 
+# The text talking about itself: 'This section explains', 'What follows is a walkthrough'.
+_TEXT_SUBJECT = (r"(?:(?:this|the\s+following|the\s+next|the\s+rest\s+of\s+this|the\s+present)\s+(?:section|article|guide|"
+                 r"post|blog\s+post|page|chapter|document|doc|note|essay|piece|tutorial|write-?up|paragraph|"
+                 r"readme|report|thread|newsletter|issue|part|series|deck|memo|primer|walkthrough|overview|"
+                 r"explainer|entry|lesson|module)s?|what\s+follows|the\s+following|below|above)")
+_TELL_VERB = (r"explains?|covers?|describes?|shows?|walks?\s+(?:you\s+|us\s+|the\s+reader\s+)?through|summari[sz]es?|"
+              r"outlines?|introduces?|discuss(?:es)?|explores?|looks?\s+at|goes\s+(?:over|through)|presents?|"
+              r"details?|lays?\s+out|breaks?\s+down|reviews?|examines?|unpacks?|recaps?|sketches|sketch|"
+              r"illustrates?|demonstrates?|tells?\s+(?:you|the\s+story)|lists?|documents?|answers?")
+_TELL_NOUN = (r"summary|walkthrough|walk-through|overview|introduction|guide|tour|recap|primer|rundown|"
+              r"breakdown|explanation|description|outline|look|list|roundup|digest|synopsis|review|tutorial")
 RE_META = re.compile(
     r"(?:^[\s\"'(*_]*|[,;:]\s+|\b(?:and|but|so)\s+)("
     r"(?:let\s+us|let's|let\s+me)\s+(?:now\s+|first\s+|briefly\s+|quickly\s+|then\s+)?(?:turn|look|start|begin|"
@@ -1896,6 +2282,12 @@ RE_META = re.compile(
     r"|more\s+on\s+(?:that|this|which)\s+(?:later|below|in\s+a\s+moment|shortly|in\s+a\s+bit)\b"
     r"|with\s+that\s+(?:in\s+mind|out\s+of\s+the\s+way|covered|settled|said)\b"
     r"|first,\s+(?:a|some)\s+(?:word|note|background|context)\b"
+    r"|" + _TEXT_SUBJECT + r"\s+(?:(?:will|shall|is\s+going\s+to|aims\s+to|tries\s+to|sets\s+out\s+to|is\s+meant\s+to|"
+    r"should|can|briefly|quickly|then|now)\s+)*(?:" + _TELL_VERB + r")\b"
+    r"|" + _TEXT_SUBJECT + r"\s+(?:is|are|was|will\s+be|gives(?:\s+you)?|offers|provides|contains|has)\s+(?:a|an|the|my|"
+    r"our|some)\s+(?:[\w-]+\s+){0,2}?(?:" + _TELL_NOUN + r")\b"
+    r"|(?:below|above|here|next|what\s+follows|the\s+following)\s*,?\s+(?:is|are|you(?:'ll|\s+will)\s+find|we\s+have)\s+"
+    r"(?:a|an|the|my|our|some|two|three|four|five|several)?\s*(?:[\w-]+\s+){0,2}?(?:" + _TELL_NOUN + r")\b"
     r")", re.I)
 
 
@@ -1904,9 +2296,11 @@ RE_META = re.compile(
            "points ('Let us now turn to', 'let me explain', 'As we will see', 'as mentioned above', "
            "'Before we get into', 'Now that we have covered', 'This brings us to', 'Turning to', 'a "
            "quick word about', 'It is worth noting/stressing/mentioning', 'In this section', 'Below we "
-           "look at', 'With that in mind'). Warn."))
+           "look at', 'With that in mind'), or it makes the text its subject with a verb of telling "
+           "('This article covers', 'The following is an overview', 'Above is a recap'). Candidate, "
+           "since a reference page may point on purpose."))
 def d_meta(ctx):
-    sev = ctx.severity("L-META", "warn")
+    sev = ctx.severity("L-META", "candidate")
     for u in ctx.units:
         if u.kind == "heading":
             continue
@@ -1934,12 +2328,22 @@ RE_LESSON = re.compile(
     r"|if\s+there(?:'s|\s+is|\s+was)\s+(?:one|a\s+single)\s+(?:thing|lesson|takeaway)"
     r"|if\s+(?:I|we)\s+(?:learned|learnt|took)\s+(?:one|anything)"
     r"|(?:that's|that\s+is|this\s+is)\s+the\s+(?:real\s+)?(?:lesson|takeaway|moral)"
+    r"|what\s+(?:it|(?:this|that|the|our|their|your|my)(?:\s+[\w'-]+)?)\s+(?:teaches|taught|shows|showed|tells|told|"
+    r"reminds|reminded)\s+"
+    r"(?:us|me|you|everyone|anyone)"
+    r"|(?:^|(?<=[,;:]\s))[\s\"'(*_]*(?:looking\s+back(?:\s+(?:on\s+(?:it|this|that)|now))?|in\s+(?:hindsight|retrospect)|"
+    r"with\s+(?:hindsight|the\s+benefit\s+of\s+hindsight)|in\s+the\s+cold\s+light\s+of\s+day)(?=\s*[,:;.!-]|\s+(?:it|the|we|i|this|that)\b)"
+    r"|(?:the\s+)?moral\s+of\s+(?:the|this)\s+(?:story|tale)"
+    r"|the\s+(?:real|actual|true|bigger|biggest|deeper|underlying)\s+(?:mistake|lesson|problem|error|failure|"
+    r"takeaway|issue|win)\s+(?:here\s+|there\s+)?(?:was|is)"
     r")\b", re.I)
 
 
 @detector(("L-LESSON", "lexicon",
            "A sentence that draws the lesson for the reader: 'what stayed with me', 'what I took from', "
-           "'the lesson is', 'the moral', 'taught us', 'teaches you that' and 'if there is one thing'. The "
+           "'the lesson is', 'the moral', 'moral of the story' in any punctuation, 'taught us', 'teaches "
+           "you that', 'what this teaches us', 'looking back', 'in hindsight', 'the real mistake was' and "
+           "'if there is one thing'. The "
            "phrases 'in the end', 'at the end of the day' and 'it turns out' count only before a general "
            "claim in the present tense, so a past-tense narrative after them is left alone. Candidate."))
 def d_lesson(ctx):
@@ -1975,6 +2379,9 @@ RE_ANALOGY = re.compile(
     r"think\s+of\s+(?!(?:it|this|that|them)\s)(?:[\w'-]+\s+){1,6}?(?:as|like)\b"
     r"|imagine\s+(?:a|an|the|you|you're|if|that|being|your|for\s+a\s+moment|two|three|every)\b"
     r"|picture\s+(?:a|an|the|this|it|your|two|three|every)\b"
+    r"|consider\s+(?:a|an)\s+(?:[\w'-]+\s+){0,3}?[\w'-]+\s+(?:that|which|who|where|whose)\b"
+    r"|(?:it|this|that|which)(?:'s|\s+is|\s+was|\s+feels|\s+works)\s+(?:a\s+(?:bit|lot)\s+|kind\s+of\s+|sort\s+of\s+|"
+    r"much\s+|exactly\s+|just\s+|rather\s+)?like\s+(?!(?:this|that|so|i|we|you|they|he|she|it)\b)[\w'-]+"
     r")"
     r"|\b((?:is|are|was|were|works|work|acts|act|behaves|behave|feels|feel|reads|read|functions|operates|"
     r"runs|sits|plays|looks)\s+(?:a\s+(?:bit|lot)\s+)?like\s+(?:a|an)\s+[\w'-]+)"
@@ -1982,21 +2389,92 @@ RE_ANALOGY = re.compile(
 
 
 @detector(("L-ANALOGY", "lexicon",
-           "An analogy marker: 'think of X as', 'imagine a', 'picture a', 'X is like a', 'works like a', "
-           "or 'X is the Swiss army knife (duct tape, backbone, glue, north star and kin) of Y'. "
+           "An analogy marker: 'think of X as', 'imagine a', 'picture a', 'consider a X that', 'X is like "
+           "a', 'it's like', 'works like a', 'X is the Swiss army knife (duct tape, backbone, glue, north "
+           "star and kin) of Y', 'X is the <Name> of Y' and 'X is the <noun> of the <noun>' when the noun "
+           "is not one that measures or locates a part of the whole. "
            "Candidate, since an analogy can teach, though generated prose reaches for one by reflex."))
 def d_analogy(ctx):
     sev = ctx.severity("L-ANALOGY", "candidate")
     for u in ctx.units:
         if u.kind == "heading":
             continue
-        for m in RE_ANALOGY.finditer(ctx.m(u)):
+        mt = ctx.m(u)
+        spans = []
+        for m in RE_ANALOGY.finditer(mt):
             g = next(i for i in (1, 2, 3) if m.group(i))
-            yield ctx.hit("L-ANALOGY", sev, u.start + m.start(g), u.start + m.end(g),
-                          "analogy marker '%s'" % " ".join(m.group(g).split()),
+            spans.append((m.start(g), m.end(g)))
+        spans.extend(_x_of_y(ctx, u))
+        reach = -1
+        for a, b in sorted(spans):
+            if a < reach:
+                continue
+            reach = b
+            yield ctx.hit("L-ANALOGY", sev, u.start + a, u.start + b, "analogy marker '%s'" % " ".join(mt[a:b].split()),
                           "describe the mechanism directly unless the comparison really teaches")
 
 
+# 'X is the Netflix of Y' (a capitalized name) and 'X is the seatbelt of the Y' (a noun from another world).
+RE_NAME_OF = re.compile(r"\b((?:is|are|was|were|becomes|became|as)\s+the\s+([A-Z][\w'-]*[a-z][\w'-]*(?:\s+[A-Z][\w'-]*)?)"
+                        r"\s+of\s+(?:the\s+|a\s+|an\s+|our\s+|your\s+)?[a-z][\w'-]+)")
+RE_NOUN_OF_THE = re.compile(r"\b((?:is|are|was|were|becomes|became|as)\s+the\s+([a-z][\w'-]+)\s+of\s+the\s+([a-z][\w'-]+))",
+                            re.I)
+# Nouns that relate a thing to its whole or measure it ('the size of the file', 'the owner of the repo').
+RELATIONAL_NOUNS = set("""
+size length width height depth weight number count amount total sum average rest remainder part parts piece half
+third quarter most bulk majority minority end start beginning middle center centre top bottom side edge front back
+head tail root base core heart cause result effect outcome source origin purpose goal aim job role point name title
+owner author maintainer creator member members version copy state status value cost price speed rate level
+output input content contents body shape form type kind sort style format structure layout order sequence list
+set group branch fork history future past present first last best worst latest oldest newest next previous same
+opposite reverse inverse sign proof evidence reason basis subject topic focus scope extent limit limits range
+bounds boundary area region scale size share percentage fraction portion lifetime duration age date time moment
+day week month year hour minute second period phase stage step price quality quantity measure meaning definition
+use purpose responsibility job task owner leader manager lead author head chair director president
+capital home seat birthplace site location city country language currency symbol population city
+inventor founder winner loser champion parent child sibling copy clone port subset superset union
+""".split())
+
+
+def _x_of_y(ctx, u):
+    """Spans of 'X is the <Name> of Y' and 'X is the <noun> of the <noun>' metaphors."""
+    mt = ctx.m(u)
+    out = []
+    for m in RE_NAME_OF.finditer(mt):
+        name = m.group(2)
+        if name.split()[0].lower() in RELATIONAL_NOUNS or name.isupper():
+            continue
+        out.append((m.start(1), m.end(1)))
+    for m in RE_NOUN_OF_THE.finditer(mt):
+        noun = m.group(2).lower()
+        if noun in RELATIONAL_NOUNS or noun in STOP or m.group(2)[:1].isupper() or noun.endswith(("ing", "ion", "ment")):
+            continue
+        # The subject has to be a noun phrase; 'it is the end of the line' and kin are idiom, not analogy.
+        n = ctx.tk(u).before(m.start())
+        subj = ctx.tk(u).low[n - 1] if n else ""
+        if not subj or subj in SUBJ_PRON or subj in ("this", "that", "there", "which", "what"):
+            continue
+        out.append((m.start(1), m.end(1)))
+    return out
+
+
+# A predicate of surprise or disbelief with no object that names the fact: 'What came next stunned us.'
+RE_SURPRISE = re.compile(
+    r"\b((?:what\s+(?:happened|came)\s+next)"
+    r"|(?:(?:might|may|will|would|could|is\s+going\s+to|should|can)\s+(?:not\s+)?|(?:honestly\s+|really\s+|genuinely\s+)?)"
+    r"(?:surprise[ds]?|shock(?:ed|s)?|stun(?:ned|s)?|amaze[ds]?|astonish(?:ed|es)?|startle[ds]?|"
+    r"floored|blew\s+(?:my|our|their|your)\s+minds?|blow\s+your\s+mind)\s+(?:us|me|you|everyone|everybody|"
+    r"them|nobody|no\s+one|the\s+team|all\s+of\s+us|most\s+people|people)(?:\s+(?:all|both|a\s+little|a\s+lot|"
+    r"completely|at\s+first|again|too))?(?=[\s\"')*_]*[.!]?[\s\"')*_]*$)"
+    r"|(?:did\s+not|didn't|never|wouldn't|would\s+not|won't|will\s+not|couldn't|could\s+not|can't|cannot|"
+    r"wasn't\s+ready\s+to|nobody|no\s+one)\s+(?:have\s+)?(?:expect(?:ed)?|believe(?:d)?|guess(?:ed)?|imagine(?:d)?|"
+    r"predict(?:ed)?|see|saw|foresee|foresaw|anticipate(?:d)?)\s+(?:what|how|who|where|it\s+coming|this\s+coming|"
+    r"that\s+coming|the\s+(?:twist|ending|outcome|result|answer))"
+    r"|you(?:'ll|\s+will|\s+won't|\s+will\s+not|'d|\s+would)\s+never\s+(?:guess|believe)"
+    r"|you\s+(?:won't|will\s+not|wouldn't|would\s+not)\s+(?:believe|guess)"
+    r"|guess\s+what"
+    r"|(?:is|was|were|are)(?:n't|\s+not)\s+what\s+(?:you|we|i|anyone|everyone|most\s+people)\s+(?:expect|expected|"
+    r"think|thought|imagine|imagined)(?=[\s\"')*_]*[.!]?[\s\"')*_]*$))", re.I)
 RE_TEASER = re.compile(r"^[\s\"'(*_]*(?:and|but|so)\s+(?:that|this|here|there|it|that's|this's|here's|there's|"
                        r"it's|then)\b", re.I)
 RE_Q_OPEN = re.compile(r"^[\s\"'(*_]*(?:is|are|was|were|am|do|does|did|can|could|will|would|should|shall|may|"
@@ -2010,7 +2488,10 @@ RE_BARE_WH = re.compile(r"^[\s\"'(*_]*(?:why|how|what|really|seriously|so|and|th
 @detector(("L-TEASER", "layout",
            "A teaser line is a short sentence that opens with And, But or So and a pointer ('And that is "
            "where it gets messy.', 'But here is the catch.'), or a short question with no verb of its "
-           "own ('Sound familiar?', 'Too good to be true?', 'Why?'). Candidate."))
+           "own ('Sound familiar?', 'Too good to be true?', 'Why?'). So is a predicate of surprise or "
+           "disbelief with no object that names the fact ('What came next stunned us.', 'This may "
+           "shock you.', 'Nobody saw it coming', 'We never expected what the profiler showed', 'You "
+           "won't believe'). Candidate."))
 def d_teaser(ctx):
     sev = ctx.severity("L-TEASER", "candidate")
     sw = ctx.dial("rhythm", "short_words", default=8)
@@ -2026,44 +2507,125 @@ def d_teaser(ctx):
             why = "verbless question that teases the next line"
         if why:
             yield ctx.hit("L-TEASER", sev, u.start, u.end, why, "say the point plainly", whole=True)
+    for u in ctx.units:
+        if u.kind == "heading":
+            continue
+        for m in RE_SURPRISE.finditer(ctx.m(u)):
+            yield ctx.hit("L-TEASER", sev, u.start + m.start(1), u.start + m.end(1),
+                          "promises a surprise without naming it: '%s'" % " ".join(m.group(1).split()),
+                          "say what happened; the fact can surprise on its own")
 
 
 # Personification of a thing as owner of a human trait -----------------
 
 RE_TRAIT = re.compile(
-    r"\b((?:has|had|have|having|with|gets|got|develops|developed)\s+(?:a\s+|an\s+)?(?:(?:short|quick|bad|foul|"
+    r"\b((?:has|had|have|having|with|gets|got|develops|developed|holds|held|bears|bore|nurses|nursed|carries|"
+    r"carried)\s+(?:a\s+|an\s+)?(?:(?:short|quick|bad|foul|"
     r"nasty|fiery|hot|vicious|terrible|famous)\s+temper|temper(?:s)?|(?:long|short|good|bad|selective|elephant's|"
     r"perfect|terrible)\s+memory|mind\s+of\s+(?:its|their)\s+own|(?:big|fragile|bruised)\s+ego|conscience|"
     r"sense\s+of\s+humou?r|heart\s+of\s+gold|(?:an\s+)?attitude(?:\s+problem)?|(?:short|long|little)\s+attention\s+"
-    r"span|(?:no|little|infinite|endless)\s+patience|moods?|opinions\s+about|a\s+soul|feelings)"
+    r"span|(?:no|little|infinite|endless)\s+patience|moods?|opinions\s+about|a\s+soul|feelings|"
+    r"(?:an?\s+)?(?:old\s+|long-held\s+|real\s+|serious\s+)?grudge|(?:strong\s+)?opinions?\s+(?:on|about)|"
+    r"(?:a\s+)?(?:fragile|sunny|prickly|difficult|charming|stubborn|nervous)\s+(?:temperament|disposition|personality)|"
+    r"(?:a\s+)?(?:temperament|disposition|personality|crush\s+on|soft\s+spot\s+for|chip\s+on\s+(?:its|their)\s+shoulder))"
     r"|(?:its|their)\s+(?:short\s+|quick\s+|famous\s+|legendary\s+)?(?:temper|moods?|feelings|ego|conscience|"
     r"patience|attention\s+span|stubbornness|pride|personality|sense\s+of\s+humou?r))\b", re.I)
+
+
+# Adjectives of emotion or temperament. The base list is extended by suffix below with its
+# comparatives, superlatives and an un- form. Any '<word>-tempered', '-minded', '-hearted',
+# '-natured' or '-spirited' compound joins by shape.
+_TEMPER_BASE = """
+smug moody happy sad angry grumpy picky fussy stubborn shy proud jealous cranky touchy grouchy sulky
+petulant spiteful vain arrogant cocky timid nervous anxious cheerful gloomy bitter resentful envious
+impatient patient polite rude cruel kind brave cowardly lonely bored curious greedy lazy eager
+needy clingy jumpy skittish testy irritable irritated annoyed upset confused worried scared afraid
+frightened offended grumbling grudging snobbish sheepish bashful humble modest pushy bossy nosy sneaky
+cunning devious stoic sullen surly crabby whiny sassy cheeky haughty prickly paranoid neurotic
+hysterical melodramatic dramatic temperamental finicky persnickety obstinate vindictive forgiving
+gullible naive trusting suspicious wary fond tired weary sick allergic ashamed embarrassed guilty
+excited thrilled delighted unimpressed disappointed miserable cheery chirpy grateful
+""".split()
+_TEMPER_ONLY_WITH_COMPLEMENT = {"greedy", "lazy", "eager", "patient", "kind", "forgiving", "naive", "trusting",
+                                "suspicious", "sick", "tired", "dramatic", "modest", "humble", "curious"}
+
+
+def _degrees(a):
+    out = {a}
+    if a.endswith("y"):
+        out.update({a[:-1] + "ier", a[:-1] + "iest"})
+    elif a.endswith("e"):
+        out.update({a + "r", a + "st"})
+    elif re.search(r"[^aeiou][aeiou][bdgmnpt]$", a) and len(a) <= 4:
+        out.update({a + a[-1] + "er", a + a[-1] + "est"})
+    elif len(a) <= 6:
+        out.update({a + "er", a + "est"})
+    if a[:2] != "un":
+        out.add("un" + a)
+    return out
+
+
+TEMPER_WORDS = set().union(*(_degrees(a) for a in _TEMPER_BASE))
+RE_TEMPER = re.compile(
+    r"\b((?:is|are|was|were|be|been|being|gets|get|got|getting|stays|stayed|seems|seemed|becomes|became|"
+    r"grows|grew|turns|turned|feels|felt|looks|looked|sounds|sounded|acts|acted|goes|went|'s|'re)\s+"
+    r"(?:(?:a\s+(?:bit|little|tad|lot)|very|so|too|rather|quite|pretty|really|always|never|sometimes|often|oddly|"
+    r"strangely|weirdly|famously|notoriously|surprisingly|incredibly|extremely|super|kind\s+of|sort\s+of|more|"
+    r"less|even|still|not|also|just|getting|downright|almost|deeply|mildly|slightly|easily|visibly|clearly)\s+){0,3}"
+    r"([a-z]+(?:-(?:tempered|minded|hearted|natured|spirited|willed))?)"
+    r"(?:\s+(about|with|of|to|at|when|if|towards?|around))?)\b", re.I)
+
+
+def temper_hits(ctx, u):
+    """Spans where a thing is given a mood or temperament: 'the scheduler gets grumpy under load'."""
+    mt = ctx.m(u)
+    tk = ctx.tk(u)
+    out = []
+    for m in RE_TEMPER.finditer(mt):
+        adj = m.group(2).lower()
+        compound = bool(re.search(r"-(?:tempered|minded|hearted|natured|spirited|willed)$", adj))
+        if not compound and adj not in TEMPER_WORDS:
+            continue
+        if adj in _TEMPER_ONLY_WITH_COMPLEMENT and not m.group(3):
+            # In 'the regex is greedy' the word is technical. A complement ('greedy about locks') makes it a mood.
+            continue
+        subj, at = _subject_before(tk, m.start(1))
+        if subj is None or subj.lower() in DETS or subj.lower() in PREPS or subj.lower() in RELS:
+            continue
+        if subj.lower() in STOP and subj.lower() not in ("it", "this", "that"):
+            continue
+        if is_person(subj, ctx.persons, _before_window(mt, at)):
+            continue
+        out.append((m.start(1), m.end(2), subj))
+    return out
 
 
 def trait_hits(ctx, u):
     """Spans where a thing owns a human trait: 'the router has a short temper', 'its moods'."""
     mt = ctx.m(u)
+    tk = ctx.tk(u)
+    first_it = next((tk.starts[k] for k, w in enumerate(tk.low) if w in ("it", "they")), None)
     out = []
     for m in RE_TRAIT.finditer(mt):
         phrase = m.group(1).lower()
         if phrase.startswith(("its ", "their ")):
-            if phrase.startswith("their ") and not re.search(r"\b(?:it|they)\b", mt[:m.start()], re.I):
-                subj, _ = _subject_before(mt[:m.start()], ctx.lex)
+            if phrase.startswith("their ") and not (first_it is not None and first_it < m.start()):
+                subj, _ = _subject_before(tk, m.start())
                 if subj is None or is_person(subj, ctx.persons):
                     continue
             out.append((m.start(1), m.end(1), "its"))
             continue
-        before = mt[:m.start(1)]
         if phrase.startswith("with "):
-            prev = RE_TOK.findall(before)
-            subj = prev[-1] if prev else None
+            n = tk.before(m.start(1))
+            subj = tk.m[n - 1].group(0) if n else None
         else:
-            subj, prefix = _subject_before(before, ctx.lex)
+            subj, _ = _subject_before(tk, m.start(1))
         if subj is None or subj.lower() in DETS or subj.lower() in STOP and subj.lower() not in ("it", "this", "that"):
             continue
         if is_person(subj, ctx.persons):
             continue
         out.append((m.start(1), m.end(1), subj))
+    out.extend(temper_hits(ctx, u))
     return out
 
 
@@ -2121,12 +2683,24 @@ def d_vrule(ctx):
 
 
 def run_detectors(ctx, only=None):
+    """Run every detector and apply dials.severity.
+
+    A detector that picks between severities itself (a density limit, a
+    corpus rate) still reports at the author's override, unless a voice rule
+    is bound to the code. Findings set to off are dropped.
+    """
     hits = []
     for codes, f in FUNCS:
         if only and not any(_wanted(c, only) for c in codes):
             continue
         for h in f(ctx):
             if only and not _wanted(h.code, only):
+                continue
+            if h.code in ctx.sev_over and not h.rule_id:
+                h.severity = ctx.sev_over[h.code]
+            if h.code in LOCKED_BLOCK:
+                h.severity = "block"
+            if h.severity == "off":
                 continue
             hits.append(h)
     return hits

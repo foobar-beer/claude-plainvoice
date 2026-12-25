@@ -155,26 +155,36 @@ SO_PARA = ("So we drove to the coast early that morning. The road was empty, so 
            "So the plan changed again after lunch.")
 
 
+RUN_PARA = ("We drove down to the coast early that morning because the forecast looked good. The road was "
+            "empty. We stopped twice.")
+
+
 class GenericCodeRate(Voice):
+    # R-RUN2 is a warn by default and is not exempt, so it shows how habits treat a generic warn.
     def test_on_a_small_corpus_other_warns_stay_warns(self):
-        self.assertEqual(severities(check_text(SO_PARA), "R-SOCHAIN"), ["warn"])
-        self.add("coast.md", SO_PARA + "\n")
-        res = check_with_voice(SO_PARA, self.store)
-        self.assertEqual(severities(res, "R-SOCHAIN"), ["warn"])
+        self.assertEqual(severities(check_text(RUN_PARA), "R-RUN2"), ["warn"])
+        self.add("coast.md", RUN_PARA + "\n")
+        res = check_with_voice(RUN_PARA, self.store)
+        self.assertEqual(severities(res, "R-RUN2"), ["warn"])
 
     def test_on_a_large_corpus_a_habit_drops_to_candidate(self):
-        self.add("plain.md", plain_paragraphs(30) + "\n\n" + SO_PARA + "\n")
-        res = check_with_voice(SO_PARA, self.store)
-        self.assertEqual(severities(res, "R-SOCHAIN"), ["candidate"])
+        self.add("plain.md", plain_paragraphs(30) + "\n\n" + RUN_PARA + "\n")
+        res = check_with_voice(RUN_PARA, self.store)
+        self.assertEqual(severities(res, "R-RUN2"), ["candidate"])
         self.assertIn("the author's corpus has this 1 time", res.findings[[f["code"] for f in res.findings]
-                                                                         .index("R-SOCHAIN")]["message"])
+                                                                         .index("R-RUN2")]["message"])
 
     def test_on_a_large_corpus_only_a_draft_far_above_the_rate_warns(self):
-        self.add("plain.md", plain_paragraphs(30) + "\n\n" + SO_PARA + "\n")
-        dense = "\n\n".join([SO_PARA] * 3)
-        self.assertEqual(set(severities(check_with_voice(dense, self.store), "R-SOCHAIN")), {"warn"})
+        self.add("plain.md", plain_paragraphs(30) + "\n\n" + RUN_PARA + "\n")
+        dense = "\n\n".join([RUN_PARA] * 3)
+        self.assertEqual(set(severities(check_with_voice(dense, self.store), "R-RUN2")), {"warn"})
         # One instance of the habit is never above the author's rate, however short the draft.
-        self.assertEqual(severities(check_with_voice(SO_PARA, self.store), "R-SOCHAIN"), ["candidate"])
+        self.assertEqual(severities(check_with_voice(RUN_PARA, self.store), "R-RUN2"), ["candidate"])
+
+    def test_an_author_severity_override_is_left_alone(self):
+        self.add("plain.md", plain_paragraphs(30) + "\n\n" + RUN_PARA + "\n")
+        self.store.dial_set("severity.R-RUN2", "warn")
+        self.assertEqual(severities(check_with_voice(RUN_PARA, self.store), "R-RUN2"), ["warn"])
 
     def test_rather_than_allowance_follows_the_author(self):
         text = (L + " We chose files rather than a database. " + L2 + " The cache sits on disk rather than "

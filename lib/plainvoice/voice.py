@@ -682,6 +682,25 @@ class Store:
         self._require()
         from .check import default_dials
         parts = key.split(".")
+        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
+        if parts[0] == "severity":
+            # The severity section is a map keyed by detector code, as in severity.C-NOTBUT. Null removes a key.
+            if len(parts) != 2:
+                raise PvError("set one code at a time, for example severity.C-NOTBUT")
+            errs = validate_severity_map({parts[1]: value}) if value is not None else []
+            if errs:
+                raise PvError(errs[0])
+            sev = raw.get("severity")
+            sev = dict(sev) if isinstance(sev, dict) else {}
+            if value is None:
+                sev.pop(parts[1], None)
+            else:
+                sev[parts[1]] = value
+            raw["severity"] = sev
+            with Txn(self) as t:
+                t.write(self.dials_file, _json_bytes(raw))
+                self._touch(t)
+            return
         node = default_dials()
         for part in parts:
             if not isinstance(node, dict) or part not in node or part == "schema":
@@ -689,7 +708,6 @@ class Store:
             node = node[part]
         if isinstance(node, dict):
             raise PvError("%s is a section; set one key inside it" % key)
-        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
         cur = raw
         for part in parts[:-1]:
             cur = cur.setdefault(part, {})
@@ -790,7 +808,7 @@ class Store:
                 _HABIT_CACHE[key] = parts
                 return parts
         from .check import check_text, deep_merge, default_dials
-        from .detect import Ctx, find_triads, metric_sentences, verb_triads
+        from .detect import Ctx, metric_sentences, triads
         dials, rules = self.dials_override(), self.rules()
         merged = deep_merge(default_dials(), dials)
         parts = []
@@ -805,12 +823,11 @@ class Store:
                 sub(u.para)["words"] += u.words
             for u in metric_sentences(doc):
                 sub(u.para)["sentences"] += 1
-            for _, start, _ in find_triads(Ctx(doc, merged, include_quotes=True)):
-                sub(para_at(doc, start))["triads"] += 1
-            for u in doc.units:
-                if u.kind in ("sentence", "list-item", "blockquote"):
-                    for st, _ in verb_triads(doc.masked[u.start:u.end]):
-                        sub(u.para)["vtriads"] += 1
+            for kind, start, _, _ in triads(Ctx(doc, merged, include_quotes=True)):
+                if kind == "list":
+                    sub(para_at(doc, start))["triads"] += 1
+                elif kind == "verbs":
+                    sub(para_at(doc, start))["vtriads"] += 1
             for h in res.hits:
                 sp = sub(para_at(doc, h.start))
                 sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
@@ -1085,6 +1102,22 @@ NUMBER_DIALS = [("rhythm", k) for k in ("short_words", "short_run_warn", "short_
                 ("facts", "connective_max_share"), ("facts", "connective_max_run"), ("external", "timeout_s")]
 
 
+def validate_severity_map(sev):
+    """Errors in dials.severity, the map from a detector code to the severity it reports at."""
+    from .detect import CODES, LOCKED_BLOCK, OVERRIDE_SEVERITIES
+    if not isinstance(sev, dict):
+        return ["dial severity must be an object that maps a code to a severity"]
+    errs = []
+    for code, val in sev.items():
+        if code not in CODES:
+            errs.append("dial severity.%s names no detector code" % code)
+        elif val not in OVERRIDE_SEVERITIES:
+            errs.append("dial severity.%s must be one of %s" % (code, ", ".join(OVERRIDE_SEVERITIES)))
+        elif code in LOCKED_BLOCK and val != "block":
+            errs.append("dial severity.%s cannot be set below block" % code)
+    return errs
+
+
 def validate_dials(merged, raw=None):
     errs, warns = [], []
     from .check import default_dials
@@ -1095,7 +1128,7 @@ def validate_dials(merged, raw=None):
                 continue
             if k not in defaults:
                 warns.append("dials.json has unknown section %s" % k)
-            elif isinstance(v, dict):
+            elif isinstance(v, dict) and k != "severity":
                 for kk in v:
                     if kk not in defaults[k]:
                         warns.append("dials.json has unknown key %s.%s" % (k, kk))
@@ -1128,6 +1161,7 @@ def validate_dials(merged, raw=None):
     pn = merged.get("personification", {}).get("person_nouns")
     if not isinstance(pn, list) or not all(isinstance(x, str) and x.strip() for x in pn):
         errs.append("dial personification.person_nouns must be a list of words")
+    errs.extend(validate_severity_map(merged.get("severity", {})))
     ext = merged.get("external", {})
     if not isinstance(ext.get("enabled"), bool):
         errs.append("dial external.enabled must be true or false")

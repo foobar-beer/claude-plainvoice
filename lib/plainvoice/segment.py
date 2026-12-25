@@ -242,13 +242,44 @@ def _inside(p, spans):
     return any(a < p <= b for a, b in spans)
 
 
+class _Cover:
+    """Answers whether an offset lies inside any of a set of (open, close] spans, in log time."""
+
+    def __init__(self, spans):
+        n = 0
+        events = []
+        for a, b in spans:
+            events.append((a + 1, 1))
+            events.append((b + 1, -1))
+        events.sort()
+        self.pos, self.depth = [], []
+        for x, d in events:
+            n += d
+            if self.pos and self.pos[-1] == x:
+                self.depth[-1] = n
+            else:
+                self.pos.append(x)
+                self.depth.append(n)
+
+    def __contains__(self, p):
+        i = bisect.bisect_right(self.pos, p) - 1
+        return i >= 0 and self.depth[i] > 0
+
+
+def _word_before(region, end):
+    """The start of the run of non-space characters that ends at end."""
+    k = end
+    while k > 0 and not region[k - 1].isspace():
+        k -= 1
+    return k
+
+
 def _guarded(region, punct_idx, next_idx):
     """True when a single period at punct_idx ends an abbreviation or initial."""
-    head = region[:punct_idx]
-    tok = re.search(r"(\S+)$", head)
-    if not tok:
+    k = _word_before(region, punct_idx)
+    if k == punct_idx:
         return False
-    t = tok.group(1).lstrip("(\"'[")
+    t = region[k:punct_idx].lstrip("(\"'[")
     tl = t.lower()
     if tl in TIME_ABBREV:
         return not region[next_idx:next_idx + 1].isupper()
@@ -261,10 +292,12 @@ def _guarded(region, punct_idx, next_idx):
     if re.fullmatch(r"[A-Z]", t):
         if re.match(r"[A-Z]\.\s", region[next_idx:next_idx + 3]):
             return True
-        prev = re.search(r"(\S+)\s+$", head[:tok.start()])
-        if prev is None:
+        j = k
+        while j > 0 and region[j - 1].isspace():
+            j -= 1
+        if j == k or j == 0:
             return True
-        p = prev.group(1).lstrip("(\"'[")
+        p = region[_word_before(region, j):j].lstrip("(\"'[")
         if p[:1].isupper() or re.fullmatch(r"[A-Z]\.", p):
             return True
     return False
@@ -281,6 +314,9 @@ def _bracket_pairs(s):
     return pairs
 
 
+RE_START_WORD = re.compile(r"[\w.+-]+")
+
+
 def _sentence_spans(masked, struct, a, b, lower_starts=None):
     """Split masked[a:b] into sentence spans, returned as absolute offsets.
 
@@ -289,8 +325,8 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
     """
     region = masked[a:b]
     parens = _paren_pairs(region)
-    quotes = _quote_spans(region)
-    brackets = _bracket_pairs(region)
+    closing = {o: c for o, c in parens}
+    covered = _Cover(parens + _quote_spans(region) + _bracket_pairs(region))
     starts = LOWER_STARTS if lower_starts is None else lower_starts
     cuts = []
     for m in RE_BOUND.finditer(region):
@@ -298,17 +334,17 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
         if nxt >= len(region):
             continue
         ch = region[nxt]
-        word = re.match(r"[\w.+-]+", region[nxt:])
+        word = RE_START_WORD.match(region, nxt)
         lower_ok = bool(word) and word.group(0).rstrip(".") in starts
         if not (ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS or lower_ok):
             continue
         p = m.end(2)
-        if _inside(p, parens) or _inside(p, quotes) or _inside(p, brackets):
+        if p in covered:
             continue
         if m.group(1) == "." and _guarded(region, m.start(1), nxt):
             continue
         if ch == "(":
-            close = next((c for o, c in parens if o == nxt), None)
+            close = closing.get(nxt)
             if close is not None and re.search(r"[.?!\u2026][\"']*$", region[nxt + 1:close]):
                 # A whole sentence in parentheses stays with the sentence it follows.
                 continue
