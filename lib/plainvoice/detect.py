@@ -749,9 +749,14 @@ def d_sochain(ctx):
                           "keep the one that carries the cause; restate the rest", whole=True)
 
 
+# Below this a piece-level share swings on a single sentence.
+SHARE_MIN_SENTENCES = 20
+
+
 @detector(("R-SHARE", "rhythm",
            "The share of short sentences in the whole piece is far above the voice's own share "
-           "(at least 1.5 times and 10 points higher, with 5 or more sentences). Needs voice "
+           "(at least 1.5 times and 10 points higher). A share needs a piece of at least 20 "
+           "sentences, so shorter text never draws it. Needs voice "
            "metrics. Warn, with both numbers."))
 def d_share(ctx):
     vm = ctx.voice_metrics or {}
@@ -760,7 +765,7 @@ def d_share(ctx):
         return
     sw = ctx.dial("rhythm", "short_words", default=8)
     ss = metric_sentences(ctx.doc)
-    if len(ss) < 5:
+    if len(ss) < SHARE_MIN_SENTENCES:
         return
     short = [u for u in ss if u.words <= sw]
     share = len(short) / len(ss)
@@ -1116,22 +1121,133 @@ def zero_relatives(text, base=0):
     return out
 
 
+# Verbs that take a 'that' clause as their object: 'I think that it works'.
+_COMPLEMENT_BASE = """
+say know think believe mean show suggest prove note admit claim ensure imply hope realize realise notice
+decide find feel guess agree argue assume expect learn see hear read tell insist mention remember forget
+understand explain confirm report state warn write promise doubt fear figure discover check verify
+demonstrate indicate reveal require recommend ask wish pretend seem appear worry complain add reply answer
+conclude assert maintain predict recall sense suspect swear teach prefer accept deny emphasize stress
+""".split()
+
+
+def _verb_forms(base):
+    forms = {base}
+    stem = base[:-1] if base.endswith("e") else base
+    forms.update({base + "s", base + "es", stem + "ed", base + "d", stem + "ing", base + "ing"})
+    if base.endswith("y") and base[-2:-1] not in "aeiou":
+        forms.update({base[:-1] + "ies", base[:-1] + "ied"})
+    return forms
+
+
+COMPLEMENT_VERBS = set().union(*(_verb_forms(b) for b in _COMPLEMENT_BASE)) | IRREG_PAST
+# Nouns whose 'that' usually opens a complement ('the fact that we shipped').
+COMPLEMENT_NOUNS = {"fact", "idea", "chance", "hope", "belief", "sense", "claim", "news", "sign", "proof",
+                    "evidence", "feeling", "notion", "possibility", "assumption", "impression", "risk",
+                    "danger", "rumor", "worry", "fear", "suspicion", "conviction", "view", "thought",
+                    "argument", "promise", "guarantee", "point", "reason", "hint", "lesson", "suggestion"}
+# Words that make 'that' a conjunction or a pointer, never a relative pronoun.
+NOT_BEFORE_REL = {"so", "such", "now", "given", "except", "provided", "assuming", "sure", "glad", "aware",
+                  "clear", "true", "possible", "likely", "certain", "obvious", "afraid", "convinced", "proud",
+                  "happy", "sad", "sorry", "lucky", "odd", "strange", "funny", "good", "bad", "important",
+                  "unlikely", "means", "how", "much", "far", "long", "like", "just", "only", "even", "seeing"}
+# Words ending in -ed or -ing that are nouns all the same.
+NOUNS_ED_ING = {"need", "needs", "speed", "seed", "bed", "feed", "shed", "deed", "creed", "greed", "breed",
+                "weed", "red", "sled", "shred", "thing", "things", "string", "strings", "building",
+                "buildings", "meeting", "meetings", "setting", "settings", "morning", "mornings", "evening",
+                "spring", "ring", "wing", "ceiling", "warning", "warnings", "wedding", "sibling", "opening",
+                "heading", "headings", "ending", "listing", "mapping", "binding", "bindings", "painting",
+                "drawing", "recording", "offering", "posting", "ping", "king", "nothing", "something",
+                "anything", "everything"}
+ADVERB_GAP = {"never", "always", "really", "actually", "just", "still", "also", "already", "often",
+              "sometimes", "usually", "simply", "only", "even", "rarely", "seldom", "hardly", "now",
+              "then", "almost", "nearly", "finally", "quietly", "barely", "not"}
+_NEG_AUX = {"doesn't", "don't", "didn't", "won't", "isn't", "aren't", "wasn't", "weren't", "can't",
+            "couldn't", "wouldn't", "shouldn't", "hasn't", "haven't", "hadn't", "cannot"}
+PRONOUN_HEADS = {"anything", "something", "everything", "nothing", "one", "ones", "those"}
+
+
+def _noun_before_that(low, i):
+    """True when low[i - 1] reads as the noun a relative 'that' attaches to."""
+    w = low[i - 1]
+    if w in PRONOUN_HEADS:
+        return True
+    if (w in STOP or w in DETS or w in PREPS or w in CLAUSE_WORDS or w in MODALS_AUX or w in NOT_BEFORE_REL
+            or w in SUBJ_PRON or w.endswith("ly") or not w.isalpha() and "'" not in w and "-" not in w):
+        return False
+    # In 'the report that', 'keep notes that' or 'of tests that' the word is a noun after all.
+    two = low[i - 2] if i >= 2 else ""
+    determined = (any(x in DETS or x in SUBJ_DET for x in low[max(0, i - 3):i - 1])
+                  or (two not in SUBJ_PRON and (two in BASE_VERBS or two in IRREG_PAST or two in PREPS
+                                                or (len(two) > 3 and two.endswith("ed")))))
+    if w in NOUNS_ED_ING:
+        return True
+    if (w.endswith("ed") and len(w) > 3) or (w.endswith("ing") and len(w) > 4):
+        return False
+    if w in COMPLEMENT_VERBS or w in BASE_VERBS:
+        return determined
+    return True
+
+
+def _verbish(w, plural_subject=True):
+    if w in MODALS_AUX or w in IRREG_PAST or w in _NEG_AUX:
+        return True
+    if w in DETS or w in PREPS or w in RELS or w in CLAUSE_WORDS or w in SUBJ_PRON:
+        return False
+    if len(w) > 3 and w.endswith("ed"):
+        return True
+    if len(w) > 2 and w.endswith("s") and not w.endswith("ss"):
+        return True
+    return plural_subject and w in BASE_VERBS
+
+
 def overt_relatives(text):
-    """Count overt relative 'that' in the same frame: 'the tool that I built'."""
+    """Count overt relative 'that', the counterpart of a zero relative.
+
+    A relative 'that' follows the noun it modifies and opens a clause with a
+    gap in it. It is followed by a verb when it is the subject ('tests that
+    assert against it', 'the code that will ship') and by a subject and a verb
+    when it is the object ('a problem that I run into', 'the bug that the
+    parser found'). 'that' as a conjunction ('I found out that the build
+    failed', 'so that', 'now that'), as a pointer ('that build') or after a
+    complement noun with a full clause ('the fact that we shipped') is not
+    counted.
+    """
     toks = list(RE_TOK.finditer(text))
-    low = [t.group(0).lower() for t in toks]
+    low = [t.group(0).lower().replace("\u2019", "'") for t in toks]
     n = 0
     for i, w in enumerate(low):
-        if w != "that" or i < 2:
+        if w != "that" or i < 1:
             continue
-        gap = text[toks[i - 1].end():toks[i].start()]
-        if gap.strip():
+        if text[toks[i - 1].end():toks[i].start()].strip():
             continue
-        back = low[max(0, i - 4):i]
-        if not any(x in DETS for x in back) or low[i - 1] in STOP or low[i - 1] in PREPS:
+        if not _noun_before_that(low, i):
             continue
-        if i + 1 < len(low) and (low[i + 1] in SUBJ_PRON or low[i + 1] in SUBJ_DET
-                                 or _is_finite(low[i + 1], "noun")):
+        # A result clause: 'so slow that', 'such a mess that'.
+        if low[i - 2:i - 1] in (["so"], ["such"]) or low[i - 3:i - 2] == ["such"]:
+            continue
+        j = i + 1
+        while j < len(low) and low[j] in ADVERB_GAP:
+            j += 1
+        if j >= len(low):
+            continue
+        nxt = low[j]
+        if nxt in SUBJ_PRON or nxt in CONTRACTED_SUBJ:
+            # Object relative unless the noun takes a complement clause.
+            if low[i - 1] not in COMPLEMENT_NOUNS:
+                n += 1
+            continue
+        if nxt in SUBJ_DET and nxt != "a" and j + 2 < len(low):
+            if low[i - 1] not in COMPLEMENT_NOUNS and low[j + 1] not in STOP and _verbish(low[j + 2]):
+                n += 1
+            continue
+        plural = (low[i - 1].endswith("s") and not low[i - 1].endswith("ss")) or low[i - 1] in (
+            "people", "those", "ones", "children", "men", "women", "data")
+        if _verbish(nxt, plural):
+            n += 1
+        elif plural and nxt.isalpha() and nxt not in STOP and nxt not in PREPS and nxt not in CLAUSE_WORDS \
+                and not nxt.endswith("ly"):
+            # After a plural head the next word is a plural verb: 'tests that assert'.
             n += 1
     return n
 

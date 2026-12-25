@@ -136,7 +136,7 @@ class CheckResult:
 HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD")
 
 
-def apply_habits(hits, doc, ctx):
+def apply_habits(hits, doc, ctx, habits_for=None):
     """Lower warn findings that are the author's own habit to candidate.
 
     A lexicon entry or signpost the corpus uses becomes a candidate that says
@@ -144,18 +144,27 @@ def apply_habits(hits, doc, ctx):
     becomes a candidate unless the corpus is large enough to judge (at least
     HABIT_MIN_SENTENCES sentences) and the draft has it at least twice and
     above 1.5 times the corpus rate. One instance of something the author
-    does is never above their rate. Floor codes, voice rules and codes bound to a rule are left
-    alone, since those are settings the author chose.
+    does is never above their rate. Floor codes, voice rules and codes bound
+    to a rule are left alone, since those are settings the author chose.
+
+    habits_for, when given, maps a hit to the profile that judges it. The
+    eval uses it to judge each corpus paragraph by the rest of the corpus.
     """
-    prof = ctx.habits
-    if not prof or not prof.get("words"):
-        return hits
+    if habits_for is None:
+        if not ctx.habits or not ctx.habits.get("words"):
+            return hits
+
+        def habits_for(h):
+            return ctx.habits
     words = max(doc.word_count(), 1)
     per_code = {}
     for h in hits:
         per_code[h.code] = per_code.get(h.code, 0) + 1
     for h in hits:
         if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT:
+            continue
+        prof = habits_for(h)
+        if not prof or not prof.get("words"):
             continue
         if h.code in ("L-MACHINE", "L-SIGNPOST"):
             n = prof["phrases"].get(h.code, {}).get(h.key, 0) if h.key else 0
@@ -170,7 +179,8 @@ def apply_habits(hits, doc, ctx):
             continue
         own = n * 1000.0 / prof["words"]
         mine = per_code[h.code] * 1000.0 / words
-        if ctx.habits_reliable() and per_code[h.code] >= 2 and mine > 1.5 * own:
+        reliable = prof.get("sentences", 0) >= detect.HABIT_MIN_SENTENCES
+        if reliable and per_code[h.code] >= 2 and mine > 1.5 * own:
             h.message += " (%.1f per 1000 words here against %.1f in the corpus)" % (mine, own)
             continue
         h.severity = "candidate"
@@ -180,7 +190,7 @@ def apply_habits(hits, doc, ctx):
 
 
 def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
-               lexicon=None, habits=None, include_quotes=False):
+               lexicon=None, habits=None, include_quotes=False, habits_for=None):
     """Check text and return a CheckResult.
 
     dials are merged over the shipped defaults. rules default to the shipped
@@ -192,7 +202,7 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
     merged = deep_merge(default_dials(), dials or {})
     rules = default_rules() if rules is None else rules
     ctx = Ctx(doc, merged, lexicon, rules, voice_metrics, habits, include_quotes)
-    hits = apply_habits(run_detectors(ctx, only), doc, ctx)
+    hits = apply_habits(run_detectors(ctx, only), doc, ctx, habits_for)
     uniq = {}
     for h in hits:
         key = (h.code, h.start, h.end)

@@ -16,7 +16,7 @@ from helpers import L, L2, ROOT
 
 from plainvoice import evalx
 from plainvoice.check import check_text, check_with_voice, explain
-from plainvoice.detect import metric_sentences
+from plainvoice.detect import metric_sentences, overt_relatives
 from plainvoice.metrics import compute_text
 from plainvoice.segment import segment
 from plainvoice.voice import PvError, Store, cache_dir
@@ -207,10 +207,28 @@ class EvalSections(Voice):
         self.assertTrue(fa["warns"][0]["excerpt"].startswith("Moreover"))
         out = evalx.render(evalx.report(self.store))
         self.assertIn('a.md L1 L-SIGNPOST "Moreover', out)
-        self.assertIn("habits of the other corpus files", out)
+        self.assertIn("habits of the rest of the corpus, its own file included", out)
         self.add("c.md", "Moreover, the gutter on the north side needs a new bracket before the winter comes.\n")
         fa = evalx.false_alarms(self.store)
         self.assertEqual(fa["warns"], [])
+
+    def test_section_3_judges_a_paragraph_by_the_rest_of_its_own_file(self):
+        self.add("a.md", "Moreover, the shed roof leaked again in March after the storm.\n\n"
+                         "I fixed it in April with two sheets of tin and a box of screws.\n\n"
+                         "Moreover, the gutter on the north side needs a new bracket before winter.\n\n"
+                         "Moreover, the fence leans toward the road after the last gale.\n")
+        self.add("b.md", "I bought the tin from the yard on the edge of town on a Saturday.\n")
+        fa = evalx.false_alarms(self.store)
+        self.assertEqual([w for w in fa["warns"] if w["code"] == "L-SIGNPOST"], [])
+        self.assertEqual(self.store.habit_profile(leave_para=("a.md", 1))["phrases"]["L-SIGNPOST"],
+                         {"moreover": 2})
+
+    def test_a_phrase_used_once_in_the_corpus_is_still_listed(self):
+        self.add("a.md", "Moreover, the shed roof leaked again in March after the storm.\n\n"
+                         "I fixed it in April with two sheets of tin and a box of screws.\n")
+        self.add("b.md", "I bought the tin from the yard on the edge of town on a Saturday.\n")
+        fa = evalx.false_alarms(self.store)
+        self.assertEqual([(w["file"], w["line"]) for w in fa["warns"] if w["code"] == "L-SIGNPOST"], [("a.md", 1)])
 
     def test_section_2_puts_the_strict_figure_first(self):
         self.store.teach_add("Moreover, it ships.", labels=["signpost"])
@@ -271,6 +289,55 @@ class MetricSentences(unittest.TestCase):
         m = compute_text('- "It rained. We stayed in. The fire went out."\n')
         self.assertEqual(m["n_sentences"], 3)
         self.assertEqual(m["max_short_run"], 3)
+
+
+class OvertRelatives(unittest.TestCase):
+    NOUN_THAT_VERB = ["We wrote tests that assert against it.", "Anything that runs twice gets a cache.",
+                      "The code that will ship tomorrow is ready.", "I keep notes that never leave my desk.",
+                      "A test that fails is worth reading."]
+    NOUN_THAT_SUBJECT_VERB = ["It is a problem that I run into every week.", "The scripts that we kept still work.",
+                              "The bug that the parser found was old.", "The one tool that I trust is make.",
+                              "The work that we did held up."]
+    NOT_RELATIVE = ["I found out that the build failed.", "That build broke.", "We fixed that build last week.",
+                    "We cached it so that the run is fast.", "It means that the tests passed.",
+                    "The problem is that we never measured it.", "Now that the cache works, we can ship.",
+                    "I think that it works.", "He said that we should wait.", "The fact that we shipped surprised them.",
+                    "She realized that the cache was cold.", "On that day we shipped.", "Make sure that the tests run.",
+                    "It was so slow that we gave up.", "It was such a mess that we left.", "I like that build.",
+                    "We knew that.", "Tests show that caching helps.", "After all that work we rested."]
+
+    def test_noun_that_verb(self):
+        for t in self.NOUN_THAT_VERB:
+            self.assertEqual(overt_relatives(t), 1, t)
+
+    def test_noun_that_subject_verb(self):
+        for t in self.NOUN_THAT_SUBJECT_VERB:
+            self.assertEqual(overt_relatives(t), 1, t)
+
+    def test_complement_pointer_and_result_uses_are_not_counted(self):
+        for t in self.NOT_RELATIVE:
+            self.assertEqual(overt_relatives(t), 0, t)
+
+    def test_the_metric_counts_them(self):
+        text = " ".join(self.NOUN_THAT_VERB + self.NOUN_THAT_SUBJECT_VERB + self.NOT_RELATIVE)
+        self.assertEqual(compute_text(text)["overt_that"], 10)
+
+
+class ShareNeedsSize(unittest.TestCase):
+    VOICE = {"short_share": 0.1}
+
+    def share(self, text):
+        return [f["severity"] for f in check_text(text, voice_metrics=self.VOICE).findings if f["code"] == "R-SHARE"]
+
+    def test_one_short_question_in_five_sentences_is_silent(self):
+        self.assertEqual(self.share(" ".join([L, L2, "Why bother?", L, L2])), [])
+
+    def test_nineteen_sentences_are_too_few(self):
+        self.assertEqual(self.share(" ".join([L] * 14 + ["It broke.", "We fixed it.", "Fine.", "Done.", "Good."])), [])
+
+    def test_twenty_sentences_can_draw_it(self):
+        self.assertEqual(self.share(" ".join([L] * 15 + ["It broke.", "We fixed it.", "Fine.", "Done.", "Good."])),
+                         ["warn"])
 
 
 class Personification(unittest.TestCase):

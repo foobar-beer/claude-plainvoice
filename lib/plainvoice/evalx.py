@@ -17,7 +17,8 @@ from pathlib import Path
 from .check import check_with_voice, display_excerpt
 from .detect import metric_sentences
 from .segment import normalize_ws, segment
-from .voice import NO_LABEL, ISOLATION_ARTIFACTS, PvError, context_findings, isolated_findings, primary_label
+from .voice import (NO_LABEL, ISOLATION_ARTIFACTS, PvError, context_findings, isolated_findings, para_at,
+                    primary_label)
 
 LOW_N = 30
 LOW_NOTE = ("Low confidence. There are fewer than %d items here, so one more item can move these rates by "
@@ -87,16 +88,28 @@ def _recall(items, store):
 
 
 def false_alarms(store):
-    """Check each confirmed corpus file with the habits of the other files.
+    """Check the confirmed corpus one paragraph at a time against the rest of it.
 
-    Every block and warn is listed, since each one is either a detector fault
-    or a habit the calibration has to record.
+    A finding in a paragraph is judged by the habits of the whole corpus
+    minus that paragraph, which keeps the other paragraphs of the same file.
+    A rate measured over the whole piece (triples, rather than) is judged by
+    the corpus without the file, since the piece is what is measured. Every
+    block and warn is listed, since each one is either a detector fault or a
+    habit the calibration has to record.
     """
     blocks, warns, cands, words = [], [], 0, 0
     files = 0
     for e, text in store.corpus_texts():
         files += 1
-        res = check_with_voice(text, store, habits=store.habit_profile(leave_out=e["file"]))
+        doc = segment(text)
+        seen = {}
+
+        def judge(h, name=e["file"], doc=doc, seen=seen):
+            pid = para_at(doc, h.start)
+            if pid not in seen:
+                seen[pid] = store.habit_profile(leave_para=(name, pid))
+            return seen[pid]
+        res = check_with_voice(text, store, habits=store.habit_profile(leave_out=e["file"]), habits_for=judge)
         words += res.doc.word_count()
         for f in res.findings:
             row = {"file": e["file"], "line": f["line"], "code": f["code"], "excerpt": f["excerpt"],
@@ -211,7 +224,7 @@ def render(rep):
     L.append("")
     fa = rep["false_alarms"]
     L.append("3. False alarms (pv check over the confirmed corpus, %d files, %d words)" % (fa["files"], fa["words"]))
-    L.append("   each file is checked with the habits of the other corpus files")
+    L.append("   each paragraph is judged by the habits of the rest of the corpus, its own file included")
     L.append("   each block or warn below is a detector fault or a habit the calibration must record")
     for title, rows, extra in (("block findings", fa["blocks"], " (should be 0)"),
                                ("warns", fa["warns"], " (%s per 1000 words)" % fa["warns_per_1000"])):

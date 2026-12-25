@@ -248,14 +248,16 @@
         "short_share": 0.1
       },
       "pos": [
-        "It broke. {L} We fixed it later. {L2} It works now. {L} Good enough for us.",
-        "Done. {L} {L2} Shipped on time. {L} Nobody complained.",
-        "{L} It held. {L2} It held again. {L} It still holds today."
+        "It broke. {FILL} We fixed it later. It works now. Good enough for us. Nobody minded.",
+        "Done. Shipped on time. {FILL} Nobody complained. It held. It held again.",
+        "{FILL} It held. {L} It held again. {L2} It still holds. {L} We kept it. {L2} That was that. Fine."
       ],
       "neg": [
         "{L} {L2} {L} {L2} {L} It works now.",
         "It broke. We fixed it.",
-        "{L} {L2} {L} {L2} {L2} {L}"
+        "{L} {L2} Why bother? {L} {L2}",
+        "It broke. {L} We fixed it later. {L2} It works now. {L} Good enough for us.",
+        "{FILL} {L} {L2} It works now. {L} {L2}"
       ]
     },
     "C-NOTBUT": {

@@ -6,6 +6,7 @@ store is validated. If it is invalid, every touched file is put back the way
 it was and the command fails.
 """
 
+import bisect
 import datetime as _dt
 import hashlib
 import json
@@ -165,6 +166,33 @@ def code_sha():
 # Codes that only fire because a line is checked on its own, with no
 # surrounding paragraph. They say nothing about the line itself.
 ISOLATION_ARTIFACTS = {"R-ONELINE"}
+
+
+def _empty_profile():
+    return {"words": 0, "sentences": 0, "triads": 0, "codes": {}, "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+
+
+def _add_profile(into, part, sign=1):
+    """Add one habit part into another, or take it away with sign=-1."""
+    for k in ("words", "sentences", "triads"):
+        into[k] += sign * part[k]
+    for c, n in part["codes"].items():
+        into["codes"][c] = into["codes"].get(c, 0) + sign * n
+        if not into["codes"][c]:
+            del into["codes"][c]
+    for code, bucket in part["phrases"].items():
+        dest = into["phrases"].setdefault(code, {})
+        for ph, n in bucket.items():
+            dest[ph] = dest.get(ph, 0) + sign * n
+            if not dest[ph]:
+                del dest[ph]
+
+
+def para_at(doc, offset):
+    """The block number (Unit.para) of the unit holding offset, or of the last unit before it."""
+    starts = [u.start for u in doc.units]
+    k = bisect.bisect_right(starts, offset) - 1
+    return doc.units[k].para if k >= 0 else 0
 
 
 def normalize_space(text):
@@ -700,7 +728,9 @@ class Store:
         reading quoted units too, since every word in the corpus is the
         author's. A part holds the count of each code, of each lexicon entry
         and signpost and of the triples, plus the words and the measured
-        sentences. Parts add up, so a profile that leaves a file out is cheap.
+        sentences, for the file and for each of its blocks under "paras" (a
+        paragraph, a list item, a quote). Parts add up, so a profile that leaves
+        a file or one paragraph out is cheap.
         Cached in memory and on disk (see cache_dir), keyed on the corpus, the
         rules, the dials and the code, so a change to any of them recomputes it.
         """
@@ -733,14 +763,26 @@ class Store:
         for e, text in texts:
             res = check_text(text, dials=dials, rules=rules, include_quotes=True)
             doc = res.doc
-            part = {"words": sum(u.words for u in doc.units), "sentences": len(metric_sentences(doc)),
-                    "triads": len(find_triads(Ctx(doc, merged, include_quotes=True))), "codes": {},
-                    "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+            paras = {}
+
+            def sub(pid):
+                return paras.setdefault(str(pid), _empty_profile())
+            for u in doc.units:
+                sub(u.para)["words"] += u.words
+            for u in metric_sentences(doc):
+                sub(u.para)["sentences"] += 1
+            for _, start, _ in find_triads(Ctx(doc, merged, include_quotes=True)):
+                sub(para_at(doc, start))["triads"] += 1
             for h in res.hits:
-                part["codes"][h.code] = part["codes"].get(h.code, 0) + 1
-                if h.code in part["phrases"] and h.key:
-                    bucket = part["phrases"][h.code]
+                sp = sub(para_at(doc, h.start))
+                sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
+                if h.code in sp["phrases"] and h.key:
+                    bucket = sp["phrases"][h.code]
                     bucket[h.key] = bucket.get(h.key, 0) + 1
+            part = _empty_profile()
+            for sp in paras.values():
+                _add_profile(part, sp)
+            part["paras"] = paras
             parts.append((e, text, part))
         _HABIT_CACHE[key] = parts
         try:
@@ -750,28 +792,27 @@ class Store:
             pass  # a cache that cannot be written only costs time
         return parts
 
-    def habit_profile(self, leave_out=None):
+    def habit_profile(self, leave_out=None, leave_para=None):
         """What the author's own confirmed corpus does, for corpus-aware severity.
 
         leave_out is a corpus file name or a piece of text. A file with that
         name, or whose text contains that text, is left out, so a measurement
-        never judges a text by the habits of the text itself. Returns None
-        when nothing is left.
+        never judges a text by the habits of the text itself. leave_para is a
+        (file, para) pair that leaves out one block of one file and keeps the
+        rest of that file. Returns None when nothing is left.
         """
         probe = normalize_space(leave_out) if leave_out else None
-        prof = {"words": 0, "sentences": 0, "triads": 0, "files": 0, "codes": {},
-                "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+        prof = _empty_profile()
+        prof["files"] = 0
         for e, text, part in self.habit_parts():
             if probe and (e["file"] == leave_out or probe in normalize_space(text)):
                 continue
             prof["files"] += 1
-            for k in ("words", "sentences", "triads"):
-                prof[k] += part[k]
-            for c, n in part["codes"].items():
-                prof["codes"][c] = prof["codes"].get(c, 0) + n
-            for code, bucket in part["phrases"].items():
-                for ph, n in bucket.items():
-                    prof["phrases"][code][ph] = prof["phrases"][code].get(ph, 0) + n
+            _add_profile(prof, part)
+            if leave_para and leave_para[0] == e["file"]:
+                gone = part.get("paras", {}).get(str(leave_para[1]))
+                if gone:
+                    _add_profile(prof, gone, sign=-1)
         return prof if prof["words"] else None
 
     def compute_metrics(self, write=True):
