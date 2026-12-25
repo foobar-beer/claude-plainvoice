@@ -245,7 +245,7 @@ def asset_convention(brief):
            "above the image, table, list or code block it names. pv gate finds the comment, then checks what "
            "follows it.", "",
            "- A screenshot, or any asset with a `path`, is a file. The path is relative to the project and stays "
-           "inside it, and it names a regular file that is not empty. Its image line links that path.",
+           "inside it. It names a regular file that is not empty. Its image line links that path.",
            "- A table, list, code, chart or diagram asset with no `path` lives in the draft. The first line after "
            "the comment that is not blank starts the block (a table row, a list item, a fence, or an image for a "
            "chart or diagram)."]

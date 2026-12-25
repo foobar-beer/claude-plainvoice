@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-import helpers  # noqa: F401  (puts lib/ on sys.path)
+import helpers  # puts lib/ on sys.path and sets the hermetic environment
 from plainvoice import piece as PC
 from plainvoice.voice import Store
 
@@ -128,7 +128,8 @@ class Kit:
     """A temporary project with a voice, a draft and a piece directory ready for a brief."""
 
     def __init__(self, with_piece=True, approve=True, external=None):
-        self.tmp = Path(tempfile.mkdtemp(prefix="pv-piece-test-"))
+        # Inside the suite's hermetic sandbox, so nothing reaches a real home, voice or cache.
+        self.tmp = Path(tempfile.mkdtemp(prefix="pv-piece-test-", dir=str(helpers.SANDBOX)))
         self.root = self.tmp / "proj"
         (self.root / ".git").mkdir(parents=True)
         self.voice_dir = self.root / ".plainvoice" / "voice"
@@ -266,7 +267,8 @@ class Kit:
 
     def check_json(self):
         from plainvoice import check as C
-        return C.check_with_voice(self.d().text, self.store, path=str(self.draft)).to_json()
+        text, sha = C.read_draft(self.draft)  # as pv check --json reads it
+        return C.check_with_voice(text, self.store, path=str(self.draft), source_sha=sha).to_json()
 
     def ingest_all(self):
         PC.ingest("check", self.check_json(), str(self.draft))

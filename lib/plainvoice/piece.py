@@ -4,14 +4,14 @@ A piece lives in <project>/.plainvoice/pieces/<slug>/. Every gate condition is
 computed here from files on disk. A reader's artifact is checked against the
 draft, the brief and the voice store before it is stored. The gate
 recomputes what it can (the draft hash, the check, unit coverage, asset files
-and references) instead of reading it back from an artifact, and it runs the
+and references) instead of reading it back from an artifact. It also runs the
 full ingest validation again on every stored artifact.
 
 What this defends against is accident and a lazy or self-serving reader: an
 agent that writes an artifact, a waiver or an approval into the piece
 directory by hand, a stale artifact left from an older draft, brief or voice,
 and an artifact that would not pass ingest. Ingest, waive and approve record
-the hash of every file they write in log.jsonl, and the gate honors only files
+the hash of every file they write in log.jsonl. The gate honors only files
 whose bytes match that record. What it cannot defend against is someone with
 write access who forges log.jsonl itself, since the log is an ordinary file.
 The hooks deny direct writes to the paths in PROTECTED_NAMES to close the
@@ -27,7 +27,7 @@ from pathlib import Path
 from . import check as C
 from . import detect
 from .segment import find_span, normalize_ws, segment
-from .voice import PvError, Store, atomic_write, now, project_root, resolve_path
+from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
 SCHEMA_PIECE = "plainvoice.piece.v1"
 SCHEMA_BRIEF = "plainvoice.brief.v1"
@@ -46,7 +46,7 @@ READER_CODES = {
 }
 EVIDENCE_REQUIRED = ("voice", "external", "facts")
 FINDING_SEVERITIES = ("block", "warn")
-MAP_UNIT_KINDS = ("sentence", "list-item", "table-row", "caption")
+MAP_UNIT_KINDS = ("sentence", "list-item", "table-cell", "caption")
 FACT_CLASSES = ("supported", "connective", "unsupported", "filler", "fabricated-experience")
 FACT_CLASS_DEFS = (
     ("supported", "the unit states a fact from the sheet, in wording no stronger than the fact's claim"),
@@ -77,8 +77,8 @@ BRIEF_KEYS = ("schema", "working_title", "publication", "register", "length", "a
 CLOSING_PASS = "Instruments passed. This is not a verdict on the voice. The author's read decides."
 EXTERNAL_SOURCE = "pv external run"
 MIN_QUOTE_WORDS = 3
-CONNECTIVE_SHARE_CAP = 0.25
-CONNECTIVE_RUN_CAP = 2
+CONNECTIVE_SHARE_CAP = DIAL_CAPS[("facts", "connective_max_share")]
+CONNECTIVE_RUN_CAP = DIAL_CAPS[("facts", "connective_max_run")]
 
 # Entries of a piece directory only pv writes. The hooks deny a direct write to any of them.
 PROTECTED_NAMES = ("audits", "log.jsonl", "waivers.json")
@@ -352,8 +352,9 @@ class Draft:
             self.text = self.raw.decode("utf-8")
         except UnicodeDecodeError:
             raise PvError("%s is not UTF-8 text" % self.path)
-        # Universal newlines, the way read_text gives it, so offsets match pv check.
-        self.text = self.text.replace("\r\n", "\n").replace("\r", "\n")
+        # The text pv check reads: line endings kept, a leading BOM dropped. Every excerpt is a substring of it.
+        if self.text.startswith("\ufeff"):
+            self.text = self.text[1:]
         self.lines = self.text.split("\n")
         self.starts = []
         pos = 0
@@ -427,7 +428,7 @@ class Draft:
 
     def numbered(self):
         width = len(str(max(1, self.n_lines)))
-        return "\n".join("%*d  %s" % (width, n, self.lines[n - 1]) for n in range(1, self.n_lines + 1))
+        return "\n".join("%*d  %s" % (width, n, self.lines[n - 1].rstrip("\r")) for n in range(1, self.n_lines + 1))
 
 
 # Brief -------------------------------------------------------------------
@@ -907,7 +908,8 @@ class Ctx:
     @property
     def check(self):
         if self._check is None:
-            self._check = C.check_with_voice(self.draft.text, self.store, path=str(self.draft.path))
+            self._check = C.check_with_voice(self.draft.text, self.store, path=str(self.draft.path),
+                                             source_sha=self.draft.sha)
         return self._check
 
     def vindex(self, include_corpus=True):
@@ -1215,7 +1217,7 @@ def _validate_facts(art, ctx, P):
     located = _validate_findings("facts", art, ctx, P)
     m = art.get("map")
     if not isinstance(m, list):
-        P("map must be a list with one entry per sentence, list-item, table-row and caption unit")
+        P("map must be a list with one entry per sentence, list-item, table-cell and caption unit")
         return {}
     units = {u.n: u for u in ctx.draft.map_units()}
     all_units = {u.n: u for u in ctx.draft.doc.units}
@@ -1264,7 +1266,7 @@ def _validate_facts(art, ctx, P):
                     w, cls, code, u.line if u.line == u.end_line else "%d to %d" % (u.line, u.end_line)))
     missing = [str(x) for x in units if x not in seen]
     if missing:
-        P("map is missing unit %s. Every sentence, list-item, table-row and caption unit is mapped"
+        P("map is missing unit %s. Every sentence, list-item, table-cell and caption unit is mapped"
           % _ids(missing))
     return {}
 
@@ -1597,7 +1599,7 @@ def ingest_check(piece, draft, art, source, store=None):
     if not draft.exists:
         raise Rejected("check", source, ["the draft %s does not exist" % draft.path])
     store = resolve_store(store)
-    fresh = C.check_with_voice(draft.text, store, path=str(draft.path))
+    fresh = C.check_with_voice(draft.text, store, path=str(draft.path), source_sha=draft.sha)
     fj = fresh.to_json()
     if not isinstance(art, dict):
         raise Rejected("check", source, ["the artifact must be the JSON object pv check --json prints"])
@@ -1614,7 +1616,7 @@ def ingest_check(piece, draft, art, source, store=None):
           "now); run pv check <draft> --json again" % (len(theirs), len(ours)))
     if P:
         raise Rejected("check", source, P.items)
-    payload = dict(fj, instrument="check", draft_sha256_bytes=draft.sha,
+    payload = dict(fj, instrument="check",
                    pv={"ingested_at": now(), "source": str(source), "recomputed": True,
                        "voice_fingerprint": voice_fingerprint(store)})
     return _store_artifact(piece, draft, "check", payload, source)
@@ -1679,8 +1681,7 @@ def load_artifacts(piece, sha):
         if not isinstance(a, dict):
             continue
         # A stored artifact of another sha under the same 12-character prefix is not this draft's.
-        sha_field = a.get("draft_sha256_bytes") if inst == "check" else a.get("draft_sha256")
-        if sha_field == sha:
+        if a.get("draft_sha256") == sha:
             out[inst] = a
     return out
 
@@ -1914,6 +1915,10 @@ def gate(piece, store=None):
     # The gate fails closed. Without a calibrated voice no reader artifact can be confirmed.
     if store is None:
         add("a voice resolves", False, "no plainvoice 2 voice at %s; run pv init and calibrate" % resolve_path())
+    elif store.validate()[0]:
+        errors = store.validate()[0]
+        add("a voice resolves", False, "the voice at %s is invalid (%s%s); run pv voice validate" % (
+            store.path, errors[0], " and %d more" % (len(errors) - 1) if len(errors) > 1 else ""))
     elif not store.eligible_corpus():
         add("a voice resolves", False, "the voice at %s holds no confirmed corpus of the author's own text, so "
                                        "no reader has anything to compare against" % store.path)
@@ -1964,7 +1969,7 @@ def gate(piece, store=None):
     words = draft.doc.word_count()
     rng = _word_range(brief)
     if rng is None:
-        add("draft length within the brief", False, "%s, and the brief gives no length to hold it to"
+        add("draft length within the brief", False, "%s with no length in the brief to hold it to"
             % _plural(words, "word"))
     else:
         add("draft length within the brief", rng[0] <= words <= rng[1],
@@ -2007,7 +2012,7 @@ def gate(piece, store=None):
         have = {d.get("candidate") for d in (raw or {}).get("dispositions") or [] if isinstance(d, dict)}
         open_c = [c["id"] for c in ctx.candidates() if c["id"] not in have]
         add("every check candidate dispositioned", False, "no confirmed voice artifact" + (
-            ", and %d of %s have no disposition in the stored one: %s" % (
+            "; %d of %s have no disposition in the stored one: %s" % (
                 len(open_c), _plural(len(ctx.candidates()), "candidate"), _ids(open_c, 8))
             if raw is not None and open_c else ""))
     else:
@@ -2039,7 +2044,7 @@ def gate(piece, store=None):
         add("connective share within dials", share <= mx + 1e-9,
             "%d of %s, %.3f against a maximum of %s%s" % (
                 n_conn, _plural(len(units), "unit"), share, mx,
-                " (the dial says %s, and pv caps it at %s)" % (dial, CONNECTIVE_SHARE_CAP) if mx != dial else ""))
+                " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_SHARE_CAP) if mx != dial else ""))
         run = best = 0
         for c in classes:
             run = run + 1 if c == "connective" else 0
@@ -2047,7 +2052,7 @@ def gate(piece, store=None):
         dial = fd.get("connective_max_run", 1)
         mr = capped(dial, CONNECTIVE_RUN_CAP)
         add("connective run within dials", best <= mr, "longest run %d against a maximum of %s%s" % (
-            best, mr, " (the dial says %s, and pv caps it at %s)" % (dial, CONNECTIVE_RUN_CAP) if mr != dial else ""))
+            best, mr, " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_RUN_CAP) if mr != dial else ""))
         bad, excused = [], 0
         for u in units:
             e = by_unit.get(u.n) or {}
@@ -2154,7 +2159,7 @@ def audit_capture(draft_path, span):
     if piece is None or span is None:
         return False, False
     try:
-        text = Path(draft_path).read_text(encoding="utf-8")[span[0]:span[1]]
+        text = read_utf8(draft_path)[span[0]:span[1]]
     except (OSError, UnicodeDecodeError):
         return False, False
     if not text.strip() or not piece.audits_dir.is_dir():
@@ -2291,7 +2296,7 @@ def artifact_rules(inst, ctx):
     if inst == "facts":
         units = d.map_units()
         r += ["Every finding cites at least one fact, requirement or asset id of the brief in `evidence`.",
-              "`map` holds exactly one entry for each unit of kind sentence, list-item, table-row and caption "
+              "`map` holds exactly one entry for each unit of kind sentence, list-item, table-cell and caption "
               "(%s), with the `text_sha` copied from the unit list." % _plural(len(units), "unit"),
               "`class` is one of five. A `supported` unit names its fact ids."]
         r += ["`%s` means %s." % (c, d) for c, d in FACT_CLASS_DEFS]
@@ -2445,9 +2450,7 @@ def cmd_audit_ingest(args):
         c = a.get("counts") or {}
         extra = ", recomputed by pv (%d block, %d warn, %d candidate)" % (c.get("block", 0), c.get("warn", 0),
                                                                          c.get("candidate", 0))
-    _out("stored %s artifact for draft %s with %s%s" % (args.instrument, a.get("draft_sha256", "")[:12]
-                                                         if args.instrument != "check"
-                                                         else a.get("draft_sha256_bytes", "")[:12],
+    _out("stored %s artifact for draft %s with %s%s" % (args.instrument, a.get("draft_sha256", "")[:12],
                                                          _plural(n, "finding"), extra))
     _out(str(path))
     return 0

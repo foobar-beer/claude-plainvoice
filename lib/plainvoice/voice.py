@@ -1081,6 +1081,8 @@ def validate_item(it, prefix, required, rule_ids, where):
 SEVERITY_DIALS = [("floor", "long_dash"), ("floor", "attribution"), ("floor", "comma_before_and"),
                   ("floor", "and_negation"), ("floor", "colon_as_dash"), ("rhythm", "short_single"),
                   ("lexicon", "machine_words"), ("lexicon", "signposts")]
+# Upper bounds the fact map gate relies on. The gate applies the same caps on its own.
+DIAL_CAPS = {("facts", "connective_max_share"): 0.25, ("facts", "connective_max_run"): 2}
 NUMBER_DIALS = [("rhythm", k) for k in ("short_words", "short_run_warn", "short_run_block",
                                         "split_candidate_words", "uniform_min_sentences", "uniform_stdev",
                                         "one_line_paragraph_words", "so_chain")] + \
@@ -1126,6 +1128,9 @@ def validate_dials(merged, raw=None):
         val = merged.get(sec, {}).get(key)
         if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
             errs.append("dial %s.%s must be a number of zero or more" % (sec, key))
+        elif (sec, key) in DIAL_CAPS and val > DIAL_CAPS[(sec, key)]:
+            errs.append("dial %s.%s must be at most %s; above that connective units could carry the piece"
+                        % (sec, key, DIAL_CAPS[(sec, key)]))
     if not isinstance(merged.get("contrast", {}).get("candidates"), bool):
         errs.append("dial contrast.candidates must be true or false")
     pn = merged.get("personification", {}).get("person_nouns")

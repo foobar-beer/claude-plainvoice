@@ -466,6 +466,17 @@ class Acceptance(unittest.TestCase):
         self.assertIs(a2["reader_file_exists"], False)
         self.assertIs(next(a for a in stored["assets"] if a["id"] == "A2")["file_exists"], False)
 
+    def test_crlf_draft_with_bom_round_trips(self):
+        import hashlib
+        k = self.k
+        k.draft.write_bytes(b"\xef\xbb\xbf" + K.DRAFT.replace("\n", "\r\n").encode("utf-8"))
+        k.ingest_all()
+        stored = json.loads((k.piece.audit_dir(k.d().sha) / "check.json").read_text())
+        self.assertEqual(stored["draft_sha256"], hashlib.sha256(k.draft.read_bytes()).hexdigest())
+        self.assertNotIn("\r", PC.Draft(k.draft).numbered())
+        conds = PC.gate(k.piece)[0]
+        self.assertTrue(all(c.ok for c in conds), [c.line() for c in conds if not c.ok])
+
     def test_delete_finding_accepted_and_shown(self):
         k = self.k
         art = k.artifact("voice")
@@ -779,7 +790,7 @@ class Gate(unittest.TestCase):
                    "zero unsupported, filler or fabricated units", "no unit uses an unverified fact")
 
     def test_fact_map_covers_every_unit(self):
-        # A map that skips a unit cannot be stored by ingest, and the gate validates the stored file again.
+        # Ingest refuses a map that skips a unit. The gate validates the stored file again.
         self._restore("facts", lambda a: a.update(map=a["map"][1:]))
         c = self.assertOnlyFails("facts artifact for the current draft", also=self.FACTS_LINES)
         self.assertIn("no longer passes ingest", c.detail)
@@ -824,10 +835,11 @@ class Gate(unittest.TestCase):
 
     def test_connective_share(self):
         art = self.k.artifact("facts")
-        art["map"][1].update({"class": "connective", "facts": [], "why": "A bridge."})
+        for n in (1, 3):
+            art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(self.k.draft))
         c = self.assertOnlyFails("connective share within dials")
-        self.assertIn("1 of 8 units", c.detail)
+        self.assertIn("2 of %d units" % len(self.k.d().map_units()), c.detail)
 
     def test_connective_run(self):
         self.k.store.dial_set("facts.connective_max_share", 0.25)
@@ -906,7 +918,7 @@ class Gate(unittest.TestCase):
         self.assertIn("A2 img/shots.png is not a regular file", c.detail)
 
     def test_absolute_asset_path(self):
-        # The brief refuses an absolute path, and the gate refuses it again on its own.
+        # The brief refuses an absolute path. The gate refuses it again on its own.
         k = self.k
         outside = k.tmp / "outside.png"
         outside.write_bytes(b"\x89PNG synthetic")
@@ -1221,9 +1233,12 @@ class GateBindings(unittest.TestCase):
                       self.conds()["draft length within the brief"].detail)
 
     def test_connective_dials_are_capped(self):
+        # pv dials set refuses these values, so they can only arrive in a dials.json written by hand.
         k = self.k
-        k.store.dial_set("facts.connective_max_share", 1.0)
-        k.store.dial_set("facts.connective_max_run", 100)
+        raw = json.loads(k.store.dials_file.read_text()) if k.store.dials_file.exists() else {
+            "schema": "plainvoice.dials.v1"}
+        raw.setdefault("facts", {}).update(connective_max_share=1.0, connective_max_run=100)
+        k.store.dials_file.write_text(json.dumps(raw), encoding="utf-8")
         k.ingest_all()
         art = k.artifact("facts")
         for n in (1, 2, 3):
@@ -1232,9 +1247,12 @@ class GateBindings(unittest.TestCase):
         conds = self.conds()
         share, run = conds["connective share within dials"], conds["connective run within dials"]
         self.assertFalse(share.ok)
-        self.assertIn("against a maximum of 0.25 (the dial says 1.0, and pv caps it at 0.25)", share.detail)
+        self.assertIn("against a maximum of 0.25 (the dial says 1.0 but pv caps it at 0.25)", share.detail)
         self.assertFalse(run.ok)
-        self.assertIn("longest run 3 against a maximum of 2 (the dial says 100, and pv caps it at 2)", run.detail)
+        self.assertIn("longest run 3 against a maximum of 2 (the dial says 100 but pv caps it at 2)", run.detail)
+        voice = conds["a voice resolves"]
+        self.assertFalse(voice.ok)
+        self.assertIn("is invalid (dial facts.connective_max_share must be at most 0.25", voice.detail)
 
     def test_unmet_requirement_excused_by_waiver(self):
         k = self.k
