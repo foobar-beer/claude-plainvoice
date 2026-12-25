@@ -20,13 +20,16 @@ its log.jsonl or a waivers.json (piece.is_protected_path), including through
 a symlink. A Bash command that names a path at or under
 .plainvoice/pieces/<slug>, the pieces directory or .plainvoice itself, or
 runs from inside the .plainvoice tree, may do so only as an argument of pv
-or of a read-only command (see bashguard). This part fails closed. A
-command that touches the tree and cannot be read safely is denied. The
-draft and brief.json are still edited with Write and Edit. Path words
-resolve through symlinks, so a link into a piece is caught even when the
-command never names .plainvoice. Out of scope are whole-tree commands that
-never name the tree, such as git checkout ., git reset --hard, git clean,
-git stash pop and a find from the project root.
+or of a reader pv trusts, such as cat, jq, grep or sed -n (see bashguard).
+python3 -c and node -e code may read a piece when it holds no write call.
+This part fails closed. A command that touches the tree and cannot be read
+safely is denied. The draft and brief.json are still edited with Write and
+Edit. Path words resolve through symlinks, so a link into a piece is caught
+even when the command never names .plainvoice. Out of scope are commands
+that change the whole tree without naming it: git checkout ., git reset
+--hard, git clean, git stash pop, rm -rf . and a find from the project
+root. So are a move, copy, sync or archive extraction onto the project
+root. So are patch and git apply, whose targets sit inside the patch.
 
 Author decisions. pv waive and pv brief approve, when a command would run
 them (bare, by path, as python3 <path>/pv, python3 -m plainvoice.cli or

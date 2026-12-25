@@ -35,8 +35,43 @@ def floor_summary(store):
     return line
 
 
+def _plural(n, word):
+    return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def gate_line(piece, store):
+    """How the gate stands for one piece, in the words pv gate uses.
+
+    A pass that rests on author waivers says how many, as pv piece list
+    does. A fail names the first conditions that fail, so the model knows
+    what is missing (a voice reader verdict, a must fact the draft dropped).
+    """
+    from plainvoice import piece as PC
+    try:
+        Draft, load_artifacts, readers, evaluate = PC.Draft, PC.load_artifacts, PC.READERS, PC.evaluate
+    except AttributeError:
+        if hasattr(PC, "gate_summary"):
+            state, waivers = PC.gate_summary(piece, store)
+        else:
+            state, waivers = PC.gate_state(piece, store), 0
+        return {"no audit": "no audit yet", "pass": "gate passes", "fail": "gate fails"}.get(state, state) + (
+            " with %s" % _plural(waivers, "author waiver") if waivers else "")
+    draft = Draft(piece.draft_path)
+    if not draft.exists or not any(i in load_artifacts(piece, draft.sha) for i in readers):
+        return "no audit yet"
+    res = evaluate(piece, store)
+    failing = [c.name for c in res.conds if not c.ok]
+    if failing:
+        shown = "; ".join(failing[:2])
+        more = "; and %d more" % (len(failing) - 2) if len(failing) > 2 else ""
+        return "gate fails on %s: %s%s" % (_plural(len(failing), "condition"), shown, more)
+    if res.waivers:
+        return "gate passes with %s" % _plural(len(res.waivers), "author waiver")
+    return "gate passes"
+
+
 def pieces_summary(store, cwd):
-    from plainvoice.piece import all_pieces, gate_state
+    from plainvoice.piece import all_pieces
     from plainvoice.voice import project_root
     root = project_root(cwd=cwd)
     if root is None:
@@ -47,10 +82,9 @@ def pieces_summary(store, cwd):
     parts = []
     for p in pieces[:MAX_PIECES]:
         try:
-            state = gate_state(p, store)
-            parts.append("%s (%s, gate %s)" % (p.slug, p.draft_rel, state))
+            parts.append("%s (%s, %s)" % (p.slug, p.draft_rel, gate_line(p, store)))
         except Exception:
-            parts.append("%s (gate unreadable)" % p.slug)
+            parts.append("%s (gate unreadable, run pv gate --piece %s)" % (p.slug, p.slug))
     line = "Pieces: %s" % "; ".join(parts)
     if len(pieces) > MAX_PIECES:
         line += "; and %d more (pv piece list)" % (len(pieces) - MAX_PIECES)

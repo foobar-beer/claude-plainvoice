@@ -25,10 +25,13 @@ _DQ_PLAIN = re.compile(r"[^\"\\$`]+")
 _BQ_PLAIN = re.compile(r"[^`\\]+")
 _ANSI_PLAIN = re.compile(r"[^'\\]+")
 _ARITH_PLAIN = re.compile(r"[^()]+")
+_BRACE_PLAIN = re.compile(r"[^{}'\"\\$`]+")
 _FD_PREFIX = re.compile(r"[0-9]+(?=[<>])")
 _REDIR = re.compile(r"<<<|<<-|<<|<>|<&|<\(|>>|>&|>\||>\(|<|>")
 _VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
 SEPARATORS = ("&&", "||", ";;", "|&", ";", "&", "|", "(", ")")
+# Words that may stand before [[ in one simple command.
+TEST_LEAD = {"if", "elif", "while", "until", "!", "then", "do", "else", "{", "time"}
 
 
 class Word:
@@ -108,8 +111,17 @@ class _Parser:
         cur = Simple()
         expect = None
         at_word_start = True
+        in_test = False  # inside [[ ]], where < > && || ( ) are part of the test
         while self.i < n:
             c = s[self.i]
+            if in_test and c in "<>&|()":
+                op = s[self.i:self.i + 2] if s.startswith(("&&", "||"), self.i) else c
+                self.i += len(op)
+                tw = Word()
+                tw.text = op
+                cur.words.append(tw)
+                at_word_start = True
+                continue
             if c in " \t\r":
                 self.i = _WS.match(s, self.i).end()
                 at_word_start = True
@@ -168,6 +180,11 @@ class _Parser:
                 continue
             w = self.word()
             at_word_start = False
+            if not expect and not w.quoted:
+                if w.text == "[[" and all(x.text in TEST_LEAD for x in cur.words):
+                    in_test = True
+                elif w.text == "]]":
+                    in_test = False
             if expect:
                 if expect in ("<<", "<<-"):
                     self.pending.append((cur, w.text, expect == "<<-", not w.quoted))
@@ -304,10 +321,7 @@ class _Parser:
             self.i = sub.i
             w.dynamic = True
         elif s.startswith("${", start):
-            j = s.find("}", start)
-            if j < 0:
-                raise ParseError("a ${ is never closed")
-            self.i = j + 1
+            self.i = self.brace(start + 2, w)
             w.dynamic = True
         elif ansi and s.startswith("$'", start):
             self.i = start + 2
@@ -333,6 +347,50 @@ class _Parser:
             else:
                 self.i = start + 1
         parts.append(s[start:self.i])
+
+    def brace(self, i, w):
+        """The index after the } that closes a ${ opened before i.
+
+        It reads the operand the way bash does: quotes protect a brace,
+        nested braces count and a substitution inside is a script that
+        runs, so it joins the word's subs.
+        """
+        s, n = self.s, self.n
+        depth = 1
+        while i < n:
+            m = _BRACE_PLAIN.match(s, i)
+            if m:
+                i = m.end()
+                continue
+            c = s[i]
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise ParseError("a ' inside ${ is never closed")
+                i = j + 1
+            elif c in ('"', "$"):
+                inner = Word()
+                self.i = i
+                if c == '"':
+                    self.double(inner, [])
+                else:
+                    self.dollar(inner, [], ansi=True)
+                w.subs.extend(inner.subs)
+                i = self.i
+            elif c == "`":
+                body, i = self.backtick(i)
+                w.subs.append(parse(body, self.depth + 1))
+            elif c == "{":
+                depth += 1
+                i += 1
+            else:  # }
+                depth -= 1
+                i += 1
+                if depth == 0:
+                    return i
+        raise ParseError("a ${ is never closed")
 
     def skip_arith(self, i):
         """The index after the )) that closes an arithmetic expansion opened before i."""

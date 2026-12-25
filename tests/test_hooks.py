@@ -823,7 +823,7 @@ class TestSessionContext(HookCase):
         self.make_voice()
         self.piece("field-notes", "drafts/notes.md", run3_draft())
         ctx = self.context(self.start(), "SessionStart")
-        self.assertIn("Pieces: field-notes (drafts/notes.md, gate no audit).", ctx)
+        self.assertIn("Pieces: field-notes (drafts/notes.md, no audit yet).", ctx)
 
     def test_many_rules_are_cut_with_a_count(self):
         self.make_voice()
@@ -836,6 +836,110 @@ class TestSessionContext(HookCase):
         self.assertLess(len(ctx), 1500)
         self.assertRegex(ctx, r"Rules \(64\): .*; and \d+ more \(pv rule list\)\.")
         self.assertIn("plainvoice:teach", ctx)
+
+
+class TestSessionGate(unittest.TestCase):
+    """The pieces line reads the gate the way pv gate and pv piece list do, new conditions included."""
+
+    def setUp(self):
+        import piecekit
+        self.k = piecekit.Kit()
+
+    def tearDown(self):
+        self.k.close()
+
+    def line(self):
+        k = self.k
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+        env.update(helpers.HERMETIC_ENV)
+        env.update({"PLAINVOICE_HOME": str(k.voice_dir), "CLAUDE_PROJECT_DIR": str(k.root),
+                    "PLAINVOICE_CACHE": str(k.tmp / "cache")})
+        payload = {"session_id": "s", "cwd": str(k.root), "hook_event_name": "SessionStart", "source": "startup"}
+        r = subprocess.run([sys.executable, str(HOOKS / "session_context.py")], input=json.dumps(payload).encode(),
+                           capture_output=True, env=env, cwd=str(k.root), timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        return next(ln for ln in ctx.splitlines() if ln.startswith("Pieces: "))
+
+    def failing(self):
+        from plainvoice import piece as PC
+        return [c.name for c in PC.evaluate(self.k.piece, self.k.store).conds if not c.ok]
+
+    def test_no_audit_yet(self):
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, no audit yet).")
+
+    def test_pass_agrees_with_piece_list(self):
+        from plainvoice import piece as PC
+        self.k.ingest_all()
+        self.assertEqual(PC.gate_summary(self.k.piece, self.k.store), ("pass", 0))
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate passes).")
+
+    def test_pass_with_an_author_waiver(self):
+        from plainvoice import piece as PC
+        k = self.k
+        k.ingest_all()
+        art = k.artifact("voice")
+        art["findings"].append({"id": "v009", "code": "VOICE-READ", "severity": "block",
+                                "line": k.line_of("Hold the blade"), "excerpt": "Hold the blade", "message": "m",
+                                "evidence": [k.dev_flag["id"]], "fix": "Hold the blade fixed", "status": "open"})
+        PC.ingest("voice", art, str(k.draft))
+        self.assertIn("gate fails on 1 condition: zero open block findings across the readers", self.line())
+        PC.waive("voice:v009", "The imperative is how I write steps.", str(k.draft))
+        self.assertEqual(PC.gate_summary(k.piece, k.store), ("pass", 1))
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate passes with 1 author waiver).")
+
+    def test_voice_reader_says_no(self):
+        from plainvoice import piece as PC
+        k = self.k
+        k.ingest_all()
+        art = k.artifact("voice")
+        art["overall"]["answer"] = "no"
+        PC.ingest("voice", art, str(k.draft))
+        self.assertEqual(self.failing(), ["the voice reader says the draft sounds like the author"])
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate fails on 1 condition: the voice "
+                                      "reader says the draft sounds like the author).")
+
+    def test_must_fact_dropped(self):
+        from plainvoice import piece as PC
+        k = self.k
+        k.ingest_all()
+        art = k.artifact("facts")
+        for m in art["map"]:
+            m["facts"] = ["F1" if f == "F4" else f for f in m["facts"]]
+        PC.ingest("facts", art, str(k.draft))
+        self.assertEqual(self.failing(), ["every must fact carried by the draft"])
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate fails on 1 condition: every "
+                                      "must fact carried by the draft).")
+
+    def test_many_conditions_are_counted(self):
+        k = self.k
+        k.ingest_all()
+        (k.piece.audit_dir(k.d().sha) / "voice.json").unlink()
+        names = self.failing()
+        self.assertGreater(len(names), 2)
+        self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate fails on %d conditions: %s; %s; "
+                                      "and %d more)." % (len(names), names[0], names[1], len(names) - 2))
+
+    def test_library_without_evaluate_falls_back_to_gate_summary(self):
+        from plainvoice import piece as PC
+        if str(HOOKS) not in sys.path:
+            sys.path.insert(0, str(HOOKS))
+        import types
+        import plainvoice
+        import session_context
+        self.k.ingest_all()
+        # A library that offers gate_summary and none of the internals the hook reads first.
+        stub = types.ModuleType("plainvoice.piece")
+        stub.gate_summary = lambda piece, store=None: ("pass", 2)
+        saved = sys.modules["plainvoice.piece"]
+        try:
+            sys.modules["plainvoice.piece"] = plainvoice.piece = stub
+            self.assertEqual(session_context.gate_line(self.k.piece, self.k.store), "gate passes with 2 author waivers")
+            del stub.gate_summary
+            stub.gate_state = lambda piece, store=None: "no audit"
+            self.assertEqual(session_context.gate_line(self.k.piece, self.k.store), "no audit yet")
+        finally:
+            sys.modules["plainvoice.piece"] = plainvoice.piece = saved
 
 
 class TestSpeed(HookCase):

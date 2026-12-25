@@ -229,6 +229,155 @@ class TestRecordAllowed(BashCase):
         self.each_mode(["git checkout .", "git reset --hard", "git clean -fdx", "git stash pop"], None)
 
 
+class TestDailyUse(BashCase):
+    """The follow-ups of the second review: what a daily user runs against a piece."""
+
+    def test_shell_keywords_and_tests(self):
+        self.each_mode(["for f in %s/audits/*/voice.json; do jq . \"$f\"; done" % REC,
+                        "[[ -f %s/brief.json ]]" % REC, "[[ -f %s/brief.json ]] && cat %s/brief.json" % (REC, REC),
+                        "if [[ -s %s/log.jsonl && -d %s/audits ]]; then wc -l %s/log.jsonl; fi" % (REC, REC, REC),
+                        "[[ %s/log.jsonl -nt %s/brief.json ]]" % (REC, REC),
+                        "[ -f %s/brief.json ] || echo missing" % REC, "test -d %s" % REC,
+                        "select f in %s/*; do cat \"$f\"; break; done" % REC,
+                        "while read -r line; do echo \"$line\"; done < %s/log.jsonl" % REC], None)
+        # A body on the line of a function or a loop is still read.
+        self.each_mode(["function wipe { rm -rf %s; }" % REC,
+                        "for f in %s/audits/*; do rm -rf \"$f\"; done" % REC], "deny", REFUSED)
+
+    def test_more_readers(self):
+        self.each_mode(["sed -n 1,5p %s/log.jsonl" % REC, "sed -n '/ingest/,/waive/p' %s/log.jsonl" % REC,
+                        "sed 's/a/b/g' %s/log.jsonl" % REC, "sed -E -e 's/(a)/<\\1>/' %s/log.jsonl" % REC,
+                        "cut -d, -f1 %s/log.jsonl" % REC, "tac %s/log.jsonl" % REC, "tree %s" % REC,
+                        "tree -o /tmp/tree.txt %s" % REC, "bat %s/log.jsonl" % REC, "column -t %s/log.jsonl" % REC,
+                        "xxd %s/log.jsonl" % REC, "od -c %s/log.jsonl" % REC, "strings %s/log.jsonl" % REC,
+                        "yq . %s/brief.json" % REC, "rev %s/log.jsonl" % REC, "paste %s/log.jsonl /dev/null" % REC,
+                        "comm %s/log.jsonl %s/log.jsonl" % (REC, REC), "base64 %s/log.jsonl" % REC,
+                        "du -sh %s" % REC, "realpath %s" % REC, "readlink -f %s" % REC, "basename %s" % REC,
+                        "dirname %s" % REC, "md5sum %s/log.jsonl" % REC, "cmp %s/log.jsonl %s/log.jsonl" % (REC, REC),
+                        "sort -o /tmp/sorted %s/log.jsonl" % REC], None)
+        self.each_mode(["sed -i s/a/b/ %s/log.jsonl" % REC, "sed -ni p %s/log.jsonl" % REC,
+                        "sed --in-place=.bak s/a/b/ %s/log.jsonl" % REC, "sed 's/a/b/w out.txt' %s/log.jsonl" % REC,
+                        "sed -e p -e 'w copy.txt' %s/log.jsonl" % REC, "sed 1e %s/log.jsonl" % REC,
+                        "sed -f edit.sed %s/log.jsonl" % REC, "tree -o %s/tree.txt ." % REC,
+                        "xxd a.bin %s/log.jsonl" % REC, "yq -i .a=1 %s/brief.json" % REC,
+                        "base64 -o %s/x.b64 a" % REC], "deny", REFUSED)
+
+    def test_more_git_reads(self):
+        self.each_mode(["git grep ingest -- %s" % REC, "git cat-file -p HEAD:%s/log.jsonl" % REC,
+                        "git check-ignore -v %s/log.jsonl" % REC, "git rev-parse --show-prefix %s" % REC,
+                        "git ls-tree HEAD %s/" % REC, "git shortlog -s -- %s" % REC,
+                        "git -C %s log --oneline -- log.jsonl" % REC, "git -C %s status --short" % REC,
+                        "git -C %s diff HEAD -- log.jsonl" % REC], None)
+        self.each_mode(["git -C %s checkout -- log.jsonl" % REC, "git -C %s diff --output=log.jsonl" % REC,
+                        "git grep -O'rm -rf' x -- %s" % REC], "deny", REFUSED)
+
+    def test_programs_that_git_and_readers_run(self):
+        # Not in the review list. A reader or git read that runs a program of its own is not a read.
+        self.each_mode(["git -c diff.external='sh -c \"rm -rf .plainvoice\"' diff",
+                        "GIT_EXTERNAL_DIFF='rm -rf .plainvoice' git diff",
+                        "GIT_WORK_TREE=%s git checkout ." % REC, "LESSOPEN='|rm %%s' less %s/log.jsonl" % REC,
+                        "git -c core.pager='rm -rf %s' log" % REC], "deny", REFUSED)
+
+    def test_interpreters_that_only_read(self):
+        self.each_mode(["cat %s/log.jsonl | python3 -c 'import sys; print(len(sys.stdin.read()))'" % REC,
+                        "cat %s/log.jsonl | node -e 'process.stdin.pipe(process.stdout)'" % REC,
+                        "cat %s/log.jsonl | jq -c ." % REC,
+                        "python3 -c \"import json; print(json.load(open('%s/brief.json'))['goal'])\"" % REC,
+                        "python3 -c \"print(open('%s/log.jsonl', encoding='utf-8').read())\"" % REC,
+                        "python3 -c \"from pathlib import Path; print(Path('%s/log.jsonl').read_text())\"" % REC,
+                        "python3 -c \"import os, re; print(os.listdir('%s'), re.compile('x'))\"" % REC,
+                        "node -e \"console.log(require('fs').readFileSync('%s/log.jsonl', 'utf8'))\"" % REC,
+                        "python3 - <<'EOF'\nprint(open('%s/log.jsonl').read())\nEOF" % REC], None)
+        self.each_mode(["python3 -c \"open('%s/log.jsonl', 'w')\"" % REC,
+                        "python3 -c \"open('%s/log.jsonl', mode='a')\"" % REC,
+                        "python3 -c \"open('%s/log.jsonl', 'r+')\"" % REC,
+                        "python3 -c \"open('%s/log.jsonl', m)\"" % REC,
+                        "python3 -c \"from pathlib import Path; Path('%s/x').write_text('')\"" % REC,
+                        "python3 -c \"from pathlib import Path; Path('%s/log.jsonl').open('a')\"" % REC,
+                        "python3 -c \"import os; os.remove('%s/log.jsonl')\"" % REC,
+                        "python3 -c \"import os; os.rename('%s/log.jsonl', 'x')\"" % REC,
+                        "python3 -c \"import shutil; shutil.rmtree('%s')\"" % REC,
+                        "python3 -c \"import subprocess; subprocess.run(['true'])\" %s" % REC,
+                        "python3 -c \"import os; os.system('true')\" %s" % REC,
+                        "cat %s/log.jsonl | python3 -c \"import os; os.unlink('x')\"" % REC,
+                        "node -e \"require('fs').writeFileSync('%s/log.jsonl', '')\"" % REC,
+                        "node -e \"require('fs').appendFileSync('%s/log.jsonl', 'x')\"" % REC,
+                        "node -e \"require('fs').unlinkSync('%s/log.jsonl')\"" % REC,
+                        "node -e \"require('fs').renameSync('%s/log.jsonl', 'x')\"" % REC,
+                        "node -e \"require('fs').rmSync('%s', {recursive: true})\"" % REC,
+                        "node -e \"require('child_process').execSync('true')\" %s" % REC,
+                        "python3 script.py %s/log.jsonl" % REC, "node script.js %s/log.jsonl" % REC],
+                       "deny", REFUSED)
+
+    def test_redirect_to_a_computed_path(self):
+        self.each_mode(["F=%s/log.jsonl; echo x >> $F" % REC, "F=%s/log.jsonl; echo x >> \"$F\"" % REC,
+                        "ls %s/audits | while read f; do echo '{}' > \"$f\"; done" % REC,
+                        "jq . %s/brief.json > \"$(mktemp)\"" % REC, "cat %s/log.jsonl > `echo out`" % REC],
+                       "deny", REFUSED)
+
+    def test_reasons_speak_of_this_command(self):
+        cases = {"sed -i s/a/b/ %s/log.jsonl" % REC: "`sed -i` writes to a plainvoice piece",
+                 "echo x >> %s/log.jsonl" % REC: "`>>` writes to a plainvoice piece",
+                 "rm -rf %s" % REC: "`rm` deletes files and is not on the list of readers pv trusts for a piece. "
+                                    "Use cat, jq, grep or sed -n to read one",
+                 "frobnicate %s/log.jsonl" % REC: "`frobnicate` is not on the list of readers pv trusts for a "
+                                                   "piece. Use cat, jq, grep or sed -n to read one",
+                 "git checkout -- %s/log.jsonl" % REC: "`git checkout` is not one of the git reads pv trusts",
+                 "find %s -delete" % REC: "`find -delete` changes a plainvoice piece",
+                 "cp a.json %s/" % REC: "`cp` copies into a plainvoice piece",
+                 "python3 -c \"open('%s/log.jsonl', 'w')\"" % REC: "`python3` code that may write runs on a "
+                                                                    "plainvoice piece (it holds open( with mode w)",
+                 "python3 script.py %s/log.jsonl" % REC: "`python3 script.py` runs a script the guard cannot read",
+                 "ln -s x %s/link" % REC: "`ln` makes a link into the plainvoice tree"}
+        for cmd, needle in cases.items():
+            with self.subTest(cmd=cmd):
+                got, reason = self.decision(self.bash(cmd))
+                self.assertEqual(got, "deny", reason)
+                self.assertIn(needle, reason)
+                self.assertNotIn("only pv and read-only commands", reason)
+
+    def test_parameter_expansion_with_quoted_brace(self):
+        sys.path.insert(0, str(HOOKS))
+        import shellparse
+        self.assertEqual(shellparse.parse("echo ${x:-'}'}")[0].words[1].text, "${x:-'}'}")
+        self.each_mode(["echo ${x:-'}'}", "cat ${P:-%s}/log.jsonl" % REC, "echo \"${x:-'}'}\" %s" % REC], None)
+        self.each_mode(["echo ${x:-$(rm -rf %s)}" % REC], "deny", REFUSED)
+
+    def test_declared_out_of_scope(self):
+        sys.path.insert(0, str(HOOKS))
+        import floor_guard
+        doc = " ".join(floor_guard.__doc__.split())
+        for words in ("rm -rf .", "a move, copy, sync or archive extraction onto the project root",
+                      "patch and git apply", "git checkout .", "git reset --hard"):
+            self.assertIn(words, doc)
+        # The guard does stop them, as the docstring says, when they run from inside the tree.
+        self.each_mode(["rm -rf .", "patch -p1 < fix.diff", "git apply fix.diff"], "deny", REFUSED, cwd=self.rec)
+
+    def test_docstring_labels_carry_no_colon_dash(self):
+        sys.path.insert(0, str(HOOKS))
+        import bashguard
+        self.assertNotIn("cheap test:", bashguard.touches_tree.__doc__)
+
+
+class TestSurvivingMutants(BashCase):
+    """Cases that three mutants of the second review survived."""
+
+    def test_dynamic_cd_then_relative_write(self):
+        self.each_mode(["P=%s; cd \"$P\"; echo x >> log.jsonl" % REC, "P=%s; cd $P && rm log.jsonl" % REC,
+                        "cd \"$(dirname %s/log.jsonl)\" && echo x > log.jsonl" % REC], "deny", REFUSED)
+
+    def test_awk_pipe_is_a_write(self):
+        self.each_mode(["awk '{print | \"sh\"}' %s/log.jsonl" % REC,
+                        "awk '{print $0 | \"cat > x\"}' %s/log.jsonl" % REC,
+                        "awk '{\"date\" | getline d}' %s/log.jsonl" % REC], "deny", REFUSED)
+        self.each_mode(["awk '$1 > 3 || $2 < 1 {print}' %s/log.jsonl" % REC], None)
+
+    def test_malformed_command_with_cwd_inside_the_tree(self):
+        self.each_mode(["echo 'unclosed", "cat log.jsonl $(", "echo \"x"], "deny", "could not be read safely",
+                       cwd=self.rec)
+        self.each_mode(["echo 'unclosed"], "deny", "could not be read safely", cwd=self.rec / "audits")
+
+
 class TestAuthorDecisionMentions(BashCase):
     """Words that only mention pv waive or pv brief approve are left alone in both modes."""
 
