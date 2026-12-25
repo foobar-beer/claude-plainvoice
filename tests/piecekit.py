@@ -225,7 +225,9 @@ class Kit:
                               "evidence": []} for c in ctx.candidates()]
         a["paragraphs"] = [{"para": p, "read": True, "would_author_write_it": "yes", "compared_with": list(cw),
                             "why": "Both passages join the reason to the step the same way."}
-                           for p in ctx.draft.paragraphs()]
+                           for p in ctx.draft.voice_paragraphs()]
+        a["overall"] = {"answer": "yes", "confidence": "medium",
+                        "reasons": ["The steps carry their reasons the way the sink-stone notes do."], "corpus_gap": ""}
         if inst == "external":
             a["status"] = "ok"
             a["detail"] = ""
@@ -263,7 +265,8 @@ class Kit:
         a = self.envelope("coldread")
         a["reader_profile"] = "A home cook with a pull-through sharpener and one good knife."
         a["answers"] = {"what_is_it_about": "Sharpening a knife on a stone in ten minutes.",
-                        "what_i_learned": ["Soak the stone first."], "where_i_stopped_caring": [],
+                        "what_i_learned": ["Soak the stone first."], "what_worked": ["The ten minutes."],
+                        "where_i_stopped_caring": [],
                         "what_i_did_not_believe": [], "would_i_act": "yes",
                         "why": "Ten minutes and one stone is cheap enough to try.", "objections": []}
         return a

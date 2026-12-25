@@ -106,7 +106,7 @@ class Packs(unittest.TestCase):
         text = self.reader("voice")
         for header in ("## Voice summary", "## Rules (", "## Pairs (", "## Flags (", "## Corpus (",
                        "## Metrics of the draft against the voice", "## pv check output",
-                       "## Paragraphs of the draft", "## Draft with line numbers", "## What to return"):
+                       "## Prose paragraphs of the draft", "## Draft with line numbers", "## What to return"):
             self.assertIn(header, text)
         self.assertIn(norm(K.CORPUS_A), norm(text))
         self.assertIn("c001 candidate", text)
@@ -231,11 +231,12 @@ class Packs(unittest.TestCase):
     def test_voice_pack_states_the_two_fix_forms(self):
         text = self.reader("voice")
         self.assertIn('the finding carries `"delete": true` and `fix` is the empty string. No other form is '
-                      "accepted.", text)
+                      "accepted, except for a register finding.", text)
         shape = self.shape(text)
         self.assertEqual((shape["findings"][1]["fix"], shape["findings"][1]["delete"]), ("", True))
         self.assertIn("A `defect` disposition needs a `block` finding", text)
-        self.assertIn("A paragraph answered `no` has at least one `block` finding on its lines.", text)
+        self.assertIn("A paragraph answered `no` has at least one finding on its lines. It is a `block` when its "
+                      "evidence is a rule, flag or pair.", text)
 
     def test_external_pack_lists_only_evidence_it_can_satisfy(self):
         text = self.reader("external")

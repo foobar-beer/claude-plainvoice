@@ -46,8 +46,16 @@ ID_PREFIX = {"check": "c", "voice": "v", "external": "x", "facts": "fx", "requir
 READER_CODES = {
     "facts": ("FACT-UNSUPPORTED", "FACT-FILLER", "FACT-FABRICATED", "FACT-OVERSTATED"),
     "requirements": ("REQ-UNMET", "REQ-ASSET", "REQ-AVOID", "REQ-INSULT"),
-    "coldread": ("COLD-STOPPED", "COLD-DOUBT"),
+    "coldread": ("COLD-STOPPED", "COLD-DOUBT", "COLD-NOACT", "COLD-OBJECTION"),
 }
+# The answers a voice reader gives for a paragraph and for the whole draft. yes means this reads like the author
+# wrote it, never only that no rule rejects it.
+VOICE_ANSWERS = ("yes", "no", "cannot tell")
+CONFIDENCES = ("high", "medium", "low")
+# Paragraphs that get the voice question: those holding prose. Headings, captions and tables get none.
+VOICE_PARA_KINDS = ("sentence", "list-item")
+FINDING_KINDS = ("register",)
+MAX_OVERALL_REASONS = 3
 EVIDENCE_REQUIRED = ("voice", "external", "facts")
 FINDING_SEVERITIES = ("block", "warn")
 MAP_UNIT_KINDS = ("sentence", "list-item", "table-cell", "caption")
@@ -466,6 +474,11 @@ class Draft:
             a, b = out.get(u.para, (u.line, u.end_line))
             out[u.para] = (min(a, u.line), max(b, u.end_line))
         return dict(sorted(out.items()))
+
+    def voice_paragraphs(self):
+        """The paragraphs a voice reader answers for: those holding a sentence or a list item."""
+        prose = {u.para for u in self.doc.units if u.kind in VOICE_PARA_KINDS}
+        return {k: v for k, v in self.paragraphs().items() if k in prose}
 
     def numbered(self):
         width = len(str(max(1, self.n_lines)))
@@ -1155,7 +1168,6 @@ def _validate_findings(inst, art, ctx, P):
     else:
         codes = set(READER_CODES[inst])
         code_hint = ", ".join(READER_CODES[inst])
-    sevs = ("warn",) if inst == "coldread" else FINDING_SEVERITIES
     seen = set()
     vindex = ctx.vindex(ctx.include_corpus if inst == "external" else True)
     bids = brief_ids(ctx.brief)
@@ -1178,8 +1190,12 @@ def _validate_findings(inst, art, ctx, P):
         if f.get("code") not in codes:
             P("%s code %r is not accepted for %s (expected %s)" % (w, f.get("code"), inst, code_hint))
             ok = False
+        sevs = FINDING_SEVERITIES
+        if inst == "coldread":
+            sevs = ("block",) if f.get("code") == "COLD-NOACT" else ("warn",)
         if f.get("severity") not in sevs:
-            P("%s severity %r must be %s" % (w, f.get("severity"), " or ".join(sevs)))
+            P("%s severity %r must be %s%s" % (w, f.get("severity"), " or ".join(sevs),
+                                              " for %s" % f.get("code") if inst == "coldread" else ""))
             ok = False
         line = f.get("line")
         if not isinstance(line, int) or isinstance(line, bool) or line < 1:
@@ -1219,7 +1235,37 @@ def _validate_findings(inst, art, ctx, P):
                     P("%s evidence %s %s" % (w, eid, why))
                     ok = False
         fix = f.get("fix")
+        kind = f.get("kind")
         if inst in ("voice", "external"):
+            if kind is not None and kind not in FINDING_KINDS:
+                P("%s kind %r must be register or left out" % (w, kind))
+                ok = False
+            analogy = f.get("analogy", False)
+            if not isinstance(analogy, bool):
+                P("%s analogy %r must be true or left out" % (w, analogy))
+                ok = False
+            elif analogy and f.get("severity") != "warn":
+                P(w + " reasons by analogy, so it is a warn; confirm or reject the analogy with pv teach")
+                ok = False
+            conf = f.get("confidence")
+            if conf is not None and conf not in CONFIDENCES:
+                P("%s confidence %r must be one of %s" % (w, conf, ", ".join(CONFIDENCES)))
+                ok = False
+            elif conf == "low" and f.get("severity") == "block":
+                P(w + ' is a block with "confidence": "low"; a weak finding is a warn so it shows without blocking')
+                ok = False
+        elif kind is not None:
+            P("%s kind is for voice findings only" % w)
+            ok = False
+        if inst in ("voice", "external") and kind == "register":
+            if f.get("severity") != "warn":
+                P(w + " is a register finding, which is a warn")
+                ok = False
+            if fix not in (None, "") or f.get("delete", False) is not False:
+                P(w + " is a register finding, so it carries no fix and no delete; the register of the whole "
+                      "draft differs from the corpus")
+                ok = False
+        elif inst in ("voice", "external"):
             delete = f.get("delete", False)
             if delete is True:
                 if fix != "":
@@ -1347,7 +1393,8 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
     if not isinstance(paras, list):
         P("paragraphs must be a list with one entry per paragraph index of pv segment")
         return
-    want = ctx.draft.paragraphs()
+    want = ctx.draft.voice_paragraphs()
+    every = ctx.draft.paragraphs()
     vindex = ctx.vindex(include_corpus)
     need = min(2, vindex.n_passages) if include_corpus else 0
     seen = set()
@@ -1358,8 +1405,12 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             continue
         para = p.get("para")
         if not isinstance(para, int) or isinstance(para, bool) or para not in want:
-            P("%s para %r is not a paragraph index of this draft (pv segment gives %s to %s)"
-              % (w, para, min(want) if want else "-", max(want) if want else "-"))
+            if para in every:
+                P("%s para %d holds no prose (a heading, caption or table), so it gets no voice question; "
+                  "leave it out" % (w, para))
+            else:
+                P("%s para %r is not a prose paragraph of this draft (they are %s)"
+                  % (w, para, _ids([str(x) for x in want]) or "none"))
             continue
         w = "paragraphs[%d] (para %d)" % (n, para)
         if para in seen:
@@ -1369,8 +1420,8 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
         if p.get("read") is not True:
             P(w + " read must be true; every paragraph is read")
         verdict = p.get("would_author_write_it")
-        if verdict not in ("yes", "no"):
-            P("%s would_author_write_it %r must be yes or no" % (w, verdict))
+        if verdict not in VOICE_ANSWERS:
+            P("%s would_author_write_it %r must be yes, no or cannot tell" % (w, verdict))
         if not _nonempty(p.get("why")):
             P(w + " why must say what the compared passages do that the paragraph does or does not do")
         cw = p.get("compared_with", [])
@@ -1392,12 +1443,42 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
               % (w, _plural(len(passages), "distinct passage"), _plural(vindex.n_passages, "passage"), need))
         if verdict == "no":
             a, b = want[para]
-            if not any(a <= f["line"] <= b and f["severity"] == "block" for f, _ in located):
-                P("%s says the author would not write it, but no block finding sits on lines %d to %d. Raise a "
-                  "block finding for each sentence the author would not write; a warn does not count" % (w, a, b))
+            on = [f for f, _ in located if a <= f["line"] <= b]
+            if not any(f["severity"] == "block" or _weak_no(f) for f in on):
+                P("%s says the author would not write it, but no finding on lines %d to %d carries that no. Raise "
+                  "a block finding when the evidence is a rule, flag or pair, or a warn with \"confidence\": "
+                  "\"low\" when it rests on the corpus alone or on an analogy" % (w, a, b))
     missing = [str(x) for x in want if x not in seen]
     if missing:
-        P("paragraphs is missing para %s. Every paragraph index from pv segment is listed" % _ids(missing))
+        P("paragraphs is missing para %s. Every prose paragraph is listed" % _ids(missing))
+
+
+def _weak_no(f):
+    """A warn that may carry a no: low confidence, with evidence from the corpus alone or by analogy."""
+    ev = f.get("evidence") or []
+    return (f.get("severity") == "warn" and f.get("confidence") == "low"
+            and (f.get("analogy") is True or (ev and all(str(e).startswith("corpus:") for e in ev))))
+
+
+def _validate_overall(art, P, required):
+    ov = art.get("overall")
+    if ov is None and not required:
+        return
+    if not isinstance(ov, dict):
+        P('overall must be {"answer", "confidence", "reasons", "corpus_gap"}: what you think of the whole draft')
+        return
+    if ov.get("answer") not in VOICE_ANSWERS:
+        P("overall.answer %r must be yes, no or cannot tell" % ov.get("answer"))
+    if ov.get("confidence") not in CONFIDENCES:
+        P("overall.confidence %r must be one of %s" % (ov.get("confidence"), ", ".join(CONFIDENCES)))
+    rs = ov.get("reasons")
+    if not isinstance(rs, list) or not 1 <= len(rs) <= MAX_OVERALL_REASONS or not all(_nonempty(x) for x in rs):
+        P("overall.reasons must hold one to %d non-empty strings" % MAX_OVERALL_REASONS)
+    gap = ov.get("corpus_gap")
+    if not isinstance(gap, str):
+        P("overall.corpus_gap must be a string, empty when the corpus was enough")
+    elif ov.get("answer") == "cannot tell" and not gap.strip():
+        P("overall.answer is cannot tell, so corpus_gap must say what the corpus lacks to tell")
 
 
 def _validate_voice(inst, art, ctx, P):
@@ -1405,6 +1486,7 @@ def _validate_voice(inst, art, ctx, P):
     located = _validate_findings(inst, art, ctx, P)
     disp = _validate_dispositions(art, ctx, P, inst == "voice", located)
     _validate_paragraphs(art, ctx, P, located, include_corpus)
+    _validate_overall(art, P, inst == "voice")
     return {"dispositions": disp} if disp or inst == "voice" else {}
 
 
@@ -1691,7 +1773,7 @@ def _validate_coldread(art, ctx, P):
         P("reader_profile must say in a sentence or two who the reader is")
     ans = art.get("answers")
     if not isinstance(ans, dict):
-        P("answers must be an object with what_is_it_about, what_i_learned, where_i_stopped_caring, "
+        P("answers must be an object with what_is_it_about, what_i_learned, what_worked, where_i_stopped_caring, "
           "what_i_did_not_believe, would_i_act, why and objections")
         return {}
     if not _nonempty(ans.get("what_is_it_about")):
@@ -1718,10 +1800,25 @@ def _validate_coldread(art, ctx, P):
                 P(w + " why must give the reason")
             if not any(f["code"] == code and f["line"] == line for f, _ in located):
                 P("%s names line %d, so a %s finding must sit on line %d" % (w, line, code, line))
-    if ans.get("would_i_act") not in ("yes", "no"):
-        P("answers.would_i_act %r must be yes or no" % ans.get("would_i_act"))
+    v = ans.get("what_worked")
+    if not isinstance(v, list) or not all(_nonempty(x) for x in v):
+        P("answers.what_worked must be a list of strings, empty when nothing worked")
+    act = ans.get("would_i_act")
+    if act not in ("yes", "no"):
+        P("answers.would_i_act %r must be yes or no" % act)
     if not _nonempty(ans.get("why")):
         P("answers.why must give the reason for would_i_act")
+    noact = [f for f, _ in located if f["code"] == "COLD-NOACT"]
+    if act == "no" and len(noact) != 1:
+        P("answers.would_i_act is no, so exactly one COLD-NOACT block finding gives the reason (there are %d)"
+          % len(noact))
+    if act == "yes" and noact:
+        P("answers.would_i_act is yes, so no COLD-NOACT finding belongs in the artifact")
+    objs = ans.get("objections")
+    n_obj = sum(1 for f, _ in located if f["code"] == "COLD-OBJECTION")
+    if isinstance(objs, list) and n_obj != len(objs):
+        P("answers.objections holds %s, so the artifact holds as many COLD-OBJECTION warn findings (it holds %d)"
+          % (_plural(len(objs), "objection"), n_obj))
     return {}
 
 
@@ -2065,6 +2162,8 @@ def finding_sha(inst, f, art=None):
         a = art or {}
         body = {"status": a.get("status"), "detail": a.get("detail"),
                 "model": (a.get("reader") or {}).get("model") if isinstance(a.get("reader"), dict) else None}
+    elif inst == "voice" and f is None:
+        body = {"overall": (art or {}).get("overall")}
     elif inst == "check":
         body = {k: f.get(k) for k in CHECK_KEY_FIELDS}
     else:
@@ -2108,6 +2207,8 @@ def collect_findings(piece, draft, store=None, ctx=None):
                          "excerpt": f["excerpt"], "message": f["message"], "evidence": f.get("evidence") or [],
                          "fix": f.get("fix"), "repair": "delete" if f.get("delete") is True
                          else "replace" if _nonempty(f.get("fix")) else None,
+                         "kind": f.get("kind"), "analogy": f.get("analogy") is True,
+                         "confidence": f.get("confidence"),
                          "status": "waived" if w else "open", "waiver": w})
     return rows, arts, waivers, ctx
 
@@ -2131,6 +2232,11 @@ def waive(finding_id, quote, draft_path=None):
             if a is not None:
                 matches.append((p, d, None, a))
             continue
+        if inst == "voice" and local == "overall":
+            a = arts.get("voice")
+            if a is not None:
+                matches.append((p, d, None, a))
+            continue
         if inst == "check":
             ctx = Ctx(p, d)
             for f in ctx.check.findings:
@@ -2149,7 +2255,17 @@ def waive(finding_id, quote, draft_path=None):
             finding_id, ", ".join(m[0].slug for m in matches)))
     p, d, f, a = matches[0]
     waivers = load_waivers(p, d.sha)
-    if inst == "external" and local == "status":
+    if inst == "voice" and local == "overall":
+        ans = (a.get("overall") or {}).get("answer")
+        if ans != "cannot tell":
+            raise PvError("the voice reader answered %s for the whole draft. Only a cannot tell can be waived; a no "
+                          "is fixed in the draft or the corpus" % ans)
+        if waiver_for(waivers, "voice", None, a):
+            raise PvError("the voice reader's overall answer for this draft is already waived")
+        entry = {"finding": finding_id, "instrument": "voice", "id": "overall", "code": None, "line": None,
+                 "excerpt": None, "severity": None, "message": (a.get("overall") or {}).get("corpus_gap"),
+                 "overall_answer": ans, "finding_sha": finding_sha("voice", None, a)}
+    elif inst == "external" and local == "status":
         if a.get("status") == "ok":
             raise PvError("the external reader's status is ok for this draft; there is nothing to waive")
         if waiver_for(waivers, "external", None, a):
@@ -2161,6 +2277,9 @@ def waive(finding_id, quote, draft_path=None):
         if inst == "check" and f["severity"] == "block":
             raise PvError("%s is a block finding of pv check. Fix it in the draft; the gate reruns pv check "
                           "and a waiver would not change that" % finding_id)
+        if f.get("code") == "COLD-NOACT":
+            raise PvError("%s says the cold reader would not act. That stops the piece; change the draft and "
+                          "read it cold again" % finding_id)
         if waiver_for(waivers, inst, f):
             raise PvError("%s is already waived" % finding_id)
         entry = {"finding": finding_id, "instrument": inst, "id": local, "code": f.get("code"),
@@ -2395,7 +2514,7 @@ def evaluate(piece, store=None):
                 "fact map covers every unit", "connective share within dials", "connective run within dials",
                 "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
                 "every must fact carried by the draft", "every requirement met", "every asset file exists", "every asset referenced in the draft",
-                "cold reader would act"):
+                "the voice reader says the draft sounds like the author", "cold reader would act"):
             add(name, False, "no draft")
         if dials["external"].get("enabled"):
             add("external reader ok", False, "no draft")
@@ -2559,12 +2678,36 @@ def evaluate(piece, store=None):
         "no reference to %s (an HTML comment holding the id on the line above the block, or the image path)"
         % ", ".join(no_ref) if no_ref else _plural(len(assets), "asset"))
 
+    voice_art = arts.get("voice")
+    ov_w = None
+    name = "the voice reader says the draft sounds like the author"
+    if voice_art is None:
+        add(name, False, "no confirmed voice artifact")
+    else:
+        ov = voice_art.get("overall") if isinstance(voice_art.get("overall"), dict) else {}
+        ans, conf = ov.get("answer"), ov.get("confidence")
+        reasons = overall_reasons(ov)
+        if ans == "yes":
+            add(name, True, "yes, confidence %s, because %s" % (conf, reasons))
+        elif ans == "cannot tell":
+            ov_w = waiver_for(waivers, "voice", None, voice_art)
+            gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
+            if ov_w is not None:
+                add(name, True, 'cannot tell, waived by the author with the words "%s"; corpus gap %s' % (
+                    printable(ov_w.get("quote"), QUOTE_LIMIT), gap))
+            else:
+                add(name, False, "cannot tell, confidence %s; corpus gap %s" % (conf, gap))
+        else:
+            add(name, False, "%s, confidence %s, because %s" % (ans, conf, reasons))
+
     cold = arts.get("coldread")
     if cold is None:
         add("cold reader would act", False, "no confirmed coldread artifact")
     else:
-        act = (cold.get("answers") or {}).get("would_i_act")
-        add("cold reader would act", act == "yes", "would_i_act is %s" % act)
+        ans_c = cold.get("answers") or {}
+        act = ans_c.get("would_i_act")
+        add("cold reader would act", act == "yes", "would_i_act is %s" % act if act == "yes" else
+            'would_i_act is %s, "%s"' % (act, printable(ans_c.get("why"), DETAIL_LIMIT)))
 
     ext_w = None
     if ext_trust is not None:
@@ -2613,6 +2756,11 @@ def evaluate(piece, store=None):
                                                                  f.get("line"), u.n, ", ".join(by_unit[u.n]["facts"])))
     applied = [r for r in rows if r["status"] == "waived" and (r["instrument"] == "check" or r["instrument"] in arts)]
     res.waivers = [_waiver_row(r) for r in applied]
+    if ov_w is not None:
+        gap = (arts["voice"].get("overall") or {}).get("corpus_gap")
+        res.waivers.append({"id": "voice:overall", "instrument": "voice", "severity": None,
+                            "code": "VOICE-CANNOT-TELL", "line": None, "excerpt": gap, "message": gap,
+                            "quote": ov_w.get("quote"), "at": ov_w.get("at")})
     if ext_w is not None:
         ext = arts.get("external")
         res.waivers.append({"id": "external:status", "instrument": "external", "severity": None,
@@ -2720,19 +2868,51 @@ def delete_example(inst):
     return f
 
 
+def register_example(inst):
+    f = finding_example(inst)
+    f.update({"id": ID_PREFIX[inst] + "003", "kind": "register", "severity": "warn",
+              "message": "<how the register of the draft differs from the corpus>"})
+    f.pop("fix")
+    return f
+
+
+def analogy_example(inst, with_corpus):
+    f = finding_example(inst)
+    f.update({"id": ID_PREFIX[inst] + "004", "severity": "warn", "analogy": True, "confidence": "low",
+              "message": "<what the author does in a like case and why this sentence differs>",
+              "evidence": ["corpus:<file>#<exact quoted words>" if with_corpus else "<rule, pair or flag id>"]})
+    return f
+
+
+def cold_examples():
+    stop = finding_example("coldread")
+    noact = dict(stop, id="cr002", code="COLD-NOACT", severity="block",
+                 message="<why you would not do what the call to action asks>")
+    obj = dict(stop, id="cr003", code="COLD-OBJECTION", message="<the objection, as you would say it>")
+    return [stop, noact, obj]
+
+
 def artifact_shape(inst, ctx):
     """The exact JSON a reader returns for this instrument, filled with this draft's values."""
+    with_corpus = inst == "voice" or (inst == "external" and ctx.include_corpus)
     base = {"schema": SCHEMA_AUDIT, "instrument": inst, "draft_sha256": ctx.draft.sha,
             "reader": {"kind": "external" if inst == "external" else "agent", "model": "<model name>"},
-            "findings": [finding_example(inst)] + ([delete_example(inst)] if inst in ("voice", "external") else [])}
+            "findings": [finding_example(inst)] + ([delete_example(inst), register_example(inst),
+                                                   analogy_example(inst, with_corpus)]
+                                                  if inst in ("voice", "external") else [])}
+    if inst == "coldread":
+        base["findings"] = cold_examples()
     if inst in ("voice", "external"):
         base["dispositions"] = [{"candidate": "c001", "verdict": "defect|ok", "why": "<reason>",
                                  "evidence": ["<id, may be empty for an ok>"]}]
-        with_corpus = inst == "voice" or ctx.include_corpus
-        base["paragraphs"] = [{"para": 1, "read": True, "would_author_write_it": "yes|no",
+        paras = list(ctx.draft.voice_paragraphs()) or [1]
+        base["paragraphs"] = [{"para": paras[0], "read": True, "would_author_write_it": "yes|no|cannot tell",
                                "compared_with": ["corpus:<file>#<first words of the passage>"] if with_corpus else [],
                                "why": "<what the %s do that this paragraph does or does not do>"
                                       % ("compared passages" if with_corpus else "rules, pairs and flags")}]
+        base["overall"] = {"answer": "yes|no|cannot tell", "confidence": "high|medium|low",
+                           "reasons": ["<one to three reasons, in your words>"],
+                           "corpus_gap": "<what the corpus lacks to tell, empty when it was enough>"}
     if inst == "external":
         base["status"] = "ok"
         base["detail"] = ""
@@ -2750,6 +2930,7 @@ def artifact_shape(inst, ctx):
     if inst == "coldread":
         base["reader_profile"] = "<who you read as, one or two sentences>"
         base["answers"] = {"what_is_it_about": "<one sentence>", "what_i_learned": ["<item>"],
+                           "what_worked": ["<what made you keep reading, may be empty>"],
                            "where_i_stopped_caring": [{"line": 18, "why": "<reason>"}],
                            "what_i_did_not_believe": [{"line": 22, "why": "<reason>"}],
                            "would_i_act": "yes|no", "why": "<reason>", "objections": ["<item>"]}
@@ -2770,7 +2951,8 @@ def artifact_rules(inst, ctx):
     else:
         r.append("Finding `code` is one of %s." % ", ".join("`%s`" % c for c in READER_CODES[inst]))
     r += ["Finding `id` is `%s` followed by digits (`%s001`, `%s002` and on), unique in the artifact." % (p, p, p),
-          "Finding `severity` is %s." % ("`warn`" if inst == "coldread" else "`block` or `warn`"),
+          "Finding `severity` is %s." % ("`warn`, except `COLD-NOACT`, which is `block`" if inst == "coldread"
+                                          else "`block` or `warn`"),
           "Finding `line` is the line of the draft where the `excerpt` starts, between 1 and %d. The excerpt is "
           "copied character for character and starts on that line." % d.n_lines,
           "Finding `status` is `open`. Only the author waives a finding, through pv waive."]
@@ -2782,7 +2964,12 @@ def artifact_rules(inst, ctx):
               "this pack shows it (%s)." % kinds,
               "Every finding carries `fix` with the full replacement text for its excerpt, different from the "
               "excerpt. When the right repair is to remove the sentence, the finding carries `\"delete\": true` "
-              "and `fix` is the empty string. No other form is accepted."]
+              "and `fix` is the empty string. No other form is accepted, except for a register finding.",
+              "A finding with `\"kind\": \"register\"` says the register of the whole draft differs from the "
+              "corpus. It is a `warn`, points at one sentence that shows it and carries no `fix`.",
+              "A finding that reasons by analogy (the author does X in a like case) carries `\"analogy\": true` and "
+              "is a `warn`. The author confirms or rejects the analogy with pv teach.",
+              "A finding may carry `confidence` `high`, `medium` or `low`. A `block` is never `low`."]
         if inst == "voice":
             cands = [c["id"] for c in ctx.candidates()]
             r.append("`dispositions` holds exactly one entry for each check candidate: %s. `verdict` is `defect` "
@@ -2791,9 +2978,12 @@ def artifact_rules(inst, ctx):
                      "A `warn` does not count.")
         else:
             r.append("`dispositions` is optional. When present each entry names a check candidate once.")
-        paras = d.paragraphs()
-        r.append("`paragraphs` holds exactly one entry for each paragraph index: %s. Each has `\"read\": true`, "
-                 "`would_author_write_it` `yes` or `no` and a `why`." % _ids([str(x) for x in paras], 400))
+        paras = d.voice_paragraphs()
+        r.append("`paragraphs` holds exactly one entry for each prose paragraph: %s. Headings, captions and tables "
+                 "get no voice question. Each entry has `\"read\": true`, `would_author_write_it` `yes`, `no` or "
+                 "`cannot tell` and a `why`." % (_ids([str(x) for x in paras], 400) or "(none)"))
+        r.append("`yes` means this reads like the author wrote it. It never means only that no rule rejects it. "
+                 "When you cannot tell, answer `cannot tell` and say why; that answer needs no finding.")
         vi = ctx.vindex(ctx.include_corpus if inst == "external" else True)
         need = min(2, vi.n_passages) if (inst == "voice" or ctx.include_corpus) else 0
         if need:
@@ -2801,8 +2991,13 @@ def artifact_rules(inst, ctx):
                      "`corpus:<file>#<first words of the passage>`, with words copied from that file." % need)
         else:
             r.append("`compared_with` may be an empty list, since this pack holds no corpus passages.")
-        r.append("A paragraph answered `no` has at least one `block` finding on its lines. A `warn` does not "
-                 "count.")
+        r.append("A paragraph answered `no` has at least one finding on its lines. It is a `block` when its evidence "
+                 "is a rule, flag or pair. It is a `warn` with `\"confidence\": \"low\"` when the evidence is the "
+                 "corpus alone or an analogy, so a weak no shows without blocking.")
+        r.append("`overall` is %s. It gives your answer for the whole draft in `answer` (`yes`, `no` or `cannot "
+                 "tell`), your `confidence` (`high`, `medium` or `low`), one to three `reasons` and `corpus_gap`, "
+                 "which says what the corpus lacks to tell and is empty when it was enough. The gate fails on `no` "
+                 "and on `cannot tell`." % ("required" if inst == "voice" else "optional here, in the same form"))
     if inst == "external":
         r.append("`status` is `ok` and `detail` may be empty. pv sets these itself when the reply cannot be used.")
     if inst == "facts":
@@ -2833,6 +3028,10 @@ def artifact_rules(inst, ctx):
               "not raise it as a finding."]
     if inst == "coldread":
         r += ["`evidence` is an empty list and `fix` is null.",
+              "`what_worked` lists what kept you reading. It may be empty.",
+              "When `would_i_act` is `no`, exactly one `COLD-NOACT` block finding gives the reason on the line where "
+              "you gave up. A reader who would not act stops the piece.",
+              "Each entry in `objections` has one `COLD-OBJECTION` warn finding.",
               "Every line in `where_i_stopped_caring` has a `COLD-STOPPED` finding on that line and every line "
               "in `what_i_did_not_believe` has a `COLD-DOUBT` finding on that line.",
               "`would_i_act` is `yes` only if this reader would now do what the call to action asks."]
@@ -2967,10 +3166,7 @@ def cmd_brief_validate(args):
     cleared = False
     if not errors:
         cleared = clear_stale_approval(p, brief)
-    for e in errors:
-        _out("error: " + printable(e))
-    for w in warnings:
-        _out("warning: " + printable(w))
+    # The approval line comes first, so whoever reads the output knows at once whether the brief counts.
     state, ap = approval_state(p.brief(), p)
     if cleared:
         _out("approval cleared, the brief changed after it was approved; the author approves it again")
@@ -2982,6 +3178,10 @@ def cmd_brief_validate(args):
         _out("approval: does not count, pv brief approve did not record it")
     else:
         _out("approval: none")
+    for e in errors:
+        _out("error: " + printable(e))
+    for w in warnings:
+        _out("warning: " + printable(w))
     _out("%s: %s (%s, %s)" % (printable(p.brief_file), "invalid" if errors else "valid", _plural(len(errors), "error"),
                               _plural(len(warnings), "warning")))
     return 1 if errors else 0
@@ -3093,14 +3293,34 @@ def cmd_audit_status(args):
             if waiver_for(waivers, "external", None, arts[inst]):
                 word += ", waived by the author"
         _out("%-13s %-7s  %s" % (inst, word, counts))
+    ov = overall_line(arts.get("voice"))
+    if ov:
+        _out(ov)
     res = evaluate(p, store)
     _out("author waivers %d" % len(res.waivers))
     return 0
 
 
+def overall_reasons(ov):
+    return "; ".join(printable(x, DETAIL_LIMIT) for x in (ov or {}).get("reasons") or []) or "no reason given"
+
+
+def overall_line(art):
+    """One line for what the voice reader thinks of the whole draft, or None without an overall answer."""
+    ov = (art or {}).get("overall")
+    if not isinstance(ov, dict):
+        return None
+    line = "overall voice answer %s, confidence %s, because %s" % (printable(ov.get("answer"), 20),
+                                                            printable(ov.get("confidence"), 20), overall_reasons(ov))
+    gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
+    return line + ("; corpus gap %s" % gap if gap else "")
+
+
 def render_findings(rows):
     """Text lines for pv findings. Every field a reader or the author wrote passes through printable."""
     lines = []
+    # A register finding is about the whole draft, so it comes first.
+    rows = sorted(rows, key=lambda r: 0 if r.get("kind") == "register" else 1)
     for r in rows:
         state = "open" if r["status"] == "open" else 'waived ("%s")' % printable(r["waiver"].get("quote"),
                                                                                   QUOTE_LIMIT)
@@ -3109,6 +3329,12 @@ def render_findings(rows):
             printable(r["id"], 40), printable(r["severity"], 20), state, printable(r["line"], 12),
             printable(r["code"], 40), printable(ex, 120), "..." if more else "",
             printable(r["message"], DETAIL_LIMIT)))
+        if r.get("kind") == "register":
+            lines.append("    register: the draft's register differs from the corpus, so no single fix applies")
+        if r.get("analogy"):
+            lines.append("    by analogy, confirm or reject with teach")
+        if r.get("confidence") == "low":
+            lines.append("    low confidence, shown without blocking")
         if r.get("repair") == "delete":
             lines.append("    fix: delete the sentence")
         elif r.get("fix"):
@@ -3132,6 +3358,10 @@ def cmd_findings(args):
         _out(safe_json({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
                          "missing": missing, "findings": shown}))
         return 0
+    ov = overall_line(arts.get("voice"))
+    if ov:
+        _out(ov)
+        _out("")
     for line in render_findings(shown):
         _out(line)
     if shown:
@@ -3147,6 +3377,8 @@ def cmd_findings(args):
 def waiver_summary(w):
     if w["id"] == "status":
         return "the external reader status %s" % printable(w.get("external_status"), 40)
+    if w["id"] == "overall":
+        return "the voice reader's overall answer %s" % printable(w.get("overall_answer"), 40)
     return '%s %s %s on line %s, "%s"' % (printable(w["finding"], 40), printable(w.get("severity"), 20),
                                          printable(w.get("code"), 40), printable(w.get("line"), 12),
                                          printable(w.get("excerpt"), 80))

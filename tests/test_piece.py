@@ -202,12 +202,12 @@ REJECTIONS = [
     ("paragraphs_not_list", "voice", lambda k, a: dict(a, paragraphs=None), "paragraphs must be a list"),
     ("paragraph_not_object", "voice", lambda k, a: dict(a, paragraphs=[3] + a["paragraphs"][1:]),
      "paragraphs[0] must be an object"),
-    ("paragraph_index", "voice", lambda k, a: _para(a, 0, para=99), "para 99 is not a paragraph index of this draft"),
+    ("paragraph_index", "voice", lambda k, a: _para(a, 0, para=99), "para 99 is not a prose paragraph of this draft"),
     ("paragraph_twice", "voice", lambda k, a: dict(a, paragraphs=a["paragraphs"] + [a["paragraphs"][0]]),
-     "(para 1) is listed twice"),
+     "(para 2) is listed twice"),
     ("paragraph_read", "voice", lambda k, a: _para(a, 0, read=False), "read must be true"),
     ("paragraph_verdict", "voice", lambda k, a: _para(a, 0, would_author_write_it="maybe"),
-     "would_author_write_it 'maybe' must be yes or no"),
+     "would_author_write_it 'maybe' must be yes, no or cannot tell"),
     ("paragraph_why", "voice", lambda k, a: _para(a, 0, why=""), "why must say what the compared passages do"),
     ("paragraph_compared_type", "voice", lambda k, a: _para(a, 0, compared_with="corpus:x"),
      "compared_with must be a list of corpus:<file>#<first words of the passage>"),
@@ -221,10 +221,10 @@ REJECTIONS = [
                                              "corpus:sink-stones.md#a coarse one for the knives"]),
      "compared_with names 1 distinct passage; the corpus has"),
     ("paragraph_no_without_finding", "voice", lambda k, a: _para(a, 0, would_author_write_it="no"),
-     "says the author would not write it, but no block finding sits on lines 1 to 1"),
+     "says the author would not write it, but no finding on lines 3 to 4 carries that no"),
     ("paragraph_no_with_warn_only", "voice", lambda k, a: _para_no_with(k, a, "warn"),
-     "says the author would not write it, but no block finding sits on lines"),
-    ("paragraphs_missing", "voice", lambda k, a: dict(a, paragraphs=a["paragraphs"][1:]), "paragraphs is missing para 1"),
+     "says the author would not write it, but no finding on lines"),
+    ("paragraphs_missing", "voice", lambda k, a: dict(a, paragraphs=a["paragraphs"][1:]), "paragraphs is missing para 2"),
     # Facts map.
     ("map_not_list", "facts", lambda k, a: dict(a, map={}), "map must be a list"),
     ("map_not_object", "facts", lambda k, a: dict(a, map=[1] + a["map"][1:]), "map[0] must be an object"),
@@ -733,7 +733,8 @@ class Gate(unittest.TestCase):
     def test_voice_artifact(self):
         self._drop("voice")
         self.assertOnlyFails("voice artifact for the current draft",
-                             also=("zero open block findings across the readers", "every check candidate dispositioned"))
+                             also=("zero open block findings across the readers", "every check candidate dispositioned",
+                                   "the voice reader says the draft sounds like the author"))
 
     def test_facts_artifact(self):
         self._drop("facts")
@@ -770,7 +771,7 @@ class Gate(unittest.TestCase):
         # The old voice artifact predates the rule, so it is refused and its missing dispositions are named.
         c = self.assertOnlyFails("every check candidate dispositioned",
                                  also=("voice artifact for the current draft",
-                                       "zero open block findings across the readers"))
+                                       "zero open block findings across the readers", "the voice reader says the draft sounds like the author"))
         self.assertIn("have no disposition in the stored one", c.detail)
         old = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())
         old.pop("pv")
@@ -803,7 +804,7 @@ class Gate(unittest.TestCase):
         self._restore("voice", lambda a: a.update(paragraphs=a["paragraphs"][1:]))
         c = self.assertOnlyFails("voice artifact for the current draft",
                                  also=("zero open block findings across the readers",
-                                       "every check candidate dispositioned"))
+                                       "every check candidate dispositioned", "the voice reader says the draft sounds like the author"))
         self.assertIn("no longer passes ingest", c.detail)
         self.assertIn("paragraphs is missing para", c.detail)
 
@@ -814,7 +815,7 @@ class Gate(unittest.TestCase):
         p.write_text(json.dumps(a))
         c = self.assertOnlyFails("voice artifact for the current draft",
                                  also=("zero open block findings across the readers",
-                                       "every check candidate dispositioned"))
+                                       "every check candidate dispositioned", "the voice reader says the draft sounds like the author"))
         self.assertIn("changed after pv ingested it", c.detail)
 
     def test_hand_written_waiver_ignored(self):
@@ -973,10 +974,19 @@ class Gate(unittest.TestCase):
         self.assertIn("A1 line %d after the reference is not a table" % k.line_of("Grit and use:"), c.detail)
 
     def test_cold_reader_would_act(self):
-        art = self.k.artifact("coldread")
-        art["answers"]["would_i_act"] = "no"
-        PC.ingest("coldread", art, str(self.k.draft))
-        self.assertOnlyFails("cold reader would act")
+        k = self.k
+        art = k.artifact("coldread")
+        art["answers"].update(would_i_act="no", why="I already own a sharpener that works well enough.")
+        art["findings"].append({"id": "cr001", "code": "COLD-NOACT", "severity": "block",
+                                "line": k.line_of("Hold the blade"), "excerpt": "Hold the blade",
+                                "message": "I already own a sharpener that works well enough.", "evidence": [],
+                                "fix": None, "status": "open"})
+        PC.ingest("coldread", art, str(k.draft))
+        c = self.assertOnlyFails("cold reader would act", also=("zero open block findings across the readers",))
+        self.assertEqual(c.detail, 'would_i_act is no, "I already own a sharpener that works well enough."')
+        with self.assertRaises(PvError) as cm:
+            PC.waive("coldread:cr001", "Ship it anyway, please.", str(k.draft))
+        self.assertIn("That stops the piece", str(cm.exception))
 
     def test_external_required_when_enabled(self):
         self.k.store.dial_set("external.enabled", True)
@@ -1502,7 +1512,7 @@ class GateHonesty(unittest.TestCase):
         k.write_brief(b)
         PC.approve_brief(k.piece, "Yes, the new goal is right.")
         r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
-        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
+        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1] if not ln.startswith("overall ")}
         for inst in PC.BRIEF_BOUND:
             self.assertIn("stale, read against an older brief", lines[inst], inst)
         self.assertIn("present", lines["voice"])
@@ -1715,7 +1725,7 @@ class FindingsAndWaive(unittest.TestCase):
     def test_audit_status(self):
         k = self.k
         r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
-        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
+        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1] if not ln.startswith("overall ")}
         self.assertEqual(sorted(lines), sorted(PC.INSTRUMENTS))
         self.assertEqual(r.stdout.splitlines()[-1], "author waivers 0")
         self.assertIn("present  block 0 open, 0 waived  warn 1 open, 0 waived", lines["voice"])
