@@ -1,0 +1,945 @@
+"""The voice store: resolve, load, validate and mutate.
+
+Every mutation runs inside a transaction. Files are written atomically (a
+temp file in the same directory, then a rename). After the writes the whole
+store is validated. If it is invalid, every touched file is put back the way
+it was and the command fails.
+"""
+
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from . import detect
+
+SCHEMA_VOICE = "plainvoice.voice.v1"
+SCHEMA_DIALS = "plainvoice.dials.v1"
+SCHEMA_METRICS = "plainvoice.metrics.v1"
+PROVENANCES = ("own-hand", "own-rewrite", "live-chat")
+SPLITS = ("dev", "heldout")
+FIDELITY = ("verbatim", "paraphrased")
+RULE_KINDS = ("ban", "require", "prefer")
+SEVERITIES = ("block", "warn", "candidate")
+DIAL_SEVERITIES = ("block", "warn", "candidate", "off")
+SCOPES = ("sentence", "paragraph", "piece")
+ORIGINS = ("author", "default")
+NO_LABEL = "(none)"
+
+
+class PvError(Exception):
+    """A user-facing error. The CLI prints it and exits 2."""
+
+
+def now():
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def today():
+    return _dt.date.today().isoformat()
+
+
+def project_root(cwd=None, env=None):
+    env = os.environ if env is None else env
+    if env.get("CLAUDE_PROJECT_DIR"):
+        return Path(env["CLAUDE_PROJECT_DIR"])
+    p = Path(cwd or os.getcwd()).resolve()
+    for d in [p] + list(p.parents):
+        if (d / ".plainvoice").is_dir() or (d / ".git").exists():
+            return d
+    return None
+
+
+def resolve_path(env=None, cwd=None):
+    """Where the voice lives, by the documented resolution order."""
+    env = os.environ if env is None else env
+    if env.get("PLAINVOICE_HOME"):
+        return Path(env["PLAINVOICE_HOME"]).expanduser()
+    root = project_root(cwd, env)
+    if root is not None and (root / ".plainvoice" / "voice").is_dir():
+        return root / ".plainvoice" / "voice"
+    base = env.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base).expanduser() / "plainvoice"
+
+
+def atomic_write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".%s." % path.name, suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _json_bytes(obj):
+    return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _jsonl_bytes(items):
+    return "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in items).encode("utf-8")
+
+
+def slug(text, limit=40):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return (s[:limit].rstrip("-") or "rule")
+
+
+class Txn:
+    def __init__(self, store):
+        self.store = store
+        self.orig = {}
+
+    def write(self, path, data):
+        path = Path(path)
+        if path not in self.orig:
+            self.orig[path] = path.read_bytes() if path.exists() else None
+        atomic_write(path, data)
+
+    def __enter__(self):
+        return self
+
+    def rollback(self):
+        for path, data in self.orig.items():
+            if data is None:
+                if path.exists():
+                    path.unlink()
+            else:
+                atomic_write(path, data)
+
+    def __exit__(self, et, ev, tb):
+        if et is not None:
+            self.rollback()
+            return False
+        errors, _ = self.store.validate()
+        if errors:
+            self.rollback()
+            raise PvError("refused, the store would be invalid:\n  " + "\n  ".join(errors))
+        return False
+
+
+def audit_capture(store, draft_path, span):
+    """What an audit had done with this line when the author flagged it.
+
+    Returns (audit_seen, audit_caught). The piece workspace records audits
+    per draft; until it exists nothing has been audited, so both are False.
+    The pieces task fills this in from the stored audit artifacts.
+    """
+    return False, False
+
+
+# Codes that only fire because a line is checked on its own, with no
+# surrounding paragraph. They say nothing about the line itself.
+ISOLATION_ARTIFACTS = {"R-ONELINE"}
+
+
+def isolated_findings(text, store):
+    from .check import check_with_voice
+    res = check_with_voice(text, store)
+    return [f for f in res.findings if f["code"] not in ISOLATION_ARTIFACTS]
+
+
+def context_findings(draft_text, text, store):
+    """Findings in a draft that overlap the given text, or None if it is not there."""
+    from .check import check_with_voice
+    from .segment import find_span
+    span = find_span(draft_text, text)
+    if span is None:
+        return None, None
+    res = check_with_voice(draft_text, store)
+    return [f for f in res.findings if f["start"] < span[1] and f["end"] > span[0]], span
+
+
+def compute_capture(store, text, draft_path=None, at=None, mode=None):
+    """Record what the instruments do with this line right now, before any tuning.
+
+    With a draft the check runs over the whole draft and a finding counts when
+    its character span overlaps the flagged text. Without one the text is
+    checked on its own.
+    """
+    hits, span, used = None, None, mode or "isolated"
+    if draft_path:
+        p = Path(draft_path)
+        if p.is_file():
+            hits, span = context_findings(p.read_text(encoding="utf-8"), text, store)
+            if hits is not None:
+                used = "draft"
+            else:
+                used = "isolated (text not found in draft)"
+        else:
+            used = "isolated (draft missing)"
+    if hits is None:
+        hits = isolated_findings(text, store)
+    seen, caught = audit_capture(store, draft_path, span)
+    return {"at": at or now(), "check_caught": bool(hits),
+            "check_codes": sorted({f["code"] for f in hits}),
+            "audit_seen": seen, "audit_caught": caught, "mode": used}
+
+
+class Store:
+    def __init__(self, path):
+        self.path = Path(path)
+
+    # Paths
+    @property
+    def voice_file(self):
+        return self.path / "voice.json"
+
+    @property
+    def corpus_dir(self):
+        return self.path / "corpus"
+
+    @property
+    def index_file(self):
+        return self.corpus_dir / "index.json"
+
+    @property
+    def pairs_file(self):
+        return self.path / "pairs.jsonl"
+
+    @property
+    def flags_file(self):
+        return self.path / "flags.jsonl"
+
+    @property
+    def rules_file(self):
+        return self.path / "rules.json"
+
+    @property
+    def dials_file(self):
+        return self.path / "dials.json"
+
+    @property
+    def metrics_file(self):
+        return self.path / "metrics.json"
+
+    def exists(self):
+        return self.voice_file.is_file()
+
+    def is_v2(self):
+        try:
+            return self.exists() and self._json(self.voice_file).get("schema") == SCHEMA_VOICE
+        except (ValueError, OSError, AttributeError):
+            return False
+
+    # Loading
+    @staticmethod
+    def _json(path, default=None):
+        if not Path(path).exists():
+            return default
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    @staticmethod
+    def _jsonl(path):
+        out = []
+        if not Path(path).exists():
+            return out
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    out.append(json.loads(line))
+        return out
+
+    def voice(self):
+        return self._json(self.voice_file, {})
+
+    def index(self):
+        return self._json(self.index_file, [])
+
+    def pairs(self):
+        return self._jsonl(self.pairs_file)
+
+    def flags(self):
+        return self._jsonl(self.flags_file)
+
+    def rules(self):
+        return self._json(self.rules_file, [])
+
+    def dials_override(self):
+        d = dict(self._json(self.dials_file, {}) or {})
+        d.pop("schema", None)
+        return d
+
+    def dials(self):
+        from .check import deep_merge, default_dials
+        return deep_merge(default_dials(), self.dials_override())
+
+    def metrics(self):
+        return self._json(self.metrics_file)
+
+    def metrics_values(self):
+        m = self.metrics()
+        return m.get("metrics") if isinstance(m, dict) else None
+
+    def items(self):
+        """Pairs and flags in arrival order, each tagged with its kind."""
+        out = [dict(p, _kind="pair") for p in self.pairs()] + [dict(f, _kind="flag") for f in self.flags()]
+        out.sort(key=lambda i: (i.get("seq", 0), i.get("capture", {}).get("at", ""), i["id"]))
+        return out
+
+    def eligible_corpus(self):
+        return [e for e in self.index() if e.get("confirmed") is True and e.get("provenance") in PROVENANCES]
+
+    def corpus_texts(self):
+        out = []
+        for e in self.eligible_corpus():
+            p = self.corpus_dir / e["file"]
+            if p.is_file():
+                out.append((e, p.read_text(encoding="utf-8")))
+        return out
+
+    def corpus_sha(self):
+        h = hashlib.sha256()
+        for e in sorted(self.eligible_corpus(), key=lambda e: e["file"]):
+            p = self.corpus_dir / e["file"]
+            h.update(e["file"].encode("utf-8") + b"\0")
+            if p.is_file():
+                h.update(p.read_bytes())
+            h.update(b"\0")
+        return h.hexdigest()
+
+    # Validation
+    def validate(self):
+        errors, warnings = [], []
+        E, W = errors.append, warnings.append
+        if not self.exists():
+            return ["no voice.json at %s" % self.path], []
+        try:
+            v = self.voice()
+        except ValueError as e:
+            return ["voice.json is not valid JSON: %s" % e], []
+        if not isinstance(v, dict):
+            return ["voice.json must be an object"], []
+        if v.get("schema") != SCHEMA_VOICE:
+            E("voice.json schema must be %s" % SCHEMA_VOICE)
+        for k in ("name", "language", "summary", "created", "updated"):
+            if not isinstance(v.get(k), str):
+                E("voice.json %s must be a string" % k)
+        if isinstance(v.get("name"), str) and not v["name"].strip():
+            E("voice.json name is empty")
+        if isinstance(v.get("summary"), str) and not v["summary"].strip():
+            W("voice.json summary is empty")
+        if not isinstance(v.get("registers", {}), dict) or not all(
+                isinstance(x, str) for x in v.get("registers", {}).values()):
+            E("voice.json registers must map names to one-line strings")
+        if "smoothing" in v and not isinstance(v["smoothing"], str):
+            E("voice.json smoothing must be a string")
+
+        # Rules first, so items can refer to them.
+        rule_ids = set()
+        try:
+            rules = self.rules()
+        except ValueError as e:
+            rules = []
+            E("rules.json is not valid JSON: %s" % e)
+        if not isinstance(rules, list):
+            E("rules.json must be a list")
+            rules = []
+        for r in rules:
+            errors.extend(validate_rule(r, rule_ids))
+            if isinstance(r, dict) and isinstance(r.get("id"), str):
+                rule_ids.add(r["id"])
+
+        # Corpus.
+        try:
+            idx = self.index()
+        except ValueError as e:
+            idx = []
+            E("corpus/index.json is not valid JSON: %s" % e)
+        if not isinstance(idx, list):
+            E("corpus/index.json must be a list")
+            idx = []
+        files = set()
+        for n, e in enumerate(idx):
+            where = "corpus/index.json entry %d" % (n + 1)
+            if not isinstance(e, dict):
+                E(where + " must be an object")
+                continue
+            f = e.get("file")
+            if not isinstance(f, str) or not f or "/" in f or f.startswith("."):
+                E(where + " file must be a plain file name")
+                continue
+            if f in files:
+                E(where + " repeats file %s" % f)
+            files.add(f)
+            if not (self.corpus_dir / f).is_file():
+                E(where + " file %s is missing from corpus/" % f)
+            if e.get("provenance") not in PROVENANCES:
+                E(where + " provenance must be one of %s" % ", ".join(PROVENANCES))
+            if not isinstance(e.get("register"), str):
+                E(where + " register must be a string")
+            if not isinstance(e.get("confirmed"), bool):
+                E(where + " confirmed must be true or false")
+            if not isinstance(e.get("date"), str):
+                E(where + " date must be a string")
+            if "note" in e and not isinstance(e["note"], str):
+                E(where + " note must be a string")
+        if self.corpus_dir.is_dir():
+            for p in self.corpus_dir.iterdir():
+                if p.is_file() and p.name != "index.json" and not p.name.startswith(".") and p.name not in files:
+                    W("corpus/%s is not listed in corpus/index.json" % p.name)
+
+        # Pairs and flags.
+        for fname, prefix, required in (("pairs.jsonl", "p", ("machine", "own")),
+                                        ("flags.jsonl", "f", ("text",))):
+            path = self.path / fname
+            seen = set()
+            if not path.exists():
+                continue
+            with open(path, encoding="utf-8") as fh:
+                for ln, line in enumerate(fh, 1):
+                    if not line.strip():
+                        continue
+                    where = "%s line %d" % (fname, ln)
+                    try:
+                        it = json.loads(line)
+                    except ValueError as e:
+                        E(where + " is not valid JSON: %s" % e)
+                        continue
+                    errors.extend(validate_item(it, prefix, required, rule_ids, where))
+                    if isinstance(it, dict):
+                        if it.get("id") in seen:
+                            E(where + " repeats id %s" % it.get("id"))
+                        seen.add(it.get("id"))
+
+        # Dials.
+        try:
+            draw = self._json(self.dials_file, {"schema": SCHEMA_DIALS})
+        except ValueError as e:
+            draw = {}
+            E("dials.json is not valid JSON: %s" % e)
+        if not isinstance(draw, dict):
+            E("dials.json must be an object")
+        else:
+            if draw.get("schema") != SCHEMA_DIALS:
+                E("dials.json schema must be %s" % SCHEMA_DIALS)
+            e2, w2 = validate_dials(self.dials(), draw)
+            errors.extend(e2)
+            warnings.extend(w2)
+
+        # Metrics.
+        if self.metrics_file.exists():
+            try:
+                m = self.metrics()
+                if not isinstance(m, dict) or not all(k in m for k in ("corpus_sha", "computed_at", "metrics")):
+                    E("metrics.json must carry corpus_sha, computed_at and metrics")
+                elif m["corpus_sha"] != self.corpus_sha():
+                    W("metrics.json is stale; run pv voice metrics")
+            except ValueError as e:
+                E("metrics.json is not valid JSON: %s" % e)
+        return errors, warnings
+
+    # Mutation
+    def init(self, name, language="en-US", summary="", registers=None, smoothing=""):
+        if self.exists():
+            raise PvError("a voice already exists at %s" % self.path)
+        if not name or not name.strip():
+            raise PvError("a voice needs a name")
+        from .check import default_rules
+        stamp = now()
+        with Txn(self) as t:
+            t.write(self.voice_file, _json_bytes({
+                "schema": SCHEMA_VOICE, "name": name, "language": language, "summary": summary,
+                "registers": registers or {}, "smoothing": smoothing,
+                "created": stamp, "updated": stamp}))
+            t.write(self.index_file, _json_bytes([]))
+            t.write(self.pairs_file, b"")
+            t.write(self.flags_file, b"")
+            t.write(self.rules_file, _json_bytes(default_rules()))
+            t.write(self.dials_file, _json_bytes({"schema": SCHEMA_DIALS}))
+
+    def _touch(self, t):
+        v = self.voice()
+        v["updated"] = now()
+        t.write(self.voice_file, _json_bytes(v))
+
+    def _require(self):
+        if not self.exists():
+            raise PvError("no voice at %s; run pv voice init first" % self.path)
+
+    def corpus_add(self, src, provenance, register, note="", date=None, confirmed=True, name=None, txn=None):
+        self._require()
+        if provenance not in PROVENANCES:
+            raise PvError("provenance must be one of %s; machine text never enters the corpus"
+                          % ", ".join(PROVENANCES))
+        data = Path(src).read_bytes() if not isinstance(src, bytes) else src
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise PvError("corpus files must be UTF-8 text")
+        base = name or Path(src).name
+        idx = self.index()
+        names = {e["file"] for e in idx}
+        for e in idx:
+            p = self.corpus_dir / e["file"]
+            if p.is_file() and p.read_bytes() == data:
+                return e["file"], False
+        stem, suffix = os.path.splitext(base)
+        cand, k = base, 2
+        while cand in names or (self.corpus_dir / cand).exists():
+            cand = "%s-%d%s" % (stem, k, suffix)
+            k += 1
+        entry = {"file": cand, "provenance": provenance, "register": register, "date": date or today(),
+                 "confirmed": bool(confirmed), "note": note or ""}
+
+        def run(t):
+            t.write(self.corpus_dir / cand, data)
+            t.write(self.index_file, _json_bytes(self.index() + [entry]))
+            self._touch(t)
+
+        if txn is not None:
+            run(txn)
+        else:
+            with Txn(self) as t:
+                run(t)
+        return cand, True
+
+    def rule_add(self, rule, txn=None):
+        self._require()
+        rules = self.rules()
+        r = normalize_rule(rule)
+        if not r.get("id"):
+            base = "r-" + slug(r["title"])
+            rid, k = base, 2
+            while any(x["id"] == rid for x in rules):
+                rid = "%s-%d" % (base, k)
+                k += 1
+            r["id"] = rid
+        if any(x["id"] == r["id"] for x in rules):
+            raise PvError("rule %s already exists; use pv rule update" % r["id"])
+        errs = validate_rule(r, set())
+        if errs:
+            raise PvError("invalid rule:\n  " + "\n  ".join(errs))
+
+        def run(t):
+            t.write(self.rules_file, _json_bytes(rules + [r]))
+            self._touch(t)
+
+        if txn is not None:
+            run(txn)
+        else:
+            with Txn(self) as t:
+                run(t)
+        return r
+
+    def rule_update(self, rid, changes, add_patterns=(), clear_patterns=False, add_bad=(), add_good=()):
+        self._require()
+        rules = self.rules()
+        for i, r in enumerate(rules):
+            if r.get("id") == rid:
+                r = dict(r)
+                for k, v in changes.items():
+                    if v is not None:
+                        r[k] = v
+                if clear_patterns:
+                    r["patterns"] = []
+                r["patterns"] = list(r.get("patterns") or []) + list(add_patterns)
+                r["examples_bad"] = list(r.get("examples_bad") or []) + list(add_bad)
+                r["examples_good"] = list(r.get("examples_good") or []) + list(add_good)
+                r["date"] = today()
+                errs = validate_rule(r, set())
+                if errs:
+                    raise PvError("invalid rule:\n  " + "\n  ".join(errs))
+                rules[i] = r
+                with Txn(self) as t:
+                    t.write(self.rules_file, _json_bytes(rules))
+                    self._touch(t)
+                return r
+        raise PvError("no rule %s" % rid)
+
+    def teach_link(self, item_id, rule_ids):
+        """Link a stored flag or pair to rules. The capture is left as it was."""
+        self._require()
+        known = {r["id"] for r in self.rules()}
+        missing = [r for r in rule_ids if r not in known]
+        if missing:
+            raise PvError("unknown rule id: %s" % ", ".join(missing))
+        for path, coll in ((self.pairs_file, self.pairs()), (self.flags_file, self.flags())):
+            for i, it in enumerate(coll):
+                if it.get("id") == item_id:
+                    it = dict(it)
+                    it["rule_ids"] = list(it.get("rule_ids") or []) + [r for r in rule_ids
+                                                                      if r not in (it.get("rule_ids") or [])]
+                    coll[i] = it
+                    with Txn(self) as t:
+                        t.write(path, _jsonl_bytes(coll))
+                        self._touch(t)
+                    return it
+        raise PvError("no flag or pair %s" % item_id)
+
+    def dial_get(self, key):
+        d = self.dials()
+        for part in key.split("."):
+            if not isinstance(d, dict) or part not in d:
+                raise PvError("no dial %s" % key)
+            d = d[part]
+        return d
+
+    def dial_set(self, key, value):
+        """Set one dial in the voice's dials.json. Validation refuses illegal values."""
+        self._require()
+        from .check import default_dials
+        parts = key.split(".")
+        node = default_dials()
+        for part in parts:
+            if not isinstance(node, dict) or part not in node or part == "schema":
+                raise PvError("no dial %s" % key)
+            node = node[part]
+        if isinstance(node, dict):
+            raise PvError("%s is a section; set one key inside it" % key)
+        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
+        cur = raw
+        for part in parts[:-1]:
+            cur = cur.setdefault(part, {})
+        cur[parts[-1]] = value
+        with Txn(self) as t:
+            t.write(self.dials_file, _json_bytes(raw))
+            self._touch(t)
+
+    def next_split(self, label, items=None):
+        """First item of a label goes to heldout, then dev, then heldout and so on."""
+        items = self.items() if items is None else items
+        n = sum(1 for i in items if primary_label(i) == label)
+        return "heldout" if n % 2 == 0 else "dev"
+
+    def _next_id(self, items, prefix):
+        nums = [int(i["id"][1:]) for i in items if re.fullmatch(prefix + r"\d{4,}", str(i.get("id", "")))]
+        return "%s%04d" % (prefix, (max(nums) + 1) if nums else 1)
+
+    def teach_add(self, text, rewrite=None, comment="", labels=(), rule_ids=(), draft=None, source=None,
+                  fidelity="verbatim", txn=None, capture=None, date=None):
+        self._require()
+        if not text or not text.strip():
+            raise PvError("teach needs the text the author flagged")
+        if fidelity not in FIDELITY:
+            raise PvError("fidelity must be one of %s" % ", ".join(FIDELITY))
+        known = {r["id"] for r in self.rules()}
+        missing = [r for r in rule_ids if r not in known]
+        if missing:
+            raise PvError("unknown rule id: %s" % ", ".join(missing))
+        labels = [l for l in labels if l]
+        # Capture first, against the store as it is now.
+        cap = capture or compute_capture(self, text, draft)
+        items = self.items()
+        split = self.next_split(labels[0] if labels else NO_LABEL, items)
+        draft_ref = str(Path(draft).resolve()) if draft else None
+        src = source or (draft_ref or "teach")
+        if rewrite is not None and rewrite.strip():
+            pairs = self.pairs()
+            item = {"id": self._next_id(pairs, "p"), "machine": text, "own": rewrite, "why": comment or "",
+                    "labels": labels, "rule_ids": list(rule_ids), "source": src, "date": date or today(),
+                    "split": split, "capture": cap}
+            if draft_ref:
+                item["draft"] = draft_ref
+            path, coll = self.pairs_file, pairs
+        else:
+            flags = self.flags()
+            item = {"id": self._next_id(flags, "f"), "text": text, "comment": comment or "",
+                    "labels": labels, "rule_ids": list(rule_ids), "source": src, "date": date or today(),
+                    "split": split, "fidelity": fidelity, "capture": cap}
+            if draft_ref:
+                item["draft"] = draft_ref
+            path, coll = self.flags_file, flags
+        item["seq"] = max([i.get("seq", 0) for i in items] + [0]) + 1
+
+        def run(t):
+            t.write(path, _jsonl_bytes(coll + [item]))
+            self._touch(t)
+
+        if txn is not None:
+            run(txn)
+        else:
+            with Txn(self) as t:
+                run(t)
+        return item
+
+    def compute_metrics(self, write=True):
+        from . import metrics as M
+        from .segment import segment
+        sw = self.dials().get("rhythm", {}).get("short_words", 8)
+        docs = [segment(text) for _, text in self.corpus_texts()]
+        values = M.compute_docs(docs, sw)
+        out = {"schema": SCHEMA_METRICS, "corpus_sha": self.corpus_sha(), "computed_at": now(),
+               "n_files": len(docs), "short_words": sw, "metrics": values}
+        if write:
+            with Txn(self) as t:
+                t.write(self.metrics_file, _json_bytes(out))
+        return out
+
+    def import_source(self, src_dir, register="general"):
+        """Import a directory of the author's own material.
+
+        The directory holds own-hand/*.md, pairs/<name>.machine.md beside
+        <name>.own.md and flags-*.json files holding {"flags": [...], "stated_rules": [...]}.
+        Running it twice adds nothing the second time.
+        """
+        self._require()
+        src_dir = Path(src_dir)
+        if not src_dir.is_dir():
+            raise PvError("no directory %s" % src_dir)
+        report = {"corpus": 0, "pairs": 0, "flags": 0, "rules": 0, "skipped": 0, "warnings": []}
+        with Txn(self) as t:
+            own = src_dir / "own-hand"
+            if own.is_dir():
+                for p in sorted(own.glob("*.md")):
+                    _, added = self.corpus_add(p, "own-hand", register, note="imported from own-hand/%s" % p.name,
+                                               txn=t)
+                    report["corpus" if added else "skipped"] += 1
+            pdir = src_dir / "pairs"
+            existing = {(i.get("source"), i.get("machine", i.get("text"))) for i in self.items()}
+            if pdir.is_dir():
+                for m in sorted(pdir.glob("*.machine.md")):
+                    name = m.name[:-len(".machine.md")]
+                    o = pdir / (name + ".own.md")
+                    if not o.is_file():
+                        report["warnings"].append("pairs/%s has no own side, skipped" % m.name)
+                        continue
+                    machine = m.read_text(encoding="utf-8")
+                    own_text = o.read_text(encoding="utf-8")
+                    source = "import:pairs/%s" % name
+                    if (source, machine) in existing:
+                        report["skipped"] += 1
+                        continue
+                    self.teach_add(machine, rewrite=own_text, source=source, txn=t,
+                                   capture=compute_capture(self, machine, mode="import"))
+                    report["pairs"] += 1
+                    _, added = self.corpus_add(o, "own-rewrite", register, name="pair-%s.own.md" % name,
+                                               note="own side of pair %s" % name, txn=t)
+                    report["corpus" if added else "skipped"] += 1
+                for o in sorted(pdir.glob("*.own.md")):
+                    if not (pdir / (o.name[:-len(".own.md")] + ".machine.md")).is_file():
+                        report["warnings"].append("pairs/%s has no machine side, skipped" % o.name)
+            for fpath in sorted(src_dir.glob("flags-*.json")):
+                try:
+                    data = json.loads(fpath.read_text(encoding="utf-8"))
+                except ValueError as e:
+                    raise PvError("%s is not valid JSON: %s" % (fpath.name, e))
+                for n, fl in enumerate(data.get("flags", []), 1):
+                    if not isinstance(fl, dict) or not str(fl.get("text", "")).strip():
+                        report["warnings"].append("%s flag %d has no text, skipped" % (fpath.name, n))
+                        continue
+                    text = fl["text"]
+                    rnd = fl.get("round")
+                    source = "import:%s#%s" % (fpath.name, "round-%s" % rnd if rnd is not None else n)
+                    if (source, text) in existing:
+                        report["skipped"] += 1
+                        continue
+                    labels = fl.get("label") or []
+                    labels = [labels] if isinstance(labels, str) else list(labels)
+                    fid = str(fl.get("quote_fidelity") or "verbatim").lower()
+                    fid = "paraphrased" if fid.startswith("paraphr") or fid in ("approx", "approximate",
+                                                                                 "reconstructed") else "verbatim"
+                    cap = compute_capture(self, text, mode="import")
+                    self.teach_add(text, rewrite=fl.get("rewrite"), comment=fl.get("comment") or "",
+                                   labels=labels, source=source, fidelity=fid, txn=t, capture=cap)
+                    existing.add((source, text))
+                    report["pairs" if fl.get("rewrite") else "flags"] += 1
+                have = {r.get("statement") for r in self.rules()}
+                for sr in data.get("stated_rules", []):
+                    r = stated_rule(sr)
+                    if r is None:
+                        continue
+                    if r["statement"] in have:
+                        report["skipped"] += 1
+                        continue
+                    self.rule_add(r, txn=t)
+                    have.add(r["statement"])
+                    report["rules"] += 1
+        return report
+
+
+def stated_rule(sr):
+    if isinstance(sr, str):
+        text = sr.strip()
+        if not text:
+            return None
+        title = " ".join(text.split()[:8])
+        return {"title": title, "statement": text, "kind": "prefer", "severity": "candidate",
+                "scope": "sentence", "patterns": [], "detector": None, "origin": "author"}
+    if isinstance(sr, dict) and (sr.get("statement") or sr.get("text") or sr.get("rule")):
+        text = sr.get("statement") or sr.get("text") or sr.get("rule")
+        r = stated_rule(text)
+        for k in ("title", "kind", "severity", "scope", "patterns", "detector", "examples_bad", "examples_good"):
+            if sr.get(k) is not None:
+                r[k] = sr[k]
+        return r
+    return None
+
+
+def primary_label(item):
+    labels = item.get("labels") or []
+    return labels[0] if labels else NO_LABEL
+
+
+def normalize_rule(rule):
+    r = {"id": rule.get("id"), "title": rule.get("title", ""), "statement": rule.get("statement", ""),
+         "kind": rule.get("kind") or "ban", "severity": rule.get("severity") or "warn",
+         "scope": rule.get("scope") or "sentence", "patterns": list(rule.get("patterns") or []),
+         "detector": rule.get("detector"), "examples_bad": list(rule.get("examples_bad") or []),
+         "examples_good": list(rule.get("examples_good") or []), "origin": rule.get("origin") or "author",
+         "date": rule.get("date") or today()}
+    if not r["id"]:
+        r.pop("id")
+    return r
+
+
+def validate_rule(r, seen_ids):
+    errs = []
+    if not isinstance(r, dict):
+        return ["rules.json entries must be objects"]
+    rid = r.get("id")
+    where = "rule %s" % rid
+    if not isinstance(rid, str) or not re.fullmatch(r"r-[a-z0-9][a-z0-9-]*", rid):
+        errs.append("%s id must look like r-some-name" % where)
+    elif rid in seen_ids:
+        errs.append("%s repeats an id" % where)
+    for k in ("title", "statement"):
+        if not isinstance(r.get(k), str) or not r.get(k).strip():
+            errs.append("%s %s must be a non-empty string" % (where, k))
+    if r.get("kind") not in RULE_KINDS:
+        errs.append("%s kind must be one of %s" % (where, ", ".join(RULE_KINDS)))
+    if r.get("severity") not in SEVERITIES:
+        errs.append("%s severity must be one of %s" % (where, ", ".join(SEVERITIES)))
+    if r.get("scope") not in SCOPES:
+        errs.append("%s scope must be one of %s" % (where, ", ".join(SCOPES)))
+    if r.get("origin") not in ORIGINS:
+        errs.append("%s origin must be one of %s" % (where, ", ".join(ORIGINS)))
+    det = r.get("detector")
+    if det is not None and det not in detect.CODES:
+        errs.append("%s detector %s is not a built-in code" % (where, det))
+    if det in ("F-DASH", "F-ATTR") and r.get("severity") != "block":
+        errs.append("%s cannot set %s below block" % (where, det))
+    pats = r.get("patterns")
+    if not isinstance(pats, list):
+        errs.append("%s patterns must be a list" % where)
+    else:
+        for p in pats:
+            if not isinstance(p, dict) or not isinstance(p.get("regex"), str):
+                errs.append("%s pattern needs a regex string" % where)
+                continue
+            if not set(p.get("flags") or "") <= set("imsx"):
+                errs.append("%s pattern flags may only use i, m, s and x" % where)
+            try:
+                re.compile(p["regex"])
+            except re.error as e:
+                errs.append("%s pattern %r does not compile: %s" % (where, p["regex"], e))
+            else:
+                if re.fullmatch(p["regex"], "") is not None:
+                    errs.append("%s pattern %r matches empty text" % (where, p["regex"]))
+    for k in ("examples_bad", "examples_good"):
+        if not isinstance(r.get(k, []), list) or not all(isinstance(x, str) for x in r.get(k, [])):
+            errs.append("%s %s must be a list of strings" % (where, k))
+    if not isinstance(r.get("date", ""), str):
+        errs.append("%s date must be a string" % where)
+    return errs
+
+
+def validate_item(it, prefix, required, rule_ids, where):
+    errs = []
+    if not isinstance(it, dict):
+        return [where + " must be an object"]
+    if not re.fullmatch(prefix + r"\d{4,}", str(it.get("id", ""))):
+        errs.append(where + " id must look like %s0001" % prefix)
+    for k in required:
+        if not isinstance(it.get(k), str) or not it[k].strip():
+            errs.append(where + " %s must be non-empty text" % k)
+    for k in ("labels", "rule_ids"):
+        if not isinstance(it.get(k), list) or not all(isinstance(x, str) for x in it.get(k, [])):
+            errs.append(where + " %s must be a list of strings" % k)
+    for rid in it.get("rule_ids") or []:
+        if rid not in rule_ids:
+            errs.append(where + " refers to unknown rule %s" % rid)
+    for k in ("source", "date"):
+        if not isinstance(it.get(k), str):
+            errs.append(where + " %s must be a string" % k)
+    if it.get("split") not in SPLITS:
+        errs.append(where + " split must be dev or heldout")
+    if prefix == "p" and not isinstance(it.get("why", ""), str):
+        errs.append(where + " why must be a string")
+    if prefix == "f":
+        if it.get("fidelity") not in FIDELITY:
+            errs.append(where + " fidelity must be verbatim or paraphrased")
+        if not isinstance(it.get("comment", ""), str):
+            errs.append(where + " comment must be a string")
+    cap = it.get("capture")
+    if not isinstance(cap, dict):
+        errs.append(where + " capture must be an object")
+    else:
+        if not isinstance(cap.get("at"), str):
+            errs.append(where + " capture.at must be a timestamp string")
+        for k in ("check_caught", "audit_seen", "audit_caught"):
+            if not isinstance(cap.get(k), bool):
+                errs.append(where + " capture.%s must be true or false" % k)
+        if not isinstance(cap.get("check_codes"), list):
+            errs.append(where + " capture.check_codes must be a list")
+    return errs
+
+
+SEVERITY_DIALS = [("floor", "long_dash"), ("floor", "attribution"), ("floor", "comma_before_and"),
+                  ("floor", "and_negation"), ("floor", "colon_as_dash"), ("rhythm", "short_single"),
+                  ("lexicon", "machine_words"), ("lexicon", "signposts")]
+NUMBER_DIALS = [("rhythm", k) for k in ("short_words", "short_run_warn", "short_run_block",
+                                        "split_candidate_words", "uniform_min_sentences", "uniform_stdev",
+                                        "one_line_paragraph_words", "so_chain")] + \
+               [("contrast", "rather_than_per_1000"), ("contrast", "instead_of_per_1000"),
+                ("facts", "connective_max_share"), ("facts", "connective_max_run"), ("external", "timeout_s")]
+
+
+def validate_dials(merged, raw=None):
+    errs, warns = [], []
+    from .check import default_dials
+    defaults = default_dials()
+    if raw:
+        for k, v in raw.items():
+            if k == "schema":
+                continue
+            if k not in defaults:
+                warns.append("dials.json has unknown section %s" % k)
+            elif isinstance(v, dict):
+                for kk in v:
+                    if kk not in defaults[k]:
+                        warns.append("dials.json has unknown key %s.%s" % (k, kk))
+    for sec, key in SEVERITY_DIALS:
+        val = merged.get(sec, {}).get(key)
+        if val not in DIAL_SEVERITIES:
+            errs.append("dial %s.%s must be one of %s" % (sec, key, ", ".join(DIAL_SEVERITIES)))
+    for key in ("long_dash", "attribution"):
+        if merged.get("floor", {}).get(key) != "block":
+            errs.append("dial floor.%s cannot be set below block" % key)
+    fl = merged.get("floor", {})
+    if fl.get("spelling") not in (None, "us", "uk"):
+        errs.append("dial floor.spelling must be null, us or uk")
+    if fl.get("numerals") not in ("off", "digits", "words-under-ten"):
+        errs.append("dial floor.numerals must be off, digits or words-under-ten")
+    if not isinstance(fl.get("banned_phrases"), list) or not all(isinstance(x, str) for x in fl.get("banned_phrases", [])):
+        errs.append("dial floor.banned_phrases must be a list of strings")
+    for key in ("prose_ext", "exempt_globs"):
+        if not isinstance(fl.get(key), list):
+            errs.append("dial floor.%s must be a list" % key)
+    for key in ("code_comments", "commit_messages"):
+        if not isinstance(fl.get(key), bool):
+            errs.append("dial floor.%s must be true or false" % key)
+    for sec, key in NUMBER_DIALS:
+        val = merged.get(sec, {}).get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+            errs.append("dial %s.%s must be a number of zero or more" % (sec, key))
+    if not isinstance(merged.get("contrast", {}).get("candidates"), bool):
+        errs.append("dial contrast.candidates must be true or false")
+    ext = merged.get("external", {})
+    if not isinstance(ext.get("enabled"), bool):
+        errs.append("dial external.enabled must be true or false")
+    if not isinstance(ext.get("command"), list) or not all(isinstance(x, str) for x in ext.get("command", [])):
+        errs.append("dial external.command must be a list of strings")
+    return errs, warns

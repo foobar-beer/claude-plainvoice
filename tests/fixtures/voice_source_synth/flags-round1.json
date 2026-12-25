@@ -1,0 +1,12 @@
+{
+  "flags": [
+    {"text": "Reordering the list helps nobody.", "label": "button", "comment": "an empty verdict", "round": 1, "quote_fidelity": "verbatim"},
+    {"text": "The parser wants clean input.", "label": "anim", "comment": "tools do not want things", "rewrite": "The parser fails on dirty input.", "round": 1},
+    {"text": "It is fast. It is cheap. It is done.", "label": "run", "comment": "a drumbeat", "round": 2, "quote_fidelity": "paraphrased"},
+    {"text": "That changes the whole picture.", "label": "button", "comment": "says nothing", "round": 2, "quote_fidelity": "verbatim"}
+  ],
+  "stated_rules": [
+    "Never end a paragraph on a verdict line.",
+    {"statement": "Prefer we over the team when the author is part of it.", "severity": "warn"}
+  ]
+}

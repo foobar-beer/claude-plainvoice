@@ -1,0 +1,192 @@
+"""Run the detectors over a draft and produce findings."""
+
+import copy
+import hashlib
+import json
+
+from . import detect
+from .detect import SEV_RANK, Ctx, load_json, run_detectors
+from .segment import segment
+
+EXCERPT_MAX = 90
+
+
+def default_dials():
+    return load_json(detect.DEFAULTS_DIR / "dials.json")
+
+
+def default_rules():
+    return load_json(detect.DEFAULTS_DIR / "rules.json")
+
+
+def deep_merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _unit_at(doc, pos):
+    for u in doc.units:
+        if u.start <= pos < u.end:
+            return u
+    return None
+
+
+def excerpt_span(doc, h):
+    """Pick a literal excerpt span for a hit.
+
+    Short hits get widened to their sentence, or to a window of the sentence
+    that still holds the hit, so a reader sees it in context.
+    """
+    if h.whole:
+        return h.start, h.end
+    u = _unit_at(doc, h.start)
+    if u is None:
+        ls = doc.source.rfind("\n", 0, h.start) + 1
+        le = doc.source.find("\n", h.end)
+        le = len(doc.source) if le < 0 else le
+        a, b = ls, le
+    else:
+        a, b = u.start, max(u.end, h.end)
+    if b - a <= EXCERPT_MAX:
+        return a, b
+    span = h.end - h.start
+    pad = max(0, (EXCERPT_MAX - span) // 2)
+    s = max(a, h.start - pad)
+    e = min(b, max(h.end, s + EXCERPT_MAX))
+    src = doc.source
+    while s > a and not src[s - 1].isspace() and s > h.start - pad - 15:
+        s -= 1
+    while e < b and not src[e].isspace() and e < h.end + pad + 15:
+        e += 1
+    return s, e
+
+
+def display_excerpt(excerpt):
+    """A literal prefix of the excerpt for one output line, plus whether it was cut.
+
+    The prefix stops at the first line break and at EXCERPT_MAX characters,
+    on a word boundary, so what a reader sees can be found in the draft as is.
+    """
+    ex = excerpt.strip()
+    cut = False
+    nl = ex.find("\n")
+    if nl >= 0:
+        ex, cut = ex[:nl].rstrip(), True
+    if len(ex) > EXCERPT_MAX:
+        sp = ex.rfind(" ", 0, EXCERPT_MAX)
+        ex, cut = ex[:sp if sp > EXCERPT_MAX // 2 else EXCERPT_MAX].rstrip(), True
+    return ex, cut
+
+
+class CheckResult:
+    def __init__(self, doc, findings, path=None):
+        self.doc = doc
+        self.findings = findings
+        self.path = path
+
+    def counts(self):
+        c = {"block": 0, "warn": 0, "candidate": 0}
+        for f in self.findings:
+            c[f["severity"]] += 1
+        return c
+
+    @property
+    def exit_code(self):
+        return 1 if any(f["severity"] == "block" for f in self.findings) else 0
+
+    def to_json(self):
+        return {
+            "schema": "plainvoice.check.v1",
+            "draft": self.path,
+            "draft_sha256": hashlib.sha256(self.doc.source.encode("utf-8")).hexdigest(),
+            "units": len(self.doc.units),
+            "counts": self.counts(),
+            "findings": self.findings,
+        }
+
+    def render(self, explain=False):
+        lines = []
+        for f in self.findings:
+            ex, more = display_excerpt(f["excerpt"])
+            rid = " [%s]" % f["rule_id"] if f.get("rule_id") else ""
+            lines.append('L%d %s %s%s: "%s"%s - %s' % (f["line"], f["code"], f["severity"], rid, ex,
+                                                      "..." if more else "", f["message"]))
+            if f.get("fix_hint"):
+                lines.append("    fix: %s" % f["fix_hint"])
+            if explain and f["code"] in detect.CODES:
+                lines.append("    looks for: %s" % detect.CODES[f["code"]].explain)
+        c = self.counts()
+        if lines:
+            lines.append("")
+        lines.append("%d block" % c["block"])
+        lines.append("%d warn" % c["warn"])
+        lines.append("%d candidate" % c["candidate"])
+        lines.append("%d units read" % len(self.doc.units))
+        return "\n".join(lines)
+
+
+def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
+               lexicon=None):
+    """Check text and return a CheckResult.
+
+    dials are merged over the shipped defaults. rules default to the shipped
+    universal rules when None. lines is an optional (first, last) filter.
+    """
+    doc = segment(text)
+    merged = deep_merge(default_dials(), dials or {})
+    rules = default_rules() if rules is None else rules
+    ctx = Ctx(doc, merged, lexicon, rules, voice_metrics)
+    hits = run_detectors(ctx, only)
+    uniq = {}
+    for h in hits:
+        key = (h.code, h.start, h.end)
+        if key not in uniq or SEV_RANK[h.severity] > SEV_RANK[uniq[key].severity]:
+            uniq[key] = h
+    ordered = sorted(uniq.values(), key=lambda h: (h.start, h.code, h.end))
+    findings = []
+    for h in ordered:
+        line, end_line = doc.line_of(h.start), doc.line_of(max(h.start, h.end - 1))
+        if lines and (end_line < lines[0] or line > lines[1]):
+            continue
+        xs, xe = excerpt_span(doc, h)
+        findings.append({
+            "id": "c%03d" % (len(findings) + 1),
+            "instrument": "check",
+            "code": h.code,
+            "rule_id": h.rule_id,
+            "severity": h.severity,
+            "line": line,
+            "end_line": end_line,
+            "excerpt": text[xs:xe],
+            "message": h.message,
+            "fix_hint": h.fix_hint,
+            "start": h.start,
+            "end": h.end,
+        })
+    return CheckResult(doc, findings, path)
+
+
+def check_with_voice(text, store=None, **kw):
+    """Check text against a voice store, or against the defaults when store is None."""
+    if store is None:
+        return check_text(text, **kw)
+    return check_text(text, dials=store.dials_override(), rules=store.rules(),
+                      voice_metrics=store.metrics_values(), **kw)
+
+
+def explain(code=None):
+    if code in (None, "all"):
+        return "\n".join("%-13s %s" % (c, s.explain) for c, s in sorted(detect.CODES.items()))
+    s = detect.CODES.get(code)
+    if s is None:
+        raise KeyError(code)
+    return "%s (%s)\n%s" % (s.code, s.family, s.explain)
+
+
+def dumps(obj):
+    return json.dumps(obj, indent=2, ensure_ascii=False)

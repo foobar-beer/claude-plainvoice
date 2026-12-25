@@ -1,0 +1,288 @@
+"""Measure the instruments on the author's own labeled material.
+
+Section 1 reads what was recorded at capture time and is never recomputed.
+Sections 2 to 4 rerun the check now. Only held-out items count as evidence
+that a detector generalizes; dev items were available while tuning.
+"""
+
+import hashlib
+import json
+import random
+from pathlib import Path
+
+from .check import check_with_voice, display_excerpt
+from .segment import normalize_ws, segment
+from .voice import NO_LABEL, ISOLATION_ARTIFACTS, PvError, context_findings, isolated_findings, primary_label
+
+LOW_N = 30
+LOW_NOTE = ("Low confidence. There are fewer than %d items here, so one more item can move these rates by "
+            "several points. Treat them as a sketch." % LOW_N)
+
+
+def _pct(a, b):
+    return "%d of %d (%.0f%%)" % (a, b, 100.0 * a / b) if b else "0 of 0"
+
+
+def _item_text(it):
+    return it.get("machine") if it["_kind"] == "pair" else it.get("text")
+
+
+def prospective(items):
+    rows = {}
+    for it in items:
+        cap = it.get("capture") or {}
+        for key in ("(all)", primary_label(it)):
+            r = rows.setdefault(key, {"n": 0, "caught": 0, "caught_beyond_short": 0, "audited": 0,
+                                      "escaped": 0, "first": None, "last": None})
+            r["n"] += 1
+            r["caught"] += 1 if cap.get("check_caught") else 0
+            r["caught_beyond_short"] += 1 if set(cap.get("check_codes") or []) - {"R-SHORT"} else 0
+            r["audited"] += 1 if cap.get("audit_seen") else 0
+            r["escaped"] += 1 if cap.get("audit_seen") and not cap.get("audit_caught") else 0
+            d = (cap.get("at") or it.get("date") or "")[:10]
+            if d:
+                r["first"] = min(r["first"] or d, d)
+                r["last"] = max(r["last"] or d, d)
+    return rows
+
+
+def _recall(items, store):
+    rows = {}
+    detail = []
+    for it in items:
+        text = _item_text(it)
+        iso = isolated_findings(text, store)
+        any_c = bool(iso)
+        beyond = any(f["code"] != "R-SHORT" for f in iso)
+        bw = any(f["severity"] in ("block", "warn") for f in iso)
+        ctx = None
+        draft = it.get("draft")
+        if draft and Path(draft).is_file():
+            hits, _ = context_findings(Path(draft).read_text(encoding="utf-8"), text, store)
+            if hits is not None:
+                ctx = bool(hits)
+        detail.append({"id": it["id"], "label": primary_label(it), "caught": any_c, "caught_beyond_short": beyond,
+                       "caught_block_warn": bw,
+                       "in_context": ctx, "codes": sorted({f["code"] for f in iso})})
+        for key in ("(all)", primary_label(it)):
+            r = rows.setdefault(key, {"n": 0, "any": 0, "beyond": 0, "bw": 0, "ctx_n": 0, "ctx": 0})
+            r["n"] += 1
+            r["any"] += any_c
+            r["beyond"] += beyond
+            r["bw"] += bw
+            if ctx is not None:
+                r["ctx_n"] += 1
+                r["ctx"] += ctx
+    codes = {}
+    for d in detail:
+        for c in d["codes"]:
+            codes[c] = codes.get(c, 0) + 1
+    return {"rows": rows, "items": detail, "codes": codes}
+
+
+def false_alarms(store):
+    blocks, warns, cands, words = [], 0, 0, 0
+    files = 0
+    for e, text in store.corpus_texts():
+        files += 1
+        res = check_with_voice(text, store)
+        words += res.doc.word_count()
+        for f in res.findings:
+            if f["severity"] == "block":
+                blocks.append({"file": e["file"], "line": f["line"], "code": f["code"],
+                               "excerpt": f["excerpt"]})
+            elif f["severity"] == "warn":
+                warns += 1
+            else:
+                cands += 1
+    per = (lambda n: round(n * 1000.0 / words, 2) if words else None)
+    return {"files": files, "words": words, "blocks": blocks, "warns": warns, "candidates": cands,
+            "warns_per_1000": per(warns), "candidates_per_1000": per(cands)}
+
+
+def pair_direction(store, pairs):
+    out = []
+    for p in pairs:
+        m = len(isolated_findings(p["machine"], store))
+        o = len(isolated_findings(p["own"], store))
+        out.append({"id": p["id"], "machine": m, "own": o, "diff": m - o})
+    return {"pairs": out, "machine_worse": sum(1 for x in out if x["diff"] > 0),
+            "tie": sum(1 for x in out if x["diff"] == 0), "own_worse": sum(1 for x in out if x["diff"] < 0)}
+
+
+def report(store):
+    if not store.is_v2():
+        raise PvError("no plainvoice 2 voice at %s" % store.path)
+    items = store.items()
+    pairs = [i for i in items if i["_kind"] == "pair"]
+    held = [i for i in items if i.get("split") == "heldout"]
+    dev = [i for i in items if i.get("split") == "dev"]
+    corpus_sentences = sum(len(segment(t).sentences()) for _, t in store.corpus_texts())
+    labels = {}
+    for i in items:
+        labels.setdefault(primary_label(i), {"heldout": 0, "dev": 0})[i.get("split", "dev")] += 1
+    return {
+        "schema": "plainvoice.eval.v1",
+        "voice": str(store.path),
+        "isolation_excluded": sorted(ISOLATION_ARTIFACTS),
+        "prospective": prospective(items),
+        "heldout": _recall(held, store),
+        "dev": _recall(dev, store),
+        "false_alarms": false_alarms(store),
+        "pair_direction": pair_direction(store, pairs),
+        "sizes": {"items": len(items), "flags": len(items) - len(pairs), "pairs": len(pairs),
+                  "heldout": len(held), "dev": len(dev), "labels": labels,
+                  "corpus_files": len(store.eligible_corpus()), "corpus_sentences": corpus_sentences},
+    }
+
+
+def _label_order(rows):
+    return ["(all)"] + sorted(k for k in rows if k != "(all)")
+
+
+def render(rep):
+    L = []
+    L.append("plainvoice eval for %s" % rep["voice"])
+    L.append("")
+    L.append("1. Prospective capture (recorded when the author flagged each line, never recomputed)")
+    pro = rep["prospective"]
+    if not pro:
+        L.append("   no flags or pairs yet")
+    for k in _label_order(pro) if pro else []:
+        r = pro[k]
+        L.append("   %-20s check caught %s (%d beyond R-SHORT); audited %d, escaped an audit %d; %s to %s"
+                 % (k, _pct(r["caught"], r["n"]), r["caught_beyond_short"], r["audited"], r["escaped"],
+                    r["first"] or "-", r["last"] or "-"))
+    L.append("")
+    L.append("2. Held-out now (pv check today on each held-out flag and pair machine side)")
+    L.append("   each line is checked on its own; %s is left out because it only fires on a line"
+             " standing alone" % ", ".join(rep["isolation_excluded"]))
+    L.append("   any short line alone draws R-SHORT, so 'beyond R-SHORT' is the stricter figure")
+    for title, sec in (("held-out", rep["heldout"]), ("dev", rep["dev"])):
+        if title == "dev":
+            L.append("   dev items (seen while tuning, not evidence that the detectors generalize):")
+        rows = sec["rows"]
+        if not rows:
+            L.append("   %s: no items" % title)
+            continue
+        for k in _label_order(rows):
+            r = rows[k]
+            ctx = ("; in context %s" % _pct(r["ctx"], r["ctx_n"])) if r["ctx_n"] else ""
+            L.append("   %-20s recall any severity %s; beyond R-SHORT %s; block or warn %s%s"
+                     % (k, _pct(r["any"], r["n"]), _pct(r["beyond"], r["n"]), _pct(r["bw"], r["n"]), ctx))
+        if sec["codes"]:
+            L.append("   caught by: " + ", ".join("%s %d" % (c, n) for c, n in
+                                                  sorted(sec["codes"].items(), key=lambda x: (-x[1], x[0]))))
+        missed = [d["id"] for d in sec["items"] if not d["caught"]]
+        if missed:
+            L.append("   missed: " + ", ".join(missed))
+    L.append("")
+    fa = rep["false_alarms"]
+    L.append("3. False alarms (pv check over the confirmed corpus, %d files, %d words)" % (fa["files"], fa["words"]))
+    L.append("   block findings: %d (should be 0)" % len(fa["blocks"]))
+    for b in fa["blocks"]:
+        ex, more = display_excerpt(b["excerpt"])
+        L.append('     %s L%d %s "%s"%s' % (b["file"], b["line"], b["code"], ex, "..." if more else ""))
+    L.append("   warns: %d (%s per 1000 words)" % (fa["warns"], fa["warns_per_1000"]))
+    L.append("   candidates: %d (%s per 1000 words)" % (fa["candidates"], fa["candidates_per_1000"]))
+    L.append("")
+    pdir = rep["pair_direction"]
+    L.append("4. Pair direction (findings on the machine side minus findings on the own side)")
+    L.append("   machine side worse in %s; tie %d; own side worse %d"
+             % (_pct(pdir["machine_worse"], len(pdir["pairs"])), pdir["tie"], pdir["own_worse"]))
+    for p in pdir["pairs"]:
+        L.append("     %s machine %d, own %d, difference %+d" % (p["id"], p["machine"], p["own"], p["diff"]))
+    L.append("")
+    sz = rep["sizes"]
+    L.append("5. Sample sizes")
+    L.append("   %d items (%d flags, %d pairs), %d held-out, %d dev; corpus %d files, %d sentences"
+             % (sz["items"], sz["flags"], sz["pairs"], sz["heldout"], sz["dev"], sz["corpus_files"],
+                sz["corpus_sentences"]))
+    for lab in sorted(sz["labels"]):
+        c = sz["labels"][lab]
+        L.append("   %-20s held-out %d, dev %d" % (lab, c["heldout"], c["dev"]))
+    if min(sz["items"], sz["heldout"]) < LOW_N:
+        L.append("   " + LOW_NOTE)
+    L.append("")
+    L.append("These numbers describe the instruments. The author's read decides the voice.")
+    return "\n".join(L)
+
+
+def reader_doc(store, seed=1729, fill=None):
+    """Build a blind document with held-out lines planted among corpus sentences."""
+    items = [i for i in store.items() if i.get("split") == "heldout"]
+    planted = [{"kind": "planted", "ref": i["id"], "label": primary_label(i),
+                "text": normalize_ws(_item_text(i))} for i in items]
+    pool = []
+    for e, text in store.corpus_texts():
+        for u in segment(text).sentences():
+            pool.append({"kind": "corpus", "ref": "corpus:%s#L%d" % (e["file"], u.line), "label": None,
+                         "text": u.text})
+    if not planted:
+        raise PvError("no held-out items to plant")
+    rng = random.Random(seed)
+    want = fill if fill is not None else max(3 * len(planted), LOW_N)
+    chosen = rng.sample(pool, min(want, len(pool)))
+    allitems = planted + chosen
+    rng.shuffle(allitems)
+    lines = []
+    key_items = []
+    for k, it in enumerate(allitems):
+        line = 2 * k + 1
+        lines.append(it["text"])
+        key_items.append({"line": line, "end_line": line, "kind": it["kind"], "ref": it["ref"],
+                          "label": it["label"]})
+    doc = "\n\n".join(lines) + "\n"
+    key = {"schema": "plainvoice.readerkey.v1", "seed": seed,
+           "doc_sha256": hashlib.sha256(doc.encode("utf-8")).hexdigest(),
+           "planted": len(planted), "corpus": len(chosen), "items": key_items}
+    return doc, key
+
+
+def score_reader(key, artifact):
+    findings = artifact.get("findings") or []
+    flagged_lines = set()
+    for f in findings:
+        if isinstance(f, dict) and isinstance(f.get("line"), int):
+            a = f["line"]
+            b = f.get("end_line") if isinstance(f.get("end_line"), int) else a
+            flagged_lines.update(range(a, b + 1))
+    hits = {"planted": 0, "corpus": 0}
+    per_label = {}
+    item_lines = set()
+    for it in key["items"]:
+        span = set(range(it["line"], it["end_line"] + 1))
+        item_lines |= span
+        hit = bool(span & flagged_lines)
+        hits[it["kind"]] += hit
+        if it["kind"] == "planted":
+            r = per_label.setdefault(it["label"] or NO_LABEL, [0, 0])
+            r[0] += hit
+            r[1] += 1
+    stray = sorted(flagged_lines - item_lines)
+    sha_note = None
+    if artifact.get("draft_sha256") and artifact["draft_sha256"] != key.get("doc_sha256"):
+        sha_note = "artifact draft_sha256 does not match the reader document"
+    return {"planted": key["planted"], "planted_found": hits["planted"], "corpus": key["corpus"],
+            "corpus_flagged": hits["corpus"], "per_label": per_label, "stray_lines": stray,
+            "sha_mismatch": sha_note}
+
+
+def render_score(s):
+    L = ["Reader score on the blind document",
+         "   recall on planted lines: %s" % _pct(s["planted_found"], s["planted"]),
+         "   false positives on corpus sentences: %s" % _pct(s["corpus_flagged"], s["corpus"])]
+    for lab in sorted(s["per_label"]):
+        a, b = s["per_label"][lab]
+        L.append("   %-20s %s" % (lab, _pct(a, b)))
+    if s["stray_lines"]:
+        L.append("   findings on lines that hold no item: %s" % ", ".join(map(str, s["stray_lines"])))
+    if s["sha_mismatch"]:
+        L.append("   warning: " + s["sha_mismatch"])
+    if s["planted"] < LOW_N:
+        L.append("   " + LOW_NOTE)
+    return "\n".join(L)
+
+
+def dumps(obj):
+    return json.dumps(obj, indent=2, ensure_ascii=False)
