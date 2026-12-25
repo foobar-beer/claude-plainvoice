@@ -231,7 +231,29 @@ def writer_pack(piece, store, exclude_heldout=False):
             "the piece.", "", fence(M.render(voice_metrics(store)))]
     out += ["", "## Dials that bind", ""] + dials_that_bind(store.dials())
     out += ["", "## Brief", "", _shift(PC.render_brief(brief, piece.slug, piece=piece), 2)]
+    out += ["", "## How the gate reads assets", ""] + asset_convention(brief)
+    rng = PC._word_range(brief)
+    if rng:
+        out += ["", "## Length", "", "The gate counts the draft's words the way pv does (%s) and needs %d to %d."
+                % (PC.WORD_COUNT_NOTE, rng[0], rng[1])]
     return "\n".join(out) + "\n"
+
+
+def asset_convention(brief):
+    assets = [a for a in brief.get("assets") or [] if isinstance(a, dict) and isinstance(a.get("id"), str)]
+    out = ["Mark every asset with an HTML comment holding its id, such as `<!-- A1 -->`, on the line directly "
+           "above the image, table, list or code block it names. pv gate finds the comment, then checks what "
+           "follows it.", "",
+           "- A screenshot, or any asset with a `path`, is a file. The path is relative to the project and stays "
+           "inside it, and it names a regular file that is not empty. Its image line links that path.",
+           "- A table, list, code, chart or diagram asset with no `path` lives in the draft. The first line after "
+           "the comment that is not blank starts the block (a table row, a list item, a fence, or an image for a "
+           "chart or diagram)."]
+    if assets:
+        out += ["", "Assets in this brief: %s." % ", ".join("%s (%s%s)" % (
+            a["id"], a.get("kind"), ", file %s" % a["path"] if (a.get("path") or "").strip() else ", in the draft")
+            for a in assets)]
+    return out
 
 
 def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False):
@@ -309,6 +331,11 @@ def _requirements_pack(ctx, name, brief, piece):
            "Check the draft against every requirement, asset, avoid entry and audience insult below, reading "
            "each requirement literally.", ""]
     out += [_shift(PC.render_brief(brief, piece.slug, parts=parts, with_approval=False), 1)]
+    rng = PC._word_range(brief)
+    words = ctx.draft.doc.word_count()
+    out += ["", "## Length", "", "The brief asks for %s. pv counts %s in the draft (%s)." % (
+        "%d to %d words" % rng if rng else "no length", PC._plural(words, "word"), PC.WORD_COUNT_NOTE),
+        "The gate checks this itself."]
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     out += [""] + what_to_return("requirements", ctx, "Write this JSON object to the output path you were given.")
     return "\n".join(out) + "\n"

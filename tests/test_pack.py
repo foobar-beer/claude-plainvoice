@@ -190,6 +190,49 @@ class Packs(unittest.TestCase):
         self.assertIn("I soak it ten minutes first or it glazes and stops cutting.", text)
         self.assertNoPrivate(text)
 
+    def test_facts_pack_defines_the_classes(self):
+        text = self.reader("facts")
+        for cls, _ in PC.FACT_CLASS_DEFS:
+            self.assertEqual(len(re.findall(r"^- `%s` means " % re.escape(cls), text, re.M)), 1, cls)
+        self.assertIn("`FACT-OVERSTATED` applies to a unit whose wording is stronger than the claim", text)
+        units = self.k.d().map_units()
+        shape = self.shape(text)
+        self.assertEqual([e["unit"] for e in shape["map"]], [units[0].n, units[1].n])
+        self.assertNotEqual(units[0].kind, "heading")
+        kinds = {u.n: u.kind for u in self.k.d().doc.units}
+        self.assertEqual(kinds[shape["map"][0]["unit"]], "sentence")
+
+    def test_writer_pack_states_the_asset_convention(self):
+        text = self.pack("writer", "--piece", "whetstone")
+        self.assertIn("## How the gate reads assets", text)
+        self.assertIn("Mark every asset with an HTML comment holding its id, such as `<!-- A1 -->`, on the line "
+                      "directly above the image, table, list or code block it names.", text)
+        self.assertIn("Assets in this brief: A1 (table, in the draft), A2 (screenshot, file img/angle.png).", text)
+        self.assertIn("needs 80 to 600", text)
+
+    def test_voice_pack_states_the_two_fix_forms(self):
+        text = self.reader("voice")
+        self.assertIn('the finding carries `"delete": true` and `fix` is the empty string. No other form is '
+                      "accepted.", text)
+        shape = self.shape(text)
+        self.assertEqual((shape["findings"][1]["fix"], shape["findings"][1]["delete"]), ("", True))
+        self.assertIn("A `defect` disposition needs a `block` finding", text)
+        self.assertIn("A paragraph answered `no` has at least one `block` finding on its lines.", text)
+
+    def test_external_pack_lists_only_evidence_it_can_satisfy(self):
+        text = self.reader("external")
+        self.assertNotIn("corpus:", text)
+        self.assertIn("(a rule id, a pair id or a flag id, since this pack holds no corpus to cite)", text)
+        self.k.store.dial_set("external.include_corpus", True)
+        text = self.reader("external")
+        self.assertIn("`corpus:<file>#<exact quoted words>`", text)
+
+    def test_requirements_pack_states_length_and_count(self):
+        text = self.reader("requirements")
+        words = self.k.d().doc.word_count()
+        self.assertIn("## Length", text)
+        self.assertIn("The brief asks for 80 to 600 words. pv counts %d words in the draft" % words, text)
+
     def test_piece_required_for_brief_packs(self):
         for for_ in ("facts", "requirements", "cold"):
             r = run_pv("pack", "reader", "--draft", self.k.draft, "--for", for_, env=self.k.env, cwd=self.k.root)
