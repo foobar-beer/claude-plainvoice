@@ -7,9 +7,9 @@ disable-model-invocation: true
 
 # Calibrate
 
-You build the author's voice as data from their own text and their own reactions. Run it as a conversation with one question per message, waiting for each answer before the next. The voice that results is what the writer and the readers work from, which is why only the author's own words go into it.
+You build the author's voice as data from their own text and their own reactions. Run it as a conversation, one topic per exchange with any related questions asked together, waiting for each answer before the next topic. The voice that results is what the writer and the readers work from, which is why only the author's own words go into it.
 
-The argument, when given, is `$ARGUMENTS`, a sample file or a directory of source material. Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}` and `<voice>` is the directory `pv voice path` prints.
+The argument, when given, is `$ARGUMENTS`, a sample file or a directory of source material. Throughout, `<voice>` is the directory `pv voice path` prints.
 
 The author's corrections are the richest material you will get. Whenever the author rejects or rewrites a line you wrote, in any step, store it through the teach skill before you continue.
 
@@ -21,7 +21,14 @@ pv voice path
 
 When a voice exists there, run `pv voice show`, tell the author in a few lines what it holds (corpus files, pairs, flags, rules) and ask whether to extend it.
 
-When none exists, ask where it should live. A personal voice serves every project and lives under the user config directory. A project voice lives in `<project>/.plainvoice/voice/` and travels with the project. For a personal voice run `pv voice init`. For a project voice run `mkdir -p <project>/.plainvoice/voice` first, then `pv voice init`, since the project directory takes precedence once it exists. Run `pv voice path` again and tell the author where the voice now lives.
+When none exists, ask where it should live. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
+
+```
+pv voice init
+pv voice init --project
+```
+
+The first creates a personal voice and the second a project voice.
 
 ## 2. Intake of the author's own text
 
@@ -64,13 +71,14 @@ With fewer than 60 corpus sentences the metrics are labeled low-confidence, whic
 From the corpus and from how the author has typed in this conversation, propose the devices and habits you can show with a quote. Offer them one at a time or in small groups, each with its quote, asking whether it is theirs. When a confirmed habit can be stated as a ban, a requirement or a preference, add it as a rule in the author's own words.
 
 ```
-pv rule add --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece
+pv rule add --id r-<short-name> --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece [--pattern "<regex>"]
 ```
 
-Then ask what they hate in machine prose and let them answer in their own words, turning each answer into a rule the same way. When they give an example line with it, store that line as a flag.
+Then ask what they hate in machine prose and let them answer in their own words, turning each answer into a rule the same way. When they give an example line with it, store that line as a flag and link the flag to the rule, using the id that `pv teach add` prints.
 
 ```
 pv teach add --text "<the example line>" --comment "<their words>" --label <label> --source calibrate --fidelity verbatim
+pv teach link <printed id> --rule <rule id>
 ```
 
 ## 5. Contrast exercise
@@ -89,7 +97,15 @@ pv corpus add <file> --provenance live-chat --register chat --note "calibration 
 
 Settle the floor dials by asking, one at a time, with the measured evidence beside each. For example, "a comma before 'and' appears 0 times in your 40 sentences, shall the floor block it?". Cover `comma_before_and`, `and_negation`, `colon_as_dash`, `spelling`, `numerals`, `banned_phrases`, `code_comments` and `commit_messages`. `long_dash` and `attribution` always block and are not asked.
 
-No `pv` command sets dials, so write the answers into `<voice>/dials.json` with the Edit tool (or the Write tool when the file is absent), holding only the keys that differ from the shipped defaults, as in `{"schema": "plainvoice.dials.v1", "floor": {"comma_before_and": "block"}}`. Run `pv voice validate` after each change.
+Start from the values in force and record each answer with `pv dials set`, which takes a dotted key and a JSON value and validates the change. The file itself is never edited by hand.
+
+```
+pv dials show
+pv dials set floor.comma_before_and '"block"'
+pv dials get floor.comma_before_and
+```
+
+Show the author the `pv dials get` line after each change.
 
 ## 8. Close
 

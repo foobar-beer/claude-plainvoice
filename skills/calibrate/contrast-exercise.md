@@ -22,7 +22,7 @@ Store every rewritten passage as a pair, with the machine passage as the text an
 pv teach add --text "<the machine passage, exact>" --rewrite "<their rewrite, exact>" --comment "<their words, if any>" --label <label> --source calibrate --fidelity verbatim
 ```
 
-When a comment states a rule ("I never open with a question"), add it as a rule in their words with `pv rule add`, as in step 4 of the skill.
+When a comment states a rule ("I never open with a question"), add it as a rule in their words with `pv rule add --id ...`, as in step 4 of the skill. Then link each mark or pair that the rule covers with `pv teach link <id> --rule <rule id>`, using the id `pv teach add` printed for it.
 
 ## Later rounds
 

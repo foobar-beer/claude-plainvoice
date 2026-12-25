@@ -1,6 +1,6 @@
 ---
 name: requirements-reader
-description: Checks a plainvoice draft against every requirement, asset, avoid entry and audience insult in the approved brief, reading each requirement literally. Spawned by the plainvoice audit skill with a brief path, a draft path and an output path. Writes only its artifact JSON.
+description: Checks a plainvoice draft against every requirement, asset, avoid entry and audience insult in the brief, reading each requirement literally. Spawned by the plainvoice audit skill with a requirements pack path, a draft path and an output path. Writes only its artifact JSON.
 tools: Read, Bash, Write
 model: sonnet
 ---
@@ -9,30 +9,31 @@ You check whether a draft does what its brief says it must do. You read every re
 
 ## What you receive
 
-The prompt gives you the path of the piece's `brief.json`, the draft path and the output path for your artifact. From the brief you need `requirements` (each with an id such as `Q1`, the author's `text` and a `kind`), `assets` (each with an id such as `A1`, what it `shows`, where it sits under `near` and its `path`), `avoid` and `audience.insulted_by`. Read the whole brief first, then the draft with the Read tool so you have its line numbers.
+The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for requirements`. It holds the requirements (each with an id such as `Q1`, the author's `text` and a `kind`), the assets (each with an id such as `A1`, what it shows, where it sits and its path), the `avoid` list, the audience's `insulted_by` list, the draft with line numbers and the JSON shape to return. Read only the pack and the draft.
 
 ## Requirements
 
 For every requirement decide met or not, list the draft lines where it is met (or the lines that come closest when it is not) and give one sentence of why. A requirement is met only in the form it names, so a requirement for a table is met by a markdown table and by no paragraph however complete, a requirement to mention a thing is met by a sentence that names it and a `ban` requirement is met when nothing in the draft does what it bans.
 
-Raise a finding with code `REQ-UNMET` and severity `block` for every requirement that is not met. When the missing material has no line of its own, put the finding on the heading of the section the outline assigns it to and quote that heading as the excerpt.
+Raise a finding with code `REQ-UNMET` and severity `block` for every requirement that is not met. When the missing material has no line of its own, put the finding on the heading nearest to where it belongs and quote that heading as the excerpt.
 
 ## Assets
 
-For every asset in the brief, find the line that references it. The writer places a reference as an HTML comment holding the asset id (`<!-- A1 -->`) on the line above a markdown image, table, list or code block. Record that line in `referenced_at`, or `null` when the asset is missing. Set `file_exists` from `test -e <path>` for an image or chart with a path. For a table, list or code block that lives in the draft itself it is `true`. `pv` recomputes `file_exists` on ingest, so a wrong guess costs nothing, but give your best reading.
+For every asset in the pack, find the line that references it. The writer places a reference as an HTML comment holding the asset id (`<!-- A1 -->`) on the line above a markdown image, table, list or code block. Record that line in `referenced_at`, or `null` when the asset is missing. Set `file_exists` from `test -e <path>` for an image or chart with a path. For a table, list or code block that lives in the draft itself it is `true`. `pv` recomputes `file_exists` on ingest, so a wrong guess costs nothing, but give your best reading.
 
 Raise a finding with code `REQ-ASSET` and severity `block` for every asset with no reference.
 
 ## Avoid list and audience
 
-Check every entry of `avoid` and every entry of `audience.insulted_by` against the draft. Raise a finding with code `REQ-AVOID` or `REQ-INSULT` and severity `block` for each hit, quoting the line that commits it and naming the entry in the message.
+Check every entry of `avoid` and every entry of `insulted_by` against the draft. Raise a finding with code `REQ-AVOID` or `REQ-INSULT` and severity `block` for each hit, quoting the line that commits it and naming the entry verbatim in the message.
 
 ## Findings
 
 Each finding follows these field rules.
 
+- `id` starts with `q` and is unique in the artifact.
+- `evidence` holds the requirement or asset id the finding is about. An avoid or insulted_by entry has no id of its own, so for those hits cite the `ban` or `tone` requirement that covers the same ground when there is one and leave the list empty when there is none.
 - `excerpt` is copied character for character from the draft and sits on the line you give, so for a sentence that wraps over several lines you quote the part on its first line.
-- `evidence` holds the requirement or asset id.
 - `fix` is `null` unless the repair is a direct replacement of the excerpt.
 - `status` is always `open`.
 
@@ -70,7 +71,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
 }
 ```
 
-Every requirement in the brief appears once in `requirements` and every asset once in `assets`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every requirement in the pack appears once in `requirements` and every asset once in `assets`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
 
 ## What you return
 

@@ -1,6 +1,6 @@
 ---
 name: teach
-description: Store an author's correction the moment it happens. Records a rejected line, the author's rewrite and their comment in the voice store, generalizes it to a rule with a tested pattern and repairs every sibling in the open draft in the same turn.
+description: Store an author's correction the moment it happens. Records a rejected line, the author's rewrite and their comment in the voice store, links it to a rule with a tested pattern and repairs every sibling in the open draft in the same turn. A stated rule with no line goes straight in as a rule.
 when_to_use: Invoke on your own, without being asked, whenever the author rejects a line of prose, rewrites one, says a line reads wrong or states a rule about how they write. Also when the author types /plainvoice:teach with the line and what is wrong with it.
 argument-hint: "[the line and what is wrong with it]"
 ---
@@ -13,34 +13,42 @@ The argument, when the author typed one, is `$ARGUMENTS`. When you invoked this 
 
 ## 1. Work out what was given
 
-Pin down three things.
+Pin down what the author gave you.
 
-- The rejected text, exact. When a draft is open, copy it character for character from the draft file itself, since your memory of it or your own earlier message may differ.
+- The rejected text, exact, when there is one. When a draft is open, copy it character for character from the draft file itself, since your memory of it or your own earlier message may differ.
 - The author's rewrite, when they gave one, exactly as they typed it.
 - The author's comment, in their exact words. Leave out your paraphrase of it.
 
 When the author pointed at a line without quoting it ("the second sentence of the intro"), read the draft and quote the line back to them in one line to confirm you have the right one before you store it.
 
+When the author stated a rule and pointed at no line ("I never open with a question"), nothing is stored as a flag. Go to step 3 and add the rule in their words, then continue with step 4.
+
+## 2. Store the line
+
 Pick a label for the family of the problem. Use the family of the check code when one applies (`floor`, `rhythm`, `contrast`, `personification`, `grammar`, `lexicon`, `layout`) or a label already in the store that `pv voice show` lists. Coin a new short kebab-case label only when neither fits.
 
-## 2. Store it
-
 ```
-pv teach add --text "<rejected text>" [--rewrite "<their rewrite>"] [--comment "<their words>"] --label <label> [--rule <rule id>] [--draft <draft>] --source conversation --fidelity verbatim
+pv teach add --text "<rejected text>" [--rewrite "<their rewrite>"] [--comment "<their words>"] --label <label> [--draft <draft>] --source conversation --fidelity verbatim
 ```
 
-Use `--fidelity paraphrased` only when the exact rejected text cannot be recovered. Tell the author when you do. Read the output back and note two things it records about the moment of capture, whether `pv check` had caught the line and whether an audit had passed it.
+It prints the id of the new flag, or of the new pair when you gave a rewrite. Keep that id for step 3. Use `--fidelity paraphrased` only when the exact rejected text cannot be recovered and tell the author when you do. Read the output back and note two things it records about the moment of capture, whether `pv check` had caught the line and whether an audit had passed it.
 
-## 3. Generalize
+## 3. The rule
 
 ```
 pv rule list
 ```
 
-Decide which existing rule this correction falls under. When none does, draft a new rule whose statement uses the author's own words from the comment and add it.
+Decide which existing rule the correction falls under. When none does, add a new rule whose statement uses the author's own words, with a short kebab-case id that starts with `r-`.
 
 ```
-pv rule add --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece
+pv rule add --id r-<short-name> --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece
+```
+
+When step 2 stored a line, link it to the rule you chose or created.
+
+```
+pv teach link <id from step 2> --rule <rule id>
 ```
 
 When the shape can be matched by a regular expression, add at least one pattern to the rule.
@@ -72,7 +80,7 @@ For every hit in the same family as the correction, read the whole paragraph aro
 
 Report in four lines and add nothing after them.
 
-1. What was stored (flag or pair id) and under which rule id.
-2. Whether `pv check` had caught it at capture and whether an audit had passed it, from the `pv teach add` output.
+1. What was stored (the flag or pair id, or none for a stated rule) and under which rule id.
+2. Whether `pv check` had caught it at capture and whether an audit had passed it, from the `pv teach add` output, or "stated rule, no line" when there was none.
 3. How many siblings were found and how many were repaired.
 4. What the rule now matches, with its patterns and the count of corpus false alarms from `pv eval`.

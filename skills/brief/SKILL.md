@@ -11,7 +11,7 @@ You settle what the piece is with the author one topic at a time and record it i
 
 The argument is `$ARGUMENTS`, which is a slug or a topic. The file format, with a synthetic example, is in [brief-format.md](brief-format.md), which you read before step 2.
 
-Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`, the brief is `<project>/.plainvoice/pieces/<slug>/brief.json` and you ask one question per message. When the author rejects or rewrites a line of prose at any point, run the teach skill on it before you continue.
+Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`, the brief is `<project>/.plainvoice/pieces/<slug>/brief.json` and each exchange with the author covers one topic. Several related questions may go into one exchange while the next topic waits for the answer. When the author rejects or rewrites a line of prose at any point, run the teach skill on it before you continue.
 
 ## 1. Open the piece
 
@@ -25,15 +25,13 @@ If `pv piece list` already shows the slug, use that piece and read its existing 
 
 ## 2. The reader, the goal and the angle
 
-Ask about each of these in turn, one per message. After each answer, state it back to the author in one line and get a yes before you record it.
+Take these topics in turn, one per exchange, asking the related questions of each topic together. After each answer, state it back to the author in a line or two and get a yes before you record it.
 
-1. Who reads the piece (`audience.who`).
-2. What they already know (`knows`) and what they use or do today (`uses_today`).
-3. What they want from the piece (`wants`) and what would make them act (`acts_when`).
-4. What would insult them (`insulted_by`) and who the piece is not for (`not_for`).
-5. The goal of the piece and the call to action.
-6. The publication, the register (one of those `pv voice show` lists) and the length range.
-7. The angle in one sentence.
+1. The reader. Who reads the piece (`audience.who`), what they already know (`knows`) and what they use or do today (`uses_today`).
+2. What moves the reader. What they want from the piece (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
+3. The purpose. The goal of the piece and the call to action.
+4. The frame. The publication, the register (one of those `pv voice show` lists) and the length range.
+5. The angle, in one sentence.
 
 Write each confirmed answer into `brief.json` as you go, creating the file with the Write tool on the first answer.
 

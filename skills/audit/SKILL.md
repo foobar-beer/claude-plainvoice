@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 You run every instrument over one draft and show the author what they found, with numbers and verbatim output. The instruments find problems and the gate counts conditions. Neither says the draft is in the author's voice, so you never say that either.
 
-The argument is `$ARGUMENTS`, which is a draft path or a piece slug. Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`.
+The argument is `$ARGUMENTS`, which is a draft path or a piece slug.
 
 ## 1. Find the piece
 
@@ -21,28 +21,29 @@ pv piece find <path>
 
 When a piece owns the file, use its slug and draft path and go to the Procedure section.
 
-When no piece owns it, the fact and requirements readers have nothing to read against, so you build a short brief first.
+When no piece owns it, the fact and requirements readers have no brief to read against, so you build a short brief first.
 
-1. Agree a slug with the author and run `pv piece new <slug> --draft <path relative to the project>`.
-2. Ask, one question per message, who reads the piece, what they know, what they use today, what they want, what would make them act, what would insult them and who it is not for. Then ask the goal, the call to action and the publication. State each answer back in one line and get a yes.
-3. Ask what the piece must contain, look like or avoid. Record each answer as a requirement in the author's words.
-4. Extract the claims the draft makes, one per fact. For each, find the source the draft rests on and open it, or ask the author. Facts the author lived take their own words as the quote. A claim nobody can source goes in with `"verified": false` and you tell the author which ones those are.
-5. Write `<project>/.plainvoice/pieces/<slug>/brief.json` in the format given in `${CLAUDE_PLUGIN_ROOT}/skills/brief/brief-format.md`. List each asset the draft already holds as an asset entry.
-6. Run `pv brief validate --piece <slug>` until it passes, then `pv brief render --piece <slug>` and show the render. When the author approves in words, run `pv brief approve --piece <slug> --quote "<their words>"`.
+1. Propose a slug and run `pv piece new <slug> --draft <path relative to the project>` once the author agrees.
+2. Read the draft and draft the whole short brief from it in one message to the author. It holds the audience (who, what they know, what they use today, what they want, what would make them act, what would insult them, who it is not for), the goal, the call to action, the publication, the requirements you can read from the text and every claim the draft makes as a numbered fact with the source the draft names for it. Mark each fact you could not source and each one that reads as the author's own experience.
+3. Ask the author to correct the whole proposal in one reply, saying what is wrong or missing, which facts they lived (in their own words, which become the quote) and where the others come from.
+4. Open each source the author names and record the quoted line. A claim nobody can source goes in with `"verified": false` and you tell the author which claims those are.
+5. Write `${CLAUDE_PROJECT_DIR}/.plainvoice/pieces/<slug>/brief.json` in the format given in `${CLAUDE_PLUGIN_ROOT}/skills/brief/brief-format.md`, listing each asset the draft already holds as an asset entry. Run `pv brief validate --piece <slug>` until it passes.
+6. Run `pv brief render --piece <slug>` and show the render. When the author approves in words, run `pv brief approve --piece <slug> --quote "<their words>"`. The audit runs without the approval, which only the gate requires, so the gate shows that condition as FAIL until they give it.
 
 ## Procedure
 
-The write and rewrite skills read this file and follow this section too. It takes `<slug>` as the piece slug, `<draft>` as the draft path and `<project>` as the project root.
+The write and rewrite skills read this file and follow this section too. It takes `<slug>` as the piece slug and `<draft>` as the draft path. `pv` resolves the project from the working directory.
 
 ### P1. Work directory and dials
 
-Make a work directory and keep the path it prints, which is `WORK` below.
+Make a work directory and keep the path it prints, which is `WORK` below. Then read the dials.
 
 ```
 mktemp -d -t plainvoice-audit.XXXXXX
+pv dials show --json
 ```
 
-Run `pv voice path` and read `dials.json` in that directory when it exists, where two keys matter. `external.enabled` says whether the external reader runs and counts as off when absent. `models` may name a model for `voice_reader`, `fact_reader`, `requirements_reader` or `cold_reader`. When it names `sonnet`, `opus`, `haiku` or `fable` and that differs from the agent's default (voice-reader opus, fact-reader sonnet, requirements-reader sonnet, cold-reader opus), pass it as the `model` parameter when you spawn that agent. The Agent tool takes only those aliases, so when a dial names `inherit` or a full model id, spawn the agent on its default and say so in your report.
+Two keys matter here. `external.enabled` says whether the external reader runs. `models` may name a model for `voice_reader`, `fact_reader`, `requirements_reader` or `cold_reader`. When it names `sonnet`, `opus`, `haiku` or `fable` and that differs from the agent's default (voice-reader opus, fact-reader sonnet, requirements-reader sonnet, cold-reader opus), pass it as the `model` parameter when you spawn that agent. The Agent tool takes only those aliases, so when a dial names `inherit` or a full model id, spawn the agent on its default and say so in your report.
 
 ### P2. Deterministic check
 
@@ -53,14 +54,16 @@ pv audit ingest check WORK/check.json --draft <draft>
 
 Exit status 1 from `pv check` means it found block findings, which is a result to carry on with. Exit status 2 is an error, so stop and show its output to the author verbatim.
 
-### P3. Inputs for the readers
+### P3. One pack per reader
 
 ```
-pv pack reader --piece <slug> --draft <draft> > WORK/reader-pack.md
-python3 -c 'import json,sys; b=json.load(open(sys.argv[1])); json.dump({k: b.get(k) for k in ("publication","audience","call_to_action")}, open(sys.argv[2],"w"), indent=2)' <project>/.plainvoice/pieces/<slug>/brief.json WORK/audience.json
+pv pack reader --piece <slug> --draft <draft> --for voice > WORK/pack-voice.md
+pv pack reader --piece <slug> --draft <draft> --for facts > WORK/pack-facts.md
+pv pack reader --piece <slug> --draft <draft> --for requirements > WORK/pack-requirements.md
+pv pack reader --piece <slug> --draft <draft> --for cold > WORK/pack-cold.md
 ```
 
-The cold reader gets only `WORK/audience.json` and the draft. The fact and requirements readers get the brief itself at `<project>/.plainvoice/pieces/<slug>/brief.json`.
+Each pack holds only what its reader may see. The cold pack carries the publication, the audience and the call to action with no fact sheet or voice material. The facts and requirements packs carry no voice material.
 
 ### P4. Four fresh readers in one message
 
@@ -68,12 +71,12 @@ Spawn all four with the Agent tool in ONE message so they run in parallel. Each 
 
 | subagent_type | prompt |
 | --- | --- |
-| `plainvoice:voice-reader` | `Reader pack: WORK/reader-pack.md. Draft: <draft>. Write your artifact to WORK/voice.json.` |
-| `plainvoice:fact-reader` | `Brief: <project>/.plainvoice/pieces/<slug>/brief.json. Draft: <draft>. Write your artifact to WORK/facts.json.` |
-| `plainvoice:requirements-reader` | `Brief: <project>/.plainvoice/pieces/<slug>/brief.json. Draft: <draft>. Write your artifact to WORK/requirements.json.` |
-| `plainvoice:cold-reader` | `Audience: WORK/audience.json. Draft: <draft>. Write your artifact to WORK/coldread.json.` |
+| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Write your artifact to WORK/voice.json.` |
+| `plainvoice:fact-reader` | `Pack: WORK/pack-facts.md. Draft: <draft>. Write your artifact to WORK/facts.json.` |
+| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements.md. Draft: <draft>. Write your artifact to WORK/requirements.json.` |
+| `plainvoice:cold-reader` | `Pack: WORK/pack-cold.md. Draft: <draft>. Write your artifact to WORK/coldread.json.` |
 
-Write the actual paths in place of `WORK`, `<draft>`, `<project>` and `<slug>`. The readers run in the background, so wait for all four completion notifications before P5.
+Write the actual paths in place of `WORK` and `<draft>`. The readers run in the background, so wait for all four completion notifications before P5.
 
 ### P5. Ingest
 
@@ -84,11 +87,11 @@ pv audit ingest requirements WORK/requirements.json --draft <draft>
 pv audit ingest coldread WORK/coldread.json --draft <draft>
 ```
 
-When `pv audit ingest` rejects an artifact, send the rejection text verbatim to the same reader with SendMessage, ask it to correct the artifact file and ingest that file once more. Each reader gets that one retry, so a second rejection means the instrument failed to run and you report it to the author that way with the rejection text.
+When `pv audit ingest` rejects an artifact, spawn a fresh reader of the same type with the same pack, the same draft and the same output path, adding one line to its prompt: `An earlier artifact for this draft was rejected by pv audit ingest with this text:` followed by the rejection text verbatim. Ingest its artifact once more. Each instrument gets that one retry, so a second rejection means the instrument failed to run and you report it to the author that way with the rejection text.
 
 ### P6. External reader
 
-Only when `external.enabled` is true, run this and report the status word it prints (ok, inconclusive or unavailable) exactly as printed.
+Only when `external.enabled` is true, run this. Its last line is the status word (ok, inconclusive or unavailable), which you report exactly as printed.
 
 ```
 pv external run --piece <slug> --draft <draft>

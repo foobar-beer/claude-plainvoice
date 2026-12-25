@@ -8,8 +8,6 @@ disable-model-invocation: true
 
 You measure how well the instruments catch what the author rejects on lines they were never tuned on, then show the numbers as they come out.
 
-Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`.
-
 ## 1. Instrument eval
 
 ```
@@ -20,36 +18,30 @@ Show the whole output verbatim in a fenced block.
 
 ## 2. Reader test
 
-The blind document mixes held-out flagged lines and held-out machine sides of pairs among the author's own corpus sentences. A key file records which line is which and stays outside the project, where the reader cannot come across it. Make a work directory for the key and keep the path it prints, which is `WORK` below.
+The blind document mixes held-out flagged lines and held-out machine sides of pairs among the author's own corpus sentences. A key file records which line is which. Make two temporary directories, one for the document and the pack (`WORK`) and one for the key alone (`KEYDIR`), so the reader is handed no path that leads to the key. Nothing of the test goes into the project.
 
 ```
 mktemp -d -t plainvoice-eval.XXXXXX
+mktemp -d -t plainvoice-key.XXXXXX
+pv eval reader-doc --out WORK/reader-doc.md --key KEYDIR/reader-key.json
+pv pack reader --draft WORK/reader-doc.md --for voice --exclude-split heldout > WORK/pack-voice.md
 ```
 
-Then build the document and a piece for it, since a reader pack is built per piece.
+The `--exclude-split heldout` flag keeps every held-out item out of the pack, so the reader meets the planted lines only in the document.
+
+Run `pv dials show --json` and pass `models.voice_reader` as the `model` parameter when it names `sonnet`, `opus`, `haiku` or `fable`. Spawn the voice reader with the Agent tool as `subagent_type` `plainvoice:voice-reader` with this prompt, the actual paths written in.
 
 ```
-mkdir -p <project>/.plainvoice/eval
-pv eval reader-doc --out <project>/.plainvoice/eval/reader-doc.md --key WORK/reader-key.json
-pv piece new eval-reader --draft .plainvoice/eval/reader-doc.md
-pv pack reader --piece eval-reader --draft <project>/.plainvoice/eval/reader-doc.md --exclude-split heldout > WORK/reader-pack.md
-```
-
-When `pv piece list` already shows `eval-reader`, skip `pv piece new`. The `--exclude-split heldout` flag keeps every held-out item out of the pack, so the reader meets the planted lines only in the document.
-
-Spawn the voice reader with the Agent tool, `subagent_type` `plainvoice:voice-reader`, with this prompt and the actual paths written in. Pass `models.voice_reader` from the voice's `dials.json` as the `model` parameter when it names `sonnet`, `opus`, `haiku` or `fable`.
-
-```
-Reader pack: WORK/reader-pack.md. Draft: <project>/.plainvoice/eval/reader-doc.md. Write your artifact to WORK/eval-voice.json.
+Pack: WORK/pack-voice.md. Draft: WORK/reader-doc.md. Write your artifact to WORK/eval-voice.json.
 ```
 
 Give it nothing else from this conversation. It runs in the background, so wait for its completion notification before you score the artifact.
 
 ```
-pv eval score-reader --key WORK/reader-key.json --artifact WORK/eval-voice.json
+pv eval score-reader --key KEYDIR/reader-key.json --artifact WORK/eval-voice.json
 ```
 
-Show the whole output verbatim in a fenced block. The artifact is not ingested, since the blind document is no draft.
+Show the whole output verbatim in a fenced block. The artifact stays out of `pv audit ingest`, since the blind document belongs to no piece.
 
 ## 3. What the numbers support
 

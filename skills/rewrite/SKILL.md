@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 You run the repair loop on one draft. The writer repairs, fresh readers audit the result and the gate counts what is left. No step of the loop judges the voice, since that judgment belongs to the author when they read the result.
 
-The argument is `$ARGUMENTS`, which is a draft path or a piece slug. Throughout, `<project>` is `${CLAUDE_PROJECT_DIR}`. Resolve the slug and the draft path with `pv piece list`, or with `pv piece find <path>` when you were given a path. A draft that no piece owns has no brief to repair against, so send the author to `/plainvoice:audit <path>` first and stop.
+The argument is `$ARGUMENTS`, which is a draft path or a piece slug. Resolve the slug and the draft path with `pv piece list`, or with `pv piece find <path>` when you were given a path. A draft that no piece owns has no brief to repair against, so send the author to `/plainvoice:audit <path>` first and stop.
 
 ## 1. Make sure the audit is current
 
@@ -17,41 +17,53 @@ The argument is `$ARGUMENTS`, which is a draft path or a piece slug. Throughout,
 pv audit status --draft <draft>
 ```
 
-When any of the voice, facts, requirements or coldread artifacts is missing for the current draft sha, the audit is stale. Read `${CLAUDE_PLUGIN_ROOT}/skills/audit/SKILL.md` and follow its Procedure section from P1 to P7 with this `<slug>`, `<draft>` and `<project>`. When the audit is current, follow only its step P1, which gives you the `WORK` directory and the dials the loop needs.
+It prints one line per instrument with its name, whether its artifact is present or missing for the current draft sha and its open block and warn counts. When any of voice, facts, requirements or coldread is missing, the audit is stale, so read `${CLAUDE_PLUGIN_ROOT}/skills/audit/SKILL.md` and follow its Procedure section from P1 to P7 with this `<slug>` and `<draft>`. When the audit is current, follow only its step P1, which gives you the `WORK` directory and the dials the loop needs.
 
 ## Loop
 
-The write skill reads this file and follows this section too. It takes `<slug>`, `<draft>`, `<project>` and the `WORK` directory from the audit Procedure. Run at most three rounds, numbering them N = 1, 2, 3.
+The write skill reads this file and follows this section too. It takes `<slug>`, `<draft>` and the `WORK` directory from the audit Procedure. Run at most three rounds, numbering them N = 1, 2, 3.
+
+### L0. Count before the first round
+
+```
+pv findings --draft <draft> --open --json > WORK/findings-1.json
+```
+
+Count the findings in it and note the number as the count before round 1. When it is zero, the loop has nothing to repair, so go straight to the report.
 
 ### L1. Hand the open findings to the writer
 
 ```
-pv findings --draft <draft> --open --json > WORK/findings-N.json
 pv pack writer --piece <slug> > WORK/writer-pack.md
 ```
 
-Note how many findings are open. Spawn the writer with the Agent tool as `subagent_type` `plainvoice:writer` with this prompt, the actual paths written in.
+Spawn a fresh writer with the Agent tool as `subagent_type` `plainvoice:writer` with this prompt, the actual paths written in.
 
 ```
 Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/findings-N.json.
 ```
 
-When `models.writer` in the voice's `dials.json` names `sonnet`, `opus`, `haiku` or `fable`, pass it as the `model` parameter. The writer repairs in place paragraph by paragraph, re-reading each changed paragraph whole. Wait for it to return and keep what it returns for your report.
+When `models.writer` in the `pv dials show --json` output names `sonnet`, `opus`, `haiku` or `fable`, pass it as the `model` parameter. The writer repairs in place paragraph by paragraph, re-reading each changed paragraph whole. Wait for it to return and keep what it returns for your report.
 
 ### L2. Audit the new text
 
 Every repair can break the sentences around it, so all instruments run again. Read `${CLAUDE_PLUGIN_ROOT}/skills/audit/SKILL.md` and follow its Procedure section from P2 to P7 with the same `WORK` directory, overwriting the artifacts of the round before.
 
-### L3. Decide whether to go on
+### L3. Count after the round
 
-Stop the loop when `pv gate --draft <draft>` exits 0. Stop it also when the round fixed nothing, which means the number of open findings in `pv findings --draft <draft> --open` did not go down from the count you noted in L1. Otherwise start the next round, up to three.
+```
+pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json
+```
+
+Count the findings and note the number as the count after round N. Stop the loop when it is zero. Stop it also when it did not go down from the count before the round, since another round would repeat the same work. Otherwise start the next round with that file, up to three rounds.
 
 ## 2. Report
 
 Report in this order and add no verdict of your own.
 
-1. The draft path and how many rounds ran, with the open finding count before and after each round.
+1. The draft path, how many rounds ran and the open finding count before round 1 and after each round.
 2. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`.
-3. When findings remain after the last round, say plainly that the loop ended with findings open and show `pv findings --draft <draft> --open` verbatim.
+3. When findings remain, say plainly that the loop ended with findings open and show `pv findings --draft <draft> --open` verbatim.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
-5. Then ask the author to read the piece themselves from top to bottom and to tell you any line that reads wrong to them. Each one goes straight to the teach skill.
+5. For each FAIL line in that output, one line naming it as a condition this loop cannot repair and what it needs, such as an asset file the author still has to capture, a brief the author still has to approve, a fact that still needs a source, an external status the author may waive or findings the author has to direct after three rounds.
+6. Then ask the author to read the piece themselves from top to bottom and to tell you any line that reads wrong to them. Each one goes straight to the teach skill.

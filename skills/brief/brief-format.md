@@ -18,7 +18,7 @@ The brief lives at `<project>/.plainvoice/pieces/<slug>/brief.json`, beside the 
     "wants": "<what they want from the piece>",
     "acts_when": "<what would make them act>",
     "insulted_by": ["<what would insult them>"],
-    "not_for": "<who the piece is not for>"
+    "not_for": ["<who the piece is not for>"]
   },
   "goal": "<what the piece is for, in one sentence>",
   "call_to_action": "<what the reader is asked to do>",
