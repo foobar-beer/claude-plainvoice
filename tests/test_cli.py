@@ -33,8 +33,12 @@ class CheckCommand(Base):
         self.assertIsNotNone(m, line)
         self.assertEqual(m.group(1), "4")
         self.assertIn(m.group(2), draft.read_text(encoding="utf-8"))
-        self.assertIn("block", r.stdout.splitlines()[-5])
-        self.assertTrue(r.stdout.rstrip().endswith("voice none (shipped defaults only)"))
+        tail = r.stdout.rstrip().splitlines()[-5:]
+        self.assertEqual(tail[0], "voice none (shipped defaults only)")
+        self.assertRegex(tail[1], r"^\d+ block$")
+        self.assertRegex(tail[2], r"^\d+ warn$")
+        self.assertRegex(tail[3], r"^\d+ candidate$")
+        self.assertRegex(tail[4], r"^\d+ units read$")
 
     def test_clean_draft_passes(self):
         r = self.pv("check", FIXTURES / "clean_draft.md")
@@ -180,7 +184,7 @@ class EndToEnd(Base):
     def test_init_project(self):
         proj = self.dir / "proj"
         (proj / ".git").mkdir(parents=True)
-        env = {"XDG_CONFIG_HOME": str(self.dir / "xdg")}
+        env = {"XDG_CONFIG_HOME": str(self.dir / "xdg"), "PLAINVOICE_HOME": None}
         r = run_pv("voice", "init", "--project", "--name", "Proj", env=env, cwd=proj)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((proj / ".plainvoice" / "voice" / "voice.json").exists())

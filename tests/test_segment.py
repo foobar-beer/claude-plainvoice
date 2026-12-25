@@ -146,12 +146,13 @@ class Blocks(unittest.TestCase):
 
     def test_tables(self):
         src = "| Name | Use |\n|------|:---:|\n| pv | checks. It is fast. |\n| x \\| y | z |"
-        self.assertEqual(kinds(src), [("table-row", "Name | Use"), ("table-row", "pv | checks."),
-                                      ("table-row", "It is fast."), ("table-row", "x \\| y | z")])
+        self.assertEqual(kinds(src), [("table-cell", "Name"), ("table-cell", "Use"), ("table-cell", "pv"),
+                                      ("table-cell", "checks."), ("table-cell", "It is fast."),
+                                      ("table-cell", "x \\| y"), ("table-cell", "z")])
 
     def test_table_without_leading_pipe(self):
         src = "Name | Use\n--- | ---\npv | checks"
-        self.assertEqual(texts(src, "table-row"), ["Name | Use", "pv | checks"])
+        self.assertEqual(texts(src, "table-cell"), ["Name", "Use", "pv", "checks"])
 
     def test_blockquote(self):
         src = "> Quoted one. Quoted two\n> still quoted.\n\nOurs."

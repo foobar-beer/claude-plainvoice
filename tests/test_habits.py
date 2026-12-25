@@ -100,6 +100,14 @@ class LexiconHabits(Voice):
         res = check_with_voice(self.DRAFT, self.store)
         self.assertEqual(severities(res, "L-SIGNPOST"), ["warn"])
 
+    def test_an_author_block_dial_is_never_lowered(self):
+        self.add("boiler.md", self.CORPUS)
+        self.store.dial_set("lexicon.machine_words", "block")
+        self.store.dial_set("lexicon.signposts", "block")
+        res = check_with_voice(self.DRAFT, self.store)
+        self.assertEqual(set(severities(res, "L-MACHINE")), {"block"})
+        self.assertEqual(severities(res, "L-SIGNPOST"), ["block"])
+
     def test_habits_false_turns_it_off(self):
         self.add("boiler.md", self.CORPUS)
         res = check_with_voice(self.DRAFT, self.store, habits=False)
@@ -148,9 +156,14 @@ SO_PARA = ("So we drove to the coast early that morning. The road was empty, so 
 
 
 class GenericCodeRate(Voice):
-    def test_a_warn_code_the_corpus_shows_drops_to_candidate_on_a_small_corpus(self):
+    def test_on_a_small_corpus_other_warns_stay_warns(self):
         self.assertEqual(severities(check_text(SO_PARA), "R-SOCHAIN"), ["warn"])
         self.add("coast.md", SO_PARA + "\n")
+        res = check_with_voice(SO_PARA, self.store)
+        self.assertEqual(severities(res, "R-SOCHAIN"), ["warn"])
+
+    def test_on_a_large_corpus_a_habit_drops_to_candidate(self):
+        self.add("plain.md", plain_paragraphs(30) + "\n\n" + SO_PARA + "\n")
         res = check_with_voice(SO_PARA, self.store)
         self.assertEqual(severities(res, "R-SOCHAIN"), ["candidate"])
         self.assertIn("the author's corpus has this 1 time", res.findings[[f["code"] for f in res.findings]

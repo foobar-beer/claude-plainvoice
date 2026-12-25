@@ -5,14 +5,17 @@ Each command group is a function that adds its subparsers. Later modules
 register_cli(subparsers) and appearing in EXTENSIONS, so this file does not
 need rewriting to grow.
 
-Exit codes: 0 success, 1 a check found a block finding or a store is invalid,
-2 a usage or runtime error.
+Exit codes: 0 success, 1 a check found a block finding (or voice validate
+found the store invalid), 2 a usage or runtime error. Every expected failure
+is caught at this boundary and reported in one line; set PV_DEBUG=1 for the
+traceback of an unexpected one.
 """
 
 import argparse
 import hashlib
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -39,12 +42,8 @@ def err(text):
 
 
 def _read(path):
-    try:
-        return Path(path).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise PvError("no such file %s" % path)
-    except UnicodeDecodeError:
-        raise PvError("%s is not UTF-8 text" % path)
+    """A text file as UTF-8, line endings kept, BOM dropped."""
+    return C.read_draft(path)[0]
 
 
 def store_for(args, must_exist=True):
@@ -58,16 +57,28 @@ def store_for(args, must_exist=True):
     return s
 
 
+def _require_valid(s):
+    errors, _ = s.validate()
+    if errors:
+        more = " and %d more" % (len(errors) - 1) if len(errors) > 1 else ""
+        raise PvError("the voice at %s is invalid (%s%s); run pv voice validate" % (s.path, errors[0], more))
+    return s
+
+
 def check_store(args):
-    """The store a check should use, or None for shipped defaults, with a note for the reader."""
+    """The store a check should use, or None for shipped defaults, with a note for the reader.
+
+    A store that resolves but does not validate stops the check, because its
+    rules and dials cannot be trusted.
+    """
     if getattr(args, "no_voice", False):
         return None, "voice none (shipped defaults only)"
     if getattr(args, "voice", None):
-        return store_for(args), "voice %s" % args.voice
+        return _require_valid(store_for(args)), "voice %s" % args.voice
     path = resolve_path()
     s = Store(path)
     if s.is_v2():
-        return s, "voice %s" % path
+        return _require_valid(s), "voice %s" % path
     if s.exists():
         return None, "voice none (ignored %s, not a plainvoice 2 voice; shipped defaults only)" % path
     return None, "voice none (shipped defaults only)"
@@ -524,18 +535,22 @@ def cmd_check(args):
         out("")
     if not args.draft:
         raise PvError("pv check needs a draft path")
-    text = _read(args.draft)
-    store, note = check_store(args)
     only = [o for o in (args.only or "").split(",") if o.strip()] or None
+    bad = C.unknown_codes(only)
+    if bad:
+        raise PvError("unknown code %s for --only; pv check --explain lists them" % ", ".join(bad))
     lines = _lines(args.lines) if args.lines else None
-    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft)
+    text, sha = C.read_draft(args.draft)
+    store, note = check_store(args)
+    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha)
+    for w in res.doc.warnings:
+        err("pv: warning: %s" % w)
     if args.json:
         payload = res.to_json()
         payload["voice"] = str(store.path) if store else None
         out(C.dumps(payload))
     else:
-        out(res.render())
-        out(note)
+        out(res.render(voice_note=note))
     return res.exit_code
 
 
@@ -576,8 +591,12 @@ def cmd_reader_doc(args):
     from .voice import atomic_write
     atomic_write(args.out, doc)
     atomic_write(args.key, evalx.dumps(key) + "\n")
-    out("wrote %s (%d planted, %d corpus sentences) and key %s" % (args.out, key["planted"], key["corpus"],
-                                                                   args.key))
+    sh = key.get("shape") or {}
+    out("wrote %s (%d planted, %d corpus passages) and key %s" % (args.out, key["planted"], key["corpus"],
+                                                                  args.key))
+    out("mean words planted %s, corpus %s; mean sentences planted %s, corpus %s"
+        % (sh.get("planted_mean_words"), sh.get("corpus_mean_words"), sh.get("planted_mean_sentences"),
+           sh.get("corpus_mean_sentences")))
     return 0
 
 
@@ -633,6 +652,24 @@ def main(argv=None):
         except OSError:
             pass
         return 0
+    except PermissionError as e:
+        where = e.filename or ""
+        if where and Path(where).name.startswith(".") and where.endswith(".tmp"):
+            where = str(Path(where).parent)  # the temp file of an atomic write; name its directory
+        err("pv: permission denied%s" % (" for %s" % where if where else ""))
+        return 2
+    except OSError as e:
+        err("pv: %s%s" % (e.strerror or e, " (%s)" % e.filename if e.filename else ""))
+        return 2
+    except ValueError as e:
+        # JSON that does not parse, a regex that does not compile, a value out of range.
+        err("pv: %s" % str(e).splitlines()[0] if str(e) else "pv: invalid value")
+        return 2
+    except Exception as e:  # noqa: BLE001, the boundary must never exit 1 by accident
+        if os.environ.get("PV_DEBUG"):
+            raise
+        err("pv: internal error %s (%s); set PV_DEBUG=1 for the traceback" % (type(e).__name__, e))
+        return 2
 
 
 if __name__ == "__main__":

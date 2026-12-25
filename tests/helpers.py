@@ -1,7 +1,9 @@
 """Shared test helpers."""
 
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,8 +13,22 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 PV = ROOT / "bin" / "pv"
 sys.path.insert(0, str(ROOT / "lib"))
-# Derived caches go to a throwaway directory, never the real user cache.
-os.environ["PLAINVOICE_CACHE"] = tempfile.mkdtemp(prefix="pv-test-cache-")
+
+# The suite is hermetic. Every location plainvoice could resolve points into one
+# throwaway directory that is removed when the run ends, so no test reads or
+# writes a real voice, cache, config or home.
+SANDBOX = Path(tempfile.mkdtemp(prefix="pv-test-"))
+atexit.register(shutil.rmtree, str(SANDBOX), True)
+HERMETIC_ENV = {
+    "PLAINVOICE_HOME": str(SANDBOX / "voice"),
+    "PLAINVOICE_CACHE": str(SANDBOX / "cache"),
+    "XDG_CONFIG_HOME": str(SANDBOX / "config"),
+    "XDG_CACHE_HOME": str(SANDBOX / "xdg-cache"),
+    "HOME": str(SANDBOX / "home"),
+}
+(SANDBOX / "home").mkdir()
+os.environ.pop("CLAUDE_PROJECT_DIR", None)
+os.environ.update(HERMETIC_ENV)
 
 L = "We moved the parser into its own module last spring because the old layout kept breaking the release build."
 L2 = "The new layout puts every format behind one small interface, which made the tests far easier to read and run."
@@ -29,8 +45,14 @@ def load_cases():
 
 
 def run_pv(*args, env=None, cwd=None, input=None):
+    """Run bin/pv with the hermetic environment plus the overrides in env (None removes a key)."""
     e = dict(os.environ)
     e.pop("CLAUDE_PROJECT_DIR", None)
-    e.update(env or {})
+    e.update(HERMETIC_ENV)
+    for k, v in (env or {}).items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
     return subprocess.run([sys.executable, str(PV)] + [str(a) for a in args], capture_output=True, text=True,
                           env=e, cwd=cwd, input=input, timeout=120)

@@ -35,6 +35,10 @@ class PvError(Exception):
     """A user-facing error. The CLI prints it and exits 2."""
 
 
+class StoreJSONError(PvError, ValueError):
+    """A store file that does not parse. Its message names the file."""
+
+
 def now():
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -82,6 +86,12 @@ def atomic_write(path, data):
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def read_utf8(path):
+    """A text file as UTF-8 with its line endings kept and a leading BOM dropped."""
+    text = Path(path).read_bytes().decode("utf-8")
+    return text[1:] if text.startswith("\ufeff") else text
 
 
 def _json_bytes(obj):
@@ -229,7 +239,7 @@ def compute_capture(store, text, draft_path=None, at=None, mode=None):
     if draft_path:
         p = Path(draft_path)
         if p.is_file():
-            hits, span = context_findings(p.read_text(encoding="utf-8"), text, store)
+            hits, span = context_findings(read_utf8(p), text, store)
             if hits is not None:
                 used = "draft"
             else:
@@ -239,9 +249,13 @@ def compute_capture(store, text, draft_path=None, at=None, mode=None):
     if hits is None:
         hits = isolated_findings(text, store)
     seen, caught = audit_capture(store, draft_path, span)
-    return {"at": at or now(), "check_caught": bool(hits),
-            "check_codes": sorted({f["code"] for f in hits}),
-            "audit_seen": seen, "audit_caught": caught, "mode": used}
+    cap = {"at": at or now(), "check_caught": bool(hits),
+           "check_codes": sorted({f["code"] for f in hits}),
+           "audit_seen": seen, "audit_caught": caught, "mode": used}
+    if mode == "import":
+        # Computed when old material was imported, not when the author flagged it.
+        cap["retrospective"] = True
+    return cap
 
 
 class Store:
@@ -296,7 +310,10 @@ class Store:
         if not Path(path).exists():
             return default
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            try:
+                return json.load(fh)
+            except ValueError as e:
+                raise StoreJSONError("%s is not valid JSON: %s" % (Path(path).name, e))
 
     @staticmethod
     def _jsonl(path):
@@ -306,7 +323,10 @@ class Store:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
-                    out.append(json.loads(line))
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError as e:
+                        raise StoreJSONError("%s is not valid JSON: %s" % (Path(path).name, e))
         return out
 
     def voice(self):
@@ -354,7 +374,7 @@ class Store:
         for e in self.eligible_corpus():
             p = self.corpus_dir / e["file"]
             if p.is_file():
-                out.append((e, p.read_text(encoding="utf-8")))
+                out.append((e, read_utf8(p)))
         return out
 
     def corpus_sha(self):
@@ -376,7 +396,7 @@ class Store:
         try:
             v = self.voice()
         except ValueError as e:
-            return ["voice.json is not valid JSON: %s" % e], []
+            return [str(e) if isinstance(e, StoreJSONError) else "voice.json is not valid JSON: %s" % e], []
         if not isinstance(v, dict):
             return ["voice.json must be an object"], []
         if v.get("schema") != SCHEMA_VOICE:
@@ -400,7 +420,7 @@ class Store:
             rules = self.rules()
         except ValueError as e:
             rules = []
-            E("rules.json is not valid JSON: %s" % e)
+            E(str(e) if isinstance(e, StoreJSONError) else "rules.json is not valid JSON: %s" % e)
         if not isinstance(rules, list):
             E("rules.json must be a list")
             rules = []
@@ -414,7 +434,7 @@ class Store:
             idx = self.index()
         except ValueError as e:
             idx = []
-            E("corpus/index.json is not valid JSON: %s" % e)
+            E(str(e) if isinstance(e, StoreJSONError) else "corpus/index.json is not valid JSON: %s" % e)
         if not isinstance(idx, list):
             E("corpus/index.json must be a list")
             idx = []
@@ -433,6 +453,12 @@ class Store:
             files.add(f)
             if not (self.corpus_dir / f).is_file():
                 E(where + " file %s is missing from corpus/" % f)
+            elif "sha256" in e:
+                if not isinstance(e["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", e["sha256"]):
+                    E(where + " sha256 must be 64 lowercase hex characters")
+                elif hashlib.sha256((self.corpus_dir / f).read_bytes()).hexdigest() != e["sha256"]:
+                    W("corpus/%s was edited in place since it was added (sha256 differs); the author "
+                      "confirmed the old text, so add the new text again with pv corpus add" % f)
             if e.get("provenance") not in PROVENANCES:
                 E(where + " provenance must be one of %s" % ", ".join(PROVENANCES))
             if not isinstance(e.get("register"), str):
@@ -476,13 +502,20 @@ class Store:
             draw = self._json(self.dials_file, {"schema": SCHEMA_DIALS})
         except ValueError as e:
             draw = {}
-            E("dials.json is not valid JSON: %s" % e)
+            E(str(e) if isinstance(e, StoreJSONError) else "dials.json is not valid JSON: %s" % e)
         if not isinstance(draw, dict):
             E("dials.json must be an object")
         else:
             if draw.get("schema") != SCHEMA_DIALS:
                 E("dials.json schema must be %s" % SCHEMA_DIALS)
-            e2, w2 = validate_dials(self.dials(), draw)
+            from .check import deep_merge, default_dials
+            defaults = default_dials()
+            bad = [k for k, v in draw.items() if k != "schema" and isinstance(defaults.get(k), dict)
+                   and not isinstance(v, dict)]
+            for k in bad:
+                E("dials.json section %s must be an object, not %s" % (k, json.dumps(draw[k])))
+            good = {k: v for k, v in draw.items() if k not in bad and k != "schema"}
+            e2, w2 = validate_dials(deep_merge(defaults, good), draw)
             errors.extend(e2)
             warnings.extend(w2)
 
@@ -495,7 +528,7 @@ class Store:
                 elif m["corpus_sha"] != self.corpus_sha():
                     W("metrics.json is stale; run pv voice metrics")
             except ValueError as e:
-                E("metrics.json is not valid JSON: %s" % e)
+                E(str(e) if isinstance(e, StoreJSONError) else "metrics.json is not valid JSON: %s" % e)
         return errors, warnings
 
     # Mutation
@@ -549,7 +582,7 @@ class Store:
             cand = "%s-%d%s" % (stem, k, suffix)
             k += 1
         entry = {"file": cand, "provenance": provenance, "register": register, "date": date or today(),
-                 "confirmed": bool(confirmed), "note": note or ""}
+                 "confirmed": bool(confirmed), "note": note or "", "sha256": hashlib.sha256(data).hexdigest()}
 
         def run(t):
             t.write(self.corpus_dir / cand, data)
@@ -861,8 +894,8 @@ class Store:
                     if not o.is_file():
                         report["warnings"].append("pairs/%s has no own side, skipped" % m.name)
                         continue
-                    machine = m.read_text(encoding="utf-8")
-                    own_text = o.read_text(encoding="utf-8")
+                    machine = read_utf8(m)
+                    own_text = read_utf8(o)
                     source = "import:pairs/%s" % name
                     if (source, machine) in existing:
                         report["skipped"] += 1

@@ -491,7 +491,7 @@ def d_colon_dash(ctx):
             if label.lower() in KEY_LABELS:
                 continue
             nlabel = len(label.split())
-            if u.kind in ("list-item", "table-row") and nlabel <= 3 and not RE_DET_START.match(label):
+            if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not RE_DET_START.match(label):
                 continue
             if RE_LIST_TAIL.search(before) or _looks_like_list(rest):
                 continue

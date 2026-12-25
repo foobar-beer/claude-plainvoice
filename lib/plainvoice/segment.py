@@ -21,15 +21,28 @@ CODE_CH = "\ue000"
 URL_CH = "\ue001"
 PLACEHOLDERS = CODE_CH + URL_CH
 
-UNIT_KINDS = ("heading", "sentence", "list-item", "table-row", "caption",
+UNIT_KINDS = ("heading", "sentence", "list-item", "table-cell", "caption",
               "blockquote", "code-lead-in")
 PROSE_BLOCKS = ("paragraph", "heading", "list-item", "table", "blockquote", "caption")
 
 ABBREV = {
     "e.g", "i.e", "vs", "cf", "mr", "mrs", "ms", "dr", "prof", "st", "approx", "fig",
     "figs", "eq", "eqs", "ref", "refs", "vol", "vols", "ch", "sec", "pp", "jr", "sr",
-    "esp", "resp", "incl", "ca", "viz", "al", "dept", "lt", "sgt", "gen", "rev", "op",
+    "esp", "resp", "incl", "ca", "viz", "al", "dept", "lt", "sgt", "gen", "rev", "op", "mt", "ft",
 }
+# Times end a sentence when a capital follows: "We met at 9 a.m. The build was green."
+TIME_ABBREV = {"a.m", "p.m"}
+# Lowercase names that can open a sentence: "We use it daily. npm handles the rest."
+LOWER_STARTS = {"npm", "pnpm", "iOS", "iPadOS", "macOS", "watchOS", "tvOS", "visionOS", "iPhone", "iPad",
+                "eBay", "git", "jq", "yarn", "kubectl", "pip", "cargo", "nginx", "systemd", "zsh", "vim"}
+# HTML blocks whose content is skipped up to the next blank line (CommonMark type 6),
+# and the raw ones skipped up to their closing tag (type 1).
+HTML_BLOCK_TAGS = {"address", "article", "aside", "blockquote", "body", "center", "details", "dialog", "dd",
+                   "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+                   "h4", "h5", "h6", "header", "hr", "html", "iframe", "legend", "li", "main", "menu", "nav",
+                   "ol", "p", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"}
+HTML_RAW_TAGS = {"pre", "script", "style", "textarea"}
+RE_HTML_BLOCK_OPEN = re.compile(r"^ {0,3}</?([A-Za-z][\w-]*)(?=[\s/>]|$)")
 # These only abbreviate when a number follows, as in "No. 5" or "p. 12".
 ABBREV_BEFORE_DIGIT = {"no", "nos", "nr", "p", "art", "para", "ex", "v", "ver"}
 
@@ -127,6 +140,7 @@ class Doc:
         self.comments = []      # (start, end) of HTML comments
         self.url_spans = []     # (start, end) of masked URLs
         self.front_matter = None
+        self.warnings = []      # problems the reader should hear about, such as an unclosed fence
 
     def line_of(self, offset):
         return bisect.bisect_right(self.line_starts, offset)
@@ -236,6 +250,8 @@ def _guarded(region, punct_idx, next_idx):
         return False
     t = tok.group(1).lstrip("(\"'[")
     tl = t.lower()
+    if tl in TIME_ABBREV:
+        return not region[next_idx:next_idx + 1].isupper()
     if tl in ABBREV:
         return True
     if tl in ABBREV_BEFORE_DIGIT and region[next_idx].isdigit():
@@ -254,21 +270,40 @@ def _guarded(region, punct_idx, next_idx):
     return False
 
 
-def _sentence_spans(masked, struct, a, b):
-    """Split masked[a:b] into sentence spans, returned as absolute offsets."""
+def _bracket_pairs(s):
+    pairs = []
+    stack = []
+    for i, c in enumerate(s):
+        if c == "[":
+            stack.append(i)
+        elif c == "]" and stack:
+            pairs.append((stack.pop(), i))
+    return pairs
+
+
+def _sentence_spans(masked, struct, a, b, lower_starts=None):
+    """Split masked[a:b] into sentence spans, returned as absolute offsets.
+
+    lower_starts holds the words that may open a sentence in lowercase (npm,
+    iOS and names the draft writes as code spans).
+    """
     region = masked[a:b]
     parens = _paren_pairs(region)
     quotes = _quote_spans(region)
+    brackets = _bracket_pairs(region)
+    starts = LOWER_STARTS if lower_starts is None else lower_starts
     cuts = []
     for m in RE_BOUND.finditer(region):
         nxt = m.end()
         if nxt >= len(region):
             continue
         ch = region[nxt]
-        if not (ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS):
+        word = re.match(r"[\w.+-]+", region[nxt:])
+        lower_ok = bool(word) and word.group(0).rstrip(".") in starts
+        if not (ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS or lower_ok):
             continue
         p = m.end(2)
-        if _inside(p, parens) or _inside(p, quotes):
+        if _inside(p, parens) or _inside(p, quotes) or _inside(p, brackets):
             continue
         if m.group(1) == "." and _guarded(region, m.start(1), nxt):
             continue
@@ -320,6 +355,7 @@ def segment(source):
 
     # Fenced code.
     fence = None
+    fence_line = None
     for i in range(n):
         if doc.front_matter and lines[i][1] <= doc.front_matter[1]:
             continue
@@ -336,6 +372,13 @@ def segment(source):
                              + str(len(fence)) + r",})[ \t]*$", text)
             if close:
                 fence = None
+                fence_line = None
+            continue
+        if fence is not None:
+            fence_line = i + 1
+    if fence is not None:
+        doc.warnings.append("unclosed code fence opened on line %d; everything after it is read as code"
+                            % fence_line)
     for i in range(n):
         if is_code[i]:
             _blank(struct, lines[i][0], lines[i][1])
@@ -353,6 +396,7 @@ def segment(source):
     prev_blank = True
     list_indent = None
     in_indented = False
+    html_until = None   # "" skips to the next blank line, a tag name skips to its closing tag
 
     def close():
         nonlocal cur
@@ -391,6 +435,8 @@ def segment(source):
         if not text.strip():
             if cur is not None and cur.kind != "code":
                 close()
+            if html_until == "":
+                html_until = None
             prev_blank = True
             continue
         indent = len(text) - len(text.lstrip(" \t"))
@@ -414,6 +460,24 @@ def segment(source):
                 continue
             close()
 
+        if html_until is not None:
+            _blank(masked, ls, le)
+            _blank(struct, ls, le)
+            if html_until and re.search(r"</" + re.escape(html_until) + r"\s*>", text, re.I):
+                html_until = None
+            prev_blank = False
+            continue
+        hm = RE_HTML_BLOCK_OPEN.match(text) if cur is None or cur.kind != "paragraph" else None
+        if hm and (hm.group(1).lower() in HTML_BLOCK_TAGS or hm.group(1).lower() in HTML_RAW_TAGS):
+            tag = hm.group(1).lower()
+            skip_line(i, "html")
+            if tag in HTML_RAW_TAGS:
+                if not re.search(r"</" + tag + r"\s*>", text, re.I):
+                    html_until = tag
+            else:
+                html_until = ""
+            prev_blank = False
+            continue
         if RE_HTML_LINE.match(text):
             skip_line(i, "html")
             prev_blank = False
@@ -536,7 +600,12 @@ def segment(source):
         elif b.kind != "break":
             prev_prose = None
 
-    # Units.
+    # Units. Words the draft writes as code spans may open a sentence in lowercase.
+    lower = set(LOWER_STARTS)
+    for m in RE_CODE_SPAN.finditer(source):
+        w = m.group(2).strip()
+        if re.fullmatch(r"[\w.+-]+", w):
+            lower.add(w)
     para = 0
     units = []
     for bi, b in enumerate(blocks):
@@ -551,9 +620,10 @@ def segment(source):
             if e > s and count_words(doc.masked[s:e]):
                 spans = [(s, e)]
         elif b.kind == "table":
-            kind = "table-row"
+            kind = "table-cell"
             for _, cs, ce in b.lines:
-                spans.extend(_sentence_spans(doc.masked, doc.struct, cs, ce))
+                for c0, c1 in _table_cells(doc.masked, doc.struct, cs, ce):
+                    spans.extend(_sentence_spans(doc.masked, doc.struct, c0, c1, lower))
         elif b.kind == "caption":
             kind = "caption"
             if b.alt:
@@ -563,7 +633,7 @@ def segment(source):
         else:
             kind = {"paragraph": "sentence", "list-item": "list-item",
                     "blockquote": "blockquote"}[b.kind]
-            spans = _sentence_spans(doc.masked, doc.struct, b.start, b.end)
+            spans = _sentence_spans(doc.masked, doc.struct, b.start, b.end, lower)
         for s, e in spans:
             u = Unit(n=len(units) + 1, kind=kind, line=doc.line_of(s),
                      end_line=doc.line_of(max(s, e - 1)), para=para,
@@ -584,6 +654,23 @@ def segment(source):
     doc.blocks = blocks
     doc.units = units
     return doc
+
+
+def _table_cells(masked, struct, cs, ce):
+    """Cell spans of one table row, split on pipes outside code spans that are not escaped."""
+    cells = []
+    start = cs
+    for k in range(cs, ce + 1):
+        if k == ce or (masked[k] == "|" and (k == 0 or struct[k - 1] != "\\")):
+            a, b = start, k
+            while a < b and masked[a] in " \t":
+                a += 1
+            while b > a and masked[b - 1] in " \t":
+                b -= 1
+            if b > a:
+                cells.append((a, b))
+            start = k + 1
+    return cells
 
 
 def _table_row(i, lines, masked, struct):

@@ -83,12 +83,41 @@ def display_excerpt(excerpt):
     return ex, cut
 
 
+def read_draft(path):
+    """Read a draft as UTF-8 with its line endings kept and a leading BOM dropped.
+
+    Returns (text, sha256 of the file bytes). Keeping CRLF means every excerpt
+    is a literal substring of the file. The hash is the file's own.
+    """
+    from pathlib import Path
+    from .voice import PvError
+    p = Path(path)
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        raise PvError("no such file %s" % path)
+    except IsADirectoryError:
+        raise PvError("%s is a directory, not a file" % path)
+    except PermissionError:
+        raise PvError("cannot read %s (permission denied)" % path)
+    except OSError as e:
+        raise PvError("cannot read %s (%s)" % (path, e.strerror or e))
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise PvError("%s is not UTF-8 text" % path)
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text, hashlib.sha256(raw).hexdigest()
+
+
 class CheckResult:
-    def __init__(self, doc, findings, path=None, hits=None):
+    def __init__(self, doc, findings, path=None, hits=None, source_sha=None):
         self.doc = doc
         self.findings = findings
         self.path = path
         self.hits = hits or []  # the Hit behind each finding, in the same order
+        self.source_sha = source_sha  # sha256 of the file bytes when the text came from a file
 
     def counts(self):
         c = {"block": 0, "warn": 0, "candidate": 0}
@@ -104,13 +133,15 @@ class CheckResult:
         return {
             "schema": "plainvoice.check.v1",
             "draft": self.path,
-            "draft_sha256": hashlib.sha256(self.doc.source.encode("utf-8")).hexdigest(),
+            "draft_sha256": self.source_sha or hashlib.sha256(self.doc.source.encode("utf-8")).hexdigest(),
+            "warnings": list(self.doc.warnings),
             "units": len(self.doc.units),
             "counts": self.counts(),
             "findings": self.findings,
         }
 
-    def render(self, explain=False):
+    def render(self, explain=False, voice_note=None):
+        """Findings first, then the voice line, then the counts, which always end the output."""
         lines = []
         for f in self.findings:
             ex, more = display_excerpt(f["excerpt"])
@@ -124,6 +155,8 @@ class CheckResult:
         c = self.counts()
         if lines:
             lines.append("")
+        if voice_note:
+            lines.append(voice_note)
         lines.append("%d block" % c["block"])
         lines.append("%d warn" % c["warn"])
         lines.append("%d candidate" % c["candidate"])
@@ -140,12 +173,15 @@ def apply_habits(hits, doc, ctx, habits_for=None):
     """Lower warn findings that are the author's own habit to candidate.
 
     A lexicon entry or signpost the corpus uses becomes a candidate that says
-    how often the author uses it. Any other warn code the corpus shows
-    becomes a candidate unless the corpus is large enough to judge (at least
-    HABIT_MIN_SENTENCES sentences) and the draft has it at least twice and
-    above 1.5 times the corpus rate. One instance of something the author
-    does is never above their rate. Floor codes, voice rules and codes bound
-    to a rule are left alone, since those are settings the author chose.
+    how often the author uses it, unless the author set lexicon.machine_words
+    or lexicon.signposts to block. Any other warn code is lowered only when
+    the corpus is large enough to judge (at least HABIT_MIN_SENTENCES
+    sentences), the corpus shows the code and the draft stays within its
+    rate. The draft is above the rate when it has the code at least twice
+    and above 1.5 times the corpus rate, so one instance never is. On a
+    smaller corpus every other warn stays a warn. Floor codes, voice rules
+    and codes bound to a rule are left alone, since those are settings the
+    author chose.
 
     habits_for, when given, maps a hit to the profile that judges it. The
     eval uses it to judge each corpus paragraph by the rest of the corpus.
@@ -167,6 +203,9 @@ def apply_habits(hits, doc, ctx, habits_for=None):
         if not prof or not prof.get("words"):
             continue
         if h.code in ("L-MACHINE", "L-SIGNPOST"):
+            dial = "machine_words" if h.code == "L-MACHINE" else "signposts"
+            if ctx.dial("lexicon", dial) == "block":
+                continue
             n = prof["phrases"].get(h.code, {}).get(h.key, 0) if h.key else 0
             if n:
                 h.message += "; the author uses this %d time%s in the corpus" % (n, "" if n == 1 else "s")
@@ -175,12 +214,11 @@ def apply_habits(hits, doc, ctx, habits_for=None):
         if h.severity != "warn":
             continue
         n = prof["codes"].get(h.code, 0)
-        if not n:
+        if not n or prof.get("sentences", 0) < detect.HABIT_MIN_SENTENCES:
             continue
         own = n * 1000.0 / prof["words"]
         mine = per_code[h.code] * 1000.0 / words
-        reliable = prof.get("sentences", 0) >= detect.HABIT_MIN_SENTENCES
-        if reliable and per_code[h.code] >= 2 and mine > 1.5 * own:
+        if per_code[h.code] >= 2 and mine > 1.5 * own:
             h.message += " (%.1f per 1000 words here against %.1f in the corpus)" % (mine, own)
             continue
         h.severity = "candidate"
@@ -189,8 +227,23 @@ def apply_habits(hits, doc, ctx, habits_for=None):
     return hits
 
 
+def unknown_codes(only):
+    """The entries of an --only list that name no detector code or prefix."""
+    bad = []
+    for o in only or []:
+        o = o.strip()
+        if not o:
+            continue
+        if o.endswith("*") or o.endswith("-"):
+            if not any(c.startswith(o.rstrip("*")) for c in detect.CODES):
+                bad.append(o)
+        elif o not in detect.CODES:
+            bad.append(o)
+    return bad
+
+
 def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
-               lexicon=None, habits=None, include_quotes=False, habits_for=None):
+               lexicon=None, habits=None, include_quotes=False, habits_for=None, source_sha=None):
     """Check text and return a CheckResult.
 
     dials are merged over the shipped defaults. rules default to the shipped
@@ -231,7 +284,7 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
             "start": h.start,
             "end": h.end,
         })
-    return CheckResult(doc, findings, path, kept)
+    return CheckResult(doc, findings, path, kept, source_sha)
 
 
 def check_with_voice(text, store=None, habits=True, **kw):
@@ -256,9 +309,9 @@ def explain(code=None):
         raise KeyError(code)
     out = "%s (%s)\n%s" % (s.code, s.family, s.explain)
     if not code.startswith("F-") and code not in HABIT_EXEMPT and code not in ("L-MACHINE", "L-SIGNPOST"):
-        out += ("\nWith a voice, a warn from this code drops to candidate when the author's confirmed "
-                "corpus shows it too, unless the corpus has at least %d sentences and the draft has it "
-                "at least twice and above 1.5 times the corpus rate." % detect.HABIT_MIN_SENTENCES)
+        out += ("\nWith a voice whose confirmed corpus has at least %d sentences, a warn from this code "
+                "drops to candidate when the corpus shows it too and the draft stays within 1.5 times "
+                "the corpus rate (one instance always does)." % detect.HABIT_MIN_SENTENCES)
     return out
 
 

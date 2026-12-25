@@ -43,7 +43,7 @@
   },
   "external": {
     "enabled": false,
-    "command": ["grok", "--single"],
+    "command": ["grok"],
     "include_corpus": false,
     "timeout_s": 600
   },

@@ -18,7 +18,7 @@ from .check import check_with_voice, display_excerpt
 from .detect import metric_sentences
 from .segment import normalize_ws, segment
 from .voice import (NO_LABEL, ISOLATION_ARTIFACTS, PvError, context_findings, isolated_findings, para_at,
-                    primary_label)
+                    primary_label, read_utf8)
 
 LOW_N = 30
 LOW_NOTE = ("Low confidence. There are fewer than %d items here, so one more item can move these rates by "
@@ -33,10 +33,18 @@ def _item_text(it):
     return it.get("machine") if it["_kind"] == "pair" else it.get("text")
 
 
-def prospective(items):
+def is_retrospective(cap):
+    """A capture computed at import time rather than when the author flagged the line."""
+    return bool(cap.get("retrospective")) or cap.get("mode") == "import"
+
+
+def prospective(items, retrospective=False):
+    """Capture rows by label, for true prospective captures or, with retrospective=True, import-time ones."""
     rows = {}
     for it in items:
         cap = it.get("capture") or {}
+        if is_retrospective(cap) != retrospective:
+            continue
         for key in ("(all)", primary_label(it)):
             r = rows.setdefault(key, {"n": 0, "caught": 0, "caught_beyond_short": 0, "audited": 0,
                                       "escaped": 0, "first": None, "last": None})
@@ -65,7 +73,7 @@ def _recall(items, store):
         ctx = None
         draft = it.get("draft")
         if draft and Path(draft).is_file():
-            hits, _ = context_findings(Path(draft).read_text(encoding="utf-8"), text, store, habits=habits)
+            hits, _ = context_findings(read_utf8(draft), text, store, habits=habits)
             if hits is not None:
                 ctx = bool(hits)
         detail.append({"id": it["id"], "label": primary_label(it), "caught": any_c, "caught_beyond_short": beyond,
@@ -98,6 +106,7 @@ def false_alarms(store):
     habit the calibration has to record.
     """
     blocks, warns, cands, words = [], [], 0, 0
+    raw_warns = raw_blocks = 0
     files = 0
     for e, text in store.corpus_texts():
         files += 1
@@ -110,6 +119,9 @@ def false_alarms(store):
                 seen[pid] = store.habit_profile(leave_para=(name, pid))
             return seen[pid]
         res = check_with_voice(text, store, habits=store.habit_profile(leave_out=e["file"]), habits_for=judge)
+        raw = check_with_voice(text, store, habits=False)
+        raw_warns += sum(1 for f in raw.findings if f["severity"] == "warn")
+        raw_blocks += sum(1 for f in raw.findings if f["severity"] == "block")
         words += res.doc.word_count()
         for f in res.findings:
             row = {"file": e["file"], "line": f["line"], "code": f["code"], "excerpt": f["excerpt"],
@@ -122,6 +134,7 @@ def false_alarms(store):
                 cands += 1
     per = (lambda n: round(n * 1000.0 / words, 2) if words else None)
     return {"files": files, "words": words, "blocks": blocks, "warns": warns, "candidates": cands,
+            "warns_before_habits": raw_warns, "blocks_before_habits": raw_blocks,
             "warns_per_1000": per(len(warns)), "candidates_per_1000": per(cands)}
 
 
@@ -169,6 +182,8 @@ def report(store):
         "voice": str(store.path),
         "isolation_excluded": sorted(ISOLATION_ARTIFACTS),
         "prospective": prospective(items),
+        "retrospective": prospective(items, retrospective=True),
+        "audit_data": any((i.get("capture") or {}).get("audit_seen") for i in items),
         "heldout": _recall(held, store),
         "dev": _recall(dev, store),
         "false_alarms": false_alarms(store),
@@ -188,14 +203,26 @@ def render(rep):
     L.append("plainvoice eval for %s" % rep["voice"])
     L.append("")
     L.append("1. Prospective capture (recorded when the author flagged each line, never recomputed)")
-    pro = rep["prospective"]
-    if not pro:
-        L.append("   no flags or pairs yet")
-    for k in _label_order(pro) if pro else []:
-        r = pro[k]
-        L.append("   %-20s check caught %s (%d beyond R-SHORT); audited %d, escaped an audit %d; %s to %s"
-                 % (k, _pct(r["caught"], r["n"]), r["caught_beyond_short"], r["audited"], r["escaped"],
-                    r["first"] or "-", r["last"] or "-"))
+    L.append("   the headline is the catch beyond R-SHORT; any code includes a short-line hit that proves little")
+    for title, rows in (("prospective", rep["prospective"]),
+                        ("retrospective (computed at import)", rep.get("retrospective") or {})):
+        if not rows:
+            L.append("   %s: no items" % title)
+            continue
+        L.append("   %s:" % title)
+        for k in _label_order(rows):
+            r = rows[k]
+            L.append("   %-20s caught beyond R-SHORT %s; any code %d; %s to %s"
+                     % (k, _pct(r["caught_beyond_short"], r["n"]), r["caught"], r["first"] or "-",
+                        r["last"] or "-"))
+    if not rep.get("audit_data"):
+        L.append("   no audit data yet")
+    else:
+        for title, rows in (("prospective", rep["prospective"]),
+                            ("retrospective", rep.get("retrospective") or {})):
+            r = rows.get("(all)")
+            if r:
+                L.append("   %s items audited %d, escaped an audit %d" % (title, r["audited"], r["escaped"]))
     L.append("")
     L.append("2. Held-out now (pv check today on each held-out flag and pair machine side)")
     L.append("   each line is checked on its own; %s is left out because it only fires on a line"
@@ -226,8 +253,10 @@ def render(rep):
     L.append("3. False alarms (pv check over the confirmed corpus, %d files, %d words)" % (fa["files"], fa["words"]))
     L.append("   each paragraph is judged by the habits of the rest of the corpus, its own file included")
     L.append("   each block or warn below is a detector fault or a habit the calibration must record")
-    for title, rows, extra in (("block findings", fa["blocks"], " (should be 0)"),
-                               ("warns", fa["warns"], " (%s per 1000 words)" % fa["warns_per_1000"])):
+    for title, rows, extra in (("block findings", fa["blocks"], " (should be 0; %d before habits)"
+                                % fa.get("blocks_before_habits", 0)),
+                               ("warns", fa["warns"], " (%s per 1000 words; %d before habits)"
+                                % (fa["warns_per_1000"], fa.get("warns_before_habits", 0)))):
         L.append("   %s: %d%s" % (title, len(rows), extra))
         for b in rows:
             ex, more = display_excerpt(b["excerpt"])
@@ -262,21 +291,60 @@ def render(rep):
     return "\n".join(L)
 
 
-def reader_doc(store, seed=1729, fill=None):
-    """Build a blind document with held-out lines planted among corpus sentences."""
-    items = [i for i in store.items() if i.get("split") == "heldout"]
-    planted = [{"kind": "planted", "ref": i["id"], "label": primary_label(i),
-                "text": normalize_ws(_item_text(i))} for i in items]
-    pool = []
+def _corpus_runs(store):
+    """Runs of one to four consecutive sentences inside one corpus paragraph."""
+    runs = []
     for e, text in store.corpus_texts():
-        for u in segment(text).sentences():
-            pool.append({"kind": "corpus", "ref": "corpus:%s#L%d" % (e["file"], u.line), "label": None,
-                         "text": u.text})
+        doc = segment(text)
+        for b in doc.blocks:
+            if b.kind not in ("paragraph", "list-item", "blockquote"):
+                continue
+            us = [u for u in b.units if u.kind in ("sentence", "list-item", "blockquote", "code-lead-in")]
+            for i in range(len(us)):
+                for k in range(1, 5):
+                    if i + k > len(us):
+                        break
+                    part = us[i:i + k]
+                    runs.append({"file": e["file"], "line": part[0].line, "ids": [(e["file"], u.n) for u in part],
+                                 "sentences": k, "words": sum(u.words for u in part),
+                                 "text": " ".join(u.text for u in part)})
+    return runs
+
+
+def reader_doc(store, seed=1729, fill=None):
+    """Build a blind document with held-out lines planted among corpus passages.
+
+    Corpus filler is shaped like the planted items so length gives nothing
+    away. Each filler copies the shape of a planted item chosen at random. It
+    is one of the three corpus runs nearest that shape, by sentence count and
+    then by words. A corpus sentence is used at most once.
+    """
+    items = [i for i in store.items() if i.get("split") == "heldout"]
+    planted = []
+    for i in items:
+        text = normalize_ws(_item_text(i))
+        doc = segment(text)
+        planted.append({"kind": "planted", "ref": i["id"], "label": primary_label(i), "text": text,
+                        "sentences": max(1, len(doc.units)), "words": doc.word_count()})
     if not planted:
         raise PvError("no held-out items to plant")
+    runs = _corpus_runs(store)
     rng = random.Random(seed)
     want = fill if fill is not None else max(3 * len(planted), LOW_N)
-    chosen = rng.sample(pool, min(want, len(pool)))
+    used = set()
+    chosen = []
+    for _ in range(want):
+        template = rng.choice(planted)
+        free = [r for r in runs if not used.intersection(r["ids"])]
+        if not free:
+            break
+        # Rank by sentence count first and word count second.
+        near = sorted(free, key=lambda r: (abs(r["sentences"] - template["sentences"]),
+                                           abs(r["words"] - template["words"])))
+        pick = rng.choice(near[:3])
+        used.update(pick["ids"])
+        chosen.append({"kind": "corpus", "ref": "corpus:%s#L%d" % (pick["file"], pick["line"]), "label": None,
+                       "text": pick["text"], "sentences": pick["sentences"], "words": pick["words"]})
     allitems = planted + chosen
     rng.shuffle(allitems)
     lines = []
@@ -287,9 +355,16 @@ def reader_doc(store, seed=1729, fill=None):
         key_items.append({"line": line, "end_line": line, "kind": it["kind"], "ref": it["ref"],
                           "label": it["label"]})
     doc = "\n\n".join(lines) + "\n"
+
+    def mean(xs):
+        return round(sum(xs) / len(xs), 1) if xs else None
     key = {"schema": "plainvoice.readerkey.v1", "seed": seed,
            "doc_sha256": hashlib.sha256(doc.encode("utf-8")).hexdigest(),
-           "planted": len(planted), "corpus": len(chosen), "items": key_items}
+           "planted": len(planted), "corpus": len(chosen), "items": key_items,
+           "shape": {"planted_mean_words": mean([p["words"] for p in planted]),
+                     "corpus_mean_words": mean([c["words"] for c in chosen]),
+                     "planted_mean_sentences": mean([p["sentences"] for p in planted]),
+                     "corpus_mean_sentences": mean([c["sentences"] for c in chosen])}}
     return doc, key
 
 
