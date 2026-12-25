@@ -1,0 +1,360 @@
+"""Writer and reader packs, each one markdown document printed to stdout.
+
+A pack holds exactly what its reader may see. The cold pack carries no fact
+sheet and no voice material, the facts and requirements packs carry no voice
+material. The external pack leaves the corpus out unless the dials allow
+it. Packs never print the voice's name or any path of the voice store, since
+either can carry the author's name.
+"""
+
+import json
+import re
+import sys
+from pathlib import Path
+
+from . import check as C
+from . import metrics as M
+from . import piece as PC
+from .segment import normalize_ws
+from .voice import PvError
+
+FORS = ("voice", "facts", "requirements", "cold", "external")
+NEEDS_PIECE = ("facts", "requirements", "cold")
+MIN_HELDOUT_WORDS = 3
+
+
+def fence(text, info="text"):
+    """A fenced block that survives any backticks inside the text."""
+    longest = max([len(m.group(0)) for m in re.finditer(r"`+", text)] + [2])
+    f = "`" * max(3, longest + 1)
+    body = text if text.endswith("\n") else text + "\n"
+    return "%s%s\n%s%s" % (f, info, body, f)
+
+
+def _shift(md, levels):
+    return "\n".join(("#" * levels + ln) if ln.startswith("#") else ln for ln in md.split("\n"))
+
+
+def _cell(text):
+    return normalize_ws(text).replace("|", "\\|")
+
+
+# Held-out exclusion --------------------------------------------------------
+
+def heldout_texts(store):
+    """Normalized texts of every held-out pair and flag, long enough to match on."""
+    out = []
+    for it in store.items():
+        if it.get("split") != "heldout":
+            continue
+        for k in ("machine", "own", "text"):
+            t = normalize_ws(it.get(k) or "")
+            if len(t.split()) >= MIN_HELDOUT_WORDS:
+                out.append(t)
+    return out
+
+
+def _holds(text, held):
+    t = normalize_ws(text)
+    return [h for h in held if h in t or (len(t.split()) >= MIN_HELDOUT_WORDS and t in h)]
+
+
+# Voice material ------------------------------------------------------------
+
+def voice_material(store, exclude_heldout=False, include_corpus=True):
+    """Markdown for the voice: summary, rules, pairs, flags and corpus, plus notes on what was left out."""
+    held = heldout_texts(store) if exclude_heldout else []
+    notes = []
+    v = store.voice() or {}
+    out = ["## Voice summary", "", v.get("summary") or "(no summary recorded)"]
+    regs = v.get("registers") or {}
+    out += ["", "### Registers", ""]
+    out += ["- %s: %s" % (k, line) for k, line in regs.items()] or ["- (none recorded)"]
+    if v.get("smoothing"):
+        out += ["", "### Smoothing", "", v["smoothing"]]
+
+    rules = store.rules()
+    out += ["", "## Rules (%d)" % len(rules)]
+    dropped_ex = 0
+    for r in rules:
+        out += ["", "### %s %s" % (r.get("id"), r.get("title")), "", r.get("statement") or "",
+                "", "Kind %s, severity %s, scope %s%s." % (r.get("kind"), r.get("severity"), r.get("scope"),
+                                                        ", bound to detector %s" % r["detector"]
+                                                        if r.get("detector") else "")]
+        for label, key in (("Bad", "examples_bad"), ("Good", "examples_good")):
+            ex = []
+            for e in r.get(key) or []:
+                if held and _holds(e, held):
+                    dropped_ex += 1
+                    continue
+                ex.append(e)
+            if ex:
+                out += ["", "%s examples:" % label, ""] + ["- %s" % normalize_ws(e) for e in ex]
+    if dropped_ex:
+        notes.append("%d rule examples that repeat held-out text are left out" % dropped_ex)
+
+    items = store.items()
+    pairs = [i for i in items if i["_kind"] == "pair" and not (exclude_heldout and i.get("split") == "heldout")]
+    flags = [i for i in items if i["_kind"] == "flag" and not (exclude_heldout and i.get("split") == "heldout")]
+    if exclude_heldout:
+        n_held = sum(1 for i in items if i.get("split") == "heldout")
+        notes.append("%d held-out pairs and flags are left out" % n_held)
+    out += ["", "## Pairs (%d)" % len(pairs), "",
+            "Each pair is a machine passage the author rejected, then the author's own version and the reason."]
+    for p in pairs:
+        labels = ", ".join(p.get("labels") or []) or "no label"
+        out += ["", "### %s (%s)" % (p["id"], labels), "", "Machine:", "", fence(p.get("machine", "")), "",
+                "Own:", "", fence(p.get("own", "")), "", "Why: %s" % (p.get("why") or "(no reason recorded)")]
+    out += ["", "## Flags (%d)" % len(flags), "", "Each flag is a line the author rejected, with the comment."]
+    for f in flags:
+        labels = ", ".join(f.get("labels") or []) or "no label"
+        out += ["", "### %s (%s, %s)" % (f["id"], labels, f.get("fidelity", "verbatim")), "",
+                fence(f.get("text", "")), "", "Comment: %s" % (f.get("comment") or "(no comment recorded)")]
+
+    if include_corpus:
+        texts = store.corpus_texts()
+        kept, dropped = [], 0
+        for e, text in texts:
+            if held and _holds(text, held):
+                dropped += 1
+                continue
+            kept.append((e, text))
+        if dropped:
+            notes.append("%d corpus files that hold held-out pair text are left out" % dropped)
+        words = sum(len(t.split()) for _, t in kept)
+        out += ["", "## Corpus (%d files, about %d words)" % (len(kept), words), "",
+                "The author's own text, verbatim. Cite a line of it as corpus:<file>#<exact quoted words>."]
+        for e, text in kept:
+            out += ["", "### corpus:%s (%s, register %s)" % (e["file"], e.get("provenance"), e.get("register")), "",
+                    fence(text)]
+    else:
+        notes.append("the corpus is left out of this pack")
+    md = "\n".join(out)
+    if held:
+        for h in held:
+            if h in normalize_ws(md):
+                raise PvError("refused to build the pack, held-out text would remain in the voice material "
+                              '("%s"). Move that text out of the voice summary or rules' % PC._short(h))
+    return md, notes
+
+
+def voice_metrics(store):
+    m = store.metrics()
+    if m is None or m.get("corpus_sha") != store.corpus_sha():
+        m = store.compute_metrics(write=False)
+    return m["metrics"]
+
+
+def dials_that_bind(dials):
+    out = []
+    for k, val in dials.get("floor", {}).items():
+        if k in ("prose_ext", "exempt_globs"):
+            continue
+        if val in ("off", None, False, []):
+            continue
+        out.append("- floor.%s = %s" % (k, json.dumps(val, ensure_ascii=False)))
+    for sec in ("rhythm", "contrast", "lexicon", "facts"):
+        for k, val in (dials.get(sec) or {}).items():
+            out.append("- %s.%s = %s" % (sec, k, json.dumps(val, ensure_ascii=False)))
+    return out
+
+
+# Draft parts ----------------------------------------------------------------
+
+def check_listing(ctx):
+    res = ctx.check
+    lines = []
+    for f in res.findings:
+        ex, more = C.display_excerpt(f["excerpt"])
+        rid = " [%s]" % f["rule_id"] if f.get("rule_id") else ""
+        lines.append('%s %s L%d %s%s "%s"%s - %s' % (f["id"], f["severity"], f["line"], f["code"], rid, ex,
+                                                     "..." if more else "", f["message"]))
+        if f.get("fix_hint"):
+            lines.append("    fix: %s" % f["fix_hint"])
+    c = res.counts()
+    if lines:
+        lines.append("")
+    lines += ["%d block" % c["block"], "%d warn" % c["warn"], "%d candidate" % c["candidate"],
+              "%d units read" % len(res.doc.units)]
+    return "\n".join(lines)
+
+
+def paragraph_list(draft):
+    out = []
+    for para, (a, b) in draft.paragraphs().items():
+        out.append("- para %d, line %s" % (para, a if a == b else "%d to %d" % (a, b)))
+    return out
+
+
+def unit_table(draft):
+    rows = ["| unit | kind | line | text_sha | text |", "| --- | --- | --- | --- | --- |"]
+    for u in draft.map_units():
+        rows.append("| %d | %s | %s | %s | %s |" % (u.n, u.kind, u.line if u.line == u.end_line
+                                                    else "%d-%d" % (u.line, u.end_line), PC.text_sha(u.text),
+                                                    _cell(u.text)))
+    return rows
+
+
+def numbered_draft(draft):
+    return fence(draft.numbered(), "text")
+
+
+def what_to_return(inst, ctx, closing):
+    out = ["## What to return", "", closing, "", "pv audit ingest checks every one of these and rejects the "
+           "artifact with a list of what is wrong.", ""]
+    out += ["- %s" % r for r in PC.artifact_rules(inst, ctx)]
+    out += ["", "The shape, with this draft's sha filled in and placeholders in angle brackets:", "",
+            fence(PC.artifact_shape(inst, ctx), "json")]
+    return out
+
+
+# Packs ------------------------------------------------------------------------
+
+def writer_pack(piece, store, exclude_heldout=False):
+    if store is None:
+        raise PvError("no plainvoice 2 voice resolves; run pv voice init or set PLAINVOICE_HOME")
+    brief = piece.brief()
+    if brief is None:
+        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, piece.brief_file))
+    material, notes = voice_material(store, exclude_heldout, True)
+    out = ["# Writer pack for piece %s" % piece.slug, "",
+           "This pack holds the author's voice as data, then the brief. Read all of it before writing a word. "
+           "The corpus is the target. The summary, rules and dials are constraints on top of it.", ""]
+    if notes:
+        out += ["Left out of this pack: %s." % "; ".join(notes), ""]
+    out.append(material)
+    out += ["", "## Voice metrics", "", "Measured over the confirmed corpus. Turn each rate into a budget for "
+            "the piece.", "", fence(M.render(voice_metrics(store)))]
+    out += ["", "## Dials that bind", ""] + dials_that_bind(store.dials())
+    out += ["", "## Brief", "", _shift(PC.render_brief(brief, piece.slug, piece=piece), 2)]
+    return "\n".join(out) + "\n"
+
+
+def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False):
+    if for_ not in FORS:
+        raise PvError("--for takes one of %s" % ", ".join(FORS))
+    if for_ in NEEDS_PIECE and piece is None:
+        raise PvError("--for %s needs --piece, since it reads the brief" % for_)
+    draft = PC.Draft(draft_path)
+    if not draft.exists:
+        raise PvError("the draft %s does not exist" % draft_path)
+    if piece is not None and piece.draft_path != Path(draft_path).resolve():
+        raise PvError("%s is not the draft of piece %s, which is %s" % (draft_path, piece.slug, piece.draft_rel))
+    store = PC.resolve_store(store)
+    ctx = PC.Ctx(piece, draft, store)
+    name = piece.draft_rel if piece is not None else Path(draft_path).name
+    if for_ in ("voice", "external"):
+        if store is None:
+            raise PvError("no plainvoice 2 voice resolves, so there is no voice material for the pack")
+        include = True if for_ == "voice" else bool(store.dials()["external"].get("include_corpus"))
+        ctx.include_corpus = include
+        return _voice_pack(for_, ctx, name, store, exclude_heldout, include)
+    brief = piece.brief()
+    if brief is None:
+        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, piece.brief_file))
+    if for_ == "facts":
+        return _facts_pack(ctx, name, brief, piece)
+    if for_ == "requirements":
+        return _requirements_pack(ctx, name, brief, piece)
+    return _cold_pack(ctx, name, brief)
+
+
+def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
+    material, notes = voice_material(store, exclude_heldout, include)
+    inst = "external" if for_ == "external" else "voice"
+    out = ["# Reader pack (%s) for %s" % (for_, name), ""]
+    if for_ == "external":
+        out += ["You are an outside reader of a draft. Everything you need is in this document, so use no "
+                "tools and read no files. Judge every paragraph against the author's material below, then "
+                "reply with the JSON object described at the end and nothing after it.", ""]
+    else:
+        out += ["Read the voice material first, all of it, then the metrics and the check output, then the "
+                "draft. Every judgment rests on evidence from the author's own text.", ""]
+    if notes:
+        out += ["Left out of this pack: %s." % "; ".join(notes), ""]
+    out.append(material)
+    vm = voice_metrics(store)
+    dm = M.compute_text(ctx.draft.text, store.dials()["rhythm"]["short_words"])
+    out += ["", "## Metrics of the draft against the voice", "",
+            fence(M.render(dm, vm, vm.get("n_sentences") or 0))]
+    out += ["", "## pv check output", "", "Every finding has an id. Each candidate gets one disposition.", "",
+            fence(check_listing(ctx))]
+    out += ["", "## Paragraphs of the draft", ""] + paragraph_list(ctx.draft)
+    out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
+    closing = ("Reply with this JSON object and nothing after it." if for_ == "external"
+               else "Write this JSON object to the output path you were given.")
+    out += [""] + what_to_return(inst, ctx, closing)
+    return "\n".join(out) + "\n"
+
+
+def _facts_pack(ctx, name, brief, piece):
+    out = ["# Reader pack (facts) for %s" % name, "",
+           "Map every unit of the draft to the fact sheet of the brief and class it. The voice of the draft is "
+           "outside this task.", ""]
+    out += ["## Brief", "", _shift(PC.render_brief(brief, piece.slug, with_approval=False), 2)]
+    out += ["", "## Units", "", "Every unit below appears once in `map`, with its number and text_sha.", ""]
+    out += unit_table(ctx.draft)
+    out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
+    out += [""] + what_to_return("facts", ctx, "Write this JSON object to the output path you were given.")
+    return "\n".join(out) + "\n"
+
+
+def _requirements_pack(ctx, name, brief, piece):
+    parts = ("requirements", "assets", "outline", "avoid", "insulted_by")
+    out = ["# Reader pack (requirements) for %s" % name, "",
+           "Check the draft against every requirement, asset, avoid entry and audience insult below, reading "
+           "each requirement literally.", ""]
+    out += [_shift(PC.render_brief(brief, piece.slug, parts=parts, with_approval=False), 1)]
+    out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
+    out += [""] + what_to_return("requirements", ctx, "Write this JSON object to the output path you were given.")
+    return "\n".join(out) + "\n"
+
+
+def _cold_pack(ctx, name, brief):
+    aud = brief.get("audience") or {}
+    out = ["# Reader pack (cold) for %s" % name, "",
+           "You are the reader this piece is written for. Read it once from the top as that reader would meet "
+           "it in the publication.", ""]
+    out += ["## Publication", "", str(brief.get("publication", ""))]
+    out += ["", "## Audience", "",
+            "- who: %s" % aud.get("who", ""), "- knows: %s" % aud.get("knows", ""),
+            "- uses_today: %s" % aud.get("uses_today", ""), "- wants: %s" % aud.get("wants", ""),
+            "- acts_when: %s" % aud.get("acts_when", ""), "- insulted_by:"]
+    out += ["  - %s" % x for x in aud.get("insulted_by") or ["(none)"]]
+    out.append("- not_for:")
+    out += ["  - %s" % x for x in aud.get("not_for") or ["(none)"]]
+    out += ["", "## Call to action", "", str(brief.get("call_to_action", ""))]
+    out += ["", "## The draft", "", fence(ctx.draft.text, "markdown")]
+    out += ["", "## The draft with line numbers, for citing only", "", numbered_draft(ctx.draft)]
+    out += [""] + what_to_return("coldread", ctx, "Write this JSON object to the output path you were given.")
+    return "\n".join(out) + "\n"
+
+
+# CLI ------------------------------------------------------------------------------
+
+def cmd_pack_writer(args):
+    piece = PC.get_piece(args.piece)
+    sys.stdout.write(writer_pack(piece, PC.resolve_store(), args.exclude_split == "heldout"))
+    return 0
+
+
+def cmd_pack_reader(args):
+    piece = PC.get_piece(args.piece) if args.piece else None
+    sys.stdout.write(reader_pack(args.for_, args.draft, piece, None, args.exclude_split == "heldout"))
+    return 0
+
+
+def register_cli(sub):
+    p = sub.add_parser("pack", help="build a writer or reader pack")
+    ps = p.add_subparsers(dest="pack_cmd", metavar="<subcommand>")
+    ps.required = True
+    a = ps.add_parser("writer", help="the writer pack for a piece")
+    a.add_argument("--piece", required=True, metavar="SLUG")
+    a.add_argument("--exclude-split", choices=("heldout",))
+    a.set_defaults(func=cmd_pack_writer)
+    a = ps.add_parser("reader", help="a reader pack for a draft")
+    a.add_argument("--piece", metavar="SLUG", help="required for facts, requirements and cold")
+    a.add_argument("--draft", required=True, metavar="PATH")
+    a.add_argument("--for", dest="for_", choices=FORS, default="voice")
+    a.add_argument("--exclude-split", choices=("heldout",))
+    a.set_defaults(func=cmd_pack_reader)
