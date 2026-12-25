@@ -26,12 +26,29 @@ def _dup_finding(k, a):
     return a
 
 
-def _block_on(k, a, needle, code="VOICE-READ", evidence=None):
+def _block_on(k, a, needle, code="VOICE-READ", evidence=None, severity="block"):
     line = k.line_of(needle)
-    a["findings"].append({"id": "v009", "code": code, "severity": "block", "line": line, "excerpt": needle,
+    a["findings"].append({"id": "v009", "code": code, "severity": severity, "line": line, "excerpt": needle,
                           "message": "m", "evidence": evidence or [k.dev_flag["id"]], "fix": needle + " fixed",
                           "status": "open"})
     return a
+
+
+def _defect(k, a, severity):
+    """The first candidate marked defect, with a finding of the given severity on its text."""
+    c = k.ctx().candidates()[0]
+    a["dispositions"][0].update(verdict="defect", evidence=[k.dev_flag["id"]])
+    return _block_on(k, a, c["excerpt"], code=c["code"], severity=severity)
+
+
+def _para_no_with(k, a, severity):
+    """The paragraph holding "Hold the blade" answered no, with one finding of the given severity in it."""
+    d = k.d()
+    line = k.line_of("Hold the blade")
+    para = next(p for p, (lo, hi) in d.paragraphs().items() if lo <= line <= hi)
+    n = next(i for i, p in enumerate(a["paragraphs"]) if p["para"] == para)
+    a["paragraphs"][n]["would_author_write_it"] = "no"
+    return _block_on(k, a, "Hold the blade", severity=severity)
 
 
 def _para(a, n=0, **kw):
@@ -145,6 +162,13 @@ REJECTIONS = [
         "message": "m", "evidence": ["Q7"], "fix": None, "status": "open"}]),
      "evidence Q7 is not a fact, requirement or asset id of the brief"),
     ("fix_missing_voice", "voice", lambda k, a: _f(a, fix=None), "fix must hold the full replacement text"),
+    ("fix_empty_without_delete", "voice", lambda k, a: _f(a, fix=""),
+     'or the finding carries "delete": true with fix "" when the sentence should go'),
+    ("delete_with_fix_text", "voice", lambda k, a: _f(a, delete=True),
+     'has "delete": true, so fix must be the empty string ""'),
+    ("delete_not_boolean", "voice", lambda k, a: _f(a, delete="yes", fix=""), "delete 'yes' must be true or left out"),
+    ("delete_with_fix_text_external", "external", lambda k, a: _f(a, delete=True),
+     'has "delete": true, so fix must be the empty string ""'),
     ("fix_type_facts", "facts", lambda k, a: dict(a, findings=[{
         "id": "fx001", "code": "FACT-OVERSTATED", "severity": "warn", "line": 1, "excerpt": "# Sharpening",
         "message": "m", "evidence": ["F1"], "fix": 3, "status": "open"}]), "fix must be null or the replacement"),
@@ -155,7 +179,7 @@ REJECTIONS = [
     ("disposition_not_object", "voice", lambda k, a: dict(a, dispositions=["c001"]), "dispositions[0] must be an object"),
     ("disposition_unknown", "voice", lambda k, a: dict(a, dispositions=a["dispositions"] + [
         {"candidate": "c077", "verdict": "ok", "why": "w", "evidence": []}]),
-     "candidate 'c077' is not a candidate in pv check of this draft (candidates are c001)"),
+     "candidate 'c077' is not a candidate in pv check of this draft (candidates are c001"),
     ("disposition_twice", "voice", lambda k, a: dict(a, dispositions=a["dispositions"] * 2),
      "candidate c001 is dispositioned twice"),
     ("disposition_verdict", "voice", lambda k, a: dict(a, dispositions=[dict(a["dispositions"][0], verdict="fine")]),
@@ -170,7 +194,9 @@ REJECTIONS = [
      "dispositions[0] (c001) evidence p0042 is not a pair"),
     ("disposition_defect_without_finding", "voice",
      lambda k, a: dict(a, dispositions=[dict(a["dispositions"][0], verdict="defect")]),
-     "says defect, but no finding covers the candidate's text on line"),
+     "says defect, but no block finding covers the candidate's text on line"),
+    ("disposition_defect_with_warn_only", "voice", lambda k, a: _defect(k, a, "warn"),
+     "says defect, but no block finding covers the candidate's text on line"),
     ("dispositions_missing", "voice", lambda k, a: dict(a, dispositions=[]), "dispositions is missing c001"),
     # Voice paragraphs.
     ("paragraphs_not_list", "voice", lambda k, a: dict(a, paragraphs=None), "paragraphs must be a list"),
@@ -195,7 +221,9 @@ REJECTIONS = [
                                              "corpus:sink-stones.md#a coarse one for the knives"]),
      "compared_with names 1 distinct passage; the corpus has"),
     ("paragraph_no_without_finding", "voice", lambda k, a: _para(a, 0, would_author_write_it="no"),
-     "says the author would not write it, but no finding sits on lines 1 to 1"),
+     "says the author would not write it, but no block finding sits on lines 1 to 1"),
+    ("paragraph_no_with_warn_only", "voice", lambda k, a: _para_no_with(k, a, "warn"),
+     "says the author would not write it, but no block finding sits on lines"),
     ("paragraphs_missing", "voice", lambda k, a: dict(a, paragraphs=a["paragraphs"][1:]), "paragraphs is missing para 1"),
     # Facts map.
     ("map_not_list", "facts", lambda k, a: dict(a, map={}), "map must be a list"),
@@ -261,12 +289,16 @@ REJECTIONS = [
      "answers.where_i_stopped_caring[0] why must give the reason"),
     ("cold_stopped_without_finding", "coldread", lambda k, a: _cold_stop(k, a, False),
      "so a COLD-STOPPED finding must sit on line"),
+    ("cold_stopped_entry_not_object", "coldread",
+     lambda k, a: dict(a, answers=dict(a["answers"], where_i_stopped_caring=["line 3"])),
+     'answers.where_i_stopped_caring[0] must be {"line", "why"}'),
     ("cold_would_act", "coldread", lambda k, a: dict(a, answers=dict(a["answers"], would_i_act="probably")),
      "answers.would_i_act 'probably' must be yes or no"),
     ("cold_why", "coldread", lambda k, a: dict(a, answers=dict(a["answers"], why="")),
      "answers.why must give the reason for would_i_act"),
     # External.
     ("external_status", "external", lambda k, a: dict(a, status="great"), "status 'great' must be one of ok"),
+    ("external_detail_type", "external", lambda k, a: dict(a, detail=5), "detail must be a string"),
     ("external_detail", "external", lambda k, a: dict(a, status="inconclusive", findings=[], detail=""),
      "detail must say why the status is inconclusive"),
     ("external_findings_when_not_ok", "external", lambda k, a: dict(a, status="unavailable", detail="d"),
@@ -289,7 +321,10 @@ class _IngestBase(unittest.TestCase):
         k = self.k
         log_before = k.piece.log_file.read_text(encoding="utf-8")
         with self.assertRaises(PC.Rejected) as cm:
-            PC.ingest(inst, art, str(k.draft))
+            if inst == "external":
+                k.ingest_external(art)
+            else:
+                PC.ingest(inst, art, str(k.draft))
         text = cm.exception.render()
         self.assertIn(fragment, text)
         self.assertTrue(text.startswith("rejected %s artifact" % inst))
@@ -426,9 +461,49 @@ class Acceptance(unittest.TestCase):
         art["assets"][1]["file_exists"] = False
         PC.ingest("requirements", art, str(k.draft))
         stored = json.loads((k.piece.audit_dir(k.d().sha) / "requirements.json").read_text())
-        a2 = next(a for a in stored["assets"] if a["id"] == "A2")
+        a2 = next(a for a in stored["pv"]["computed"] if a["id"] == "A2")
         self.assertIs(a2["file_exists"], True)
         self.assertIs(a2["reader_file_exists"], False)
+        self.assertIs(next(a for a in stored["assets"] if a["id"] == "A2")["file_exists"], False)
+
+    def test_delete_finding_accepted_and_shown(self):
+        k = self.k
+        art = k.artifact("voice")
+        art["findings"][0].update(fix="", delete=True)
+        PC.ingest("voice", art, str(k.draft))
+        rows = PC.collect_findings(k.piece, k.d())[0]
+        self.assertEqual(next(r for r in rows if r["id"] == "voice:v001")["repair"], "delete")
+        r = run_pv("findings", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertIn("    fix: delete the sentence", r.stdout)
+
+    def test_replace_finding_shown_as_replacement(self):
+        k = self.k
+        k.ingest_all()
+        r = run_pv("findings", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertIn("    fix (replace with): I soak the stone in a bucket", r.stdout)
+
+    def test_ingest_records_fingerprint_and_brief_sha(self):
+        k = self.k
+        k.ingest_all()
+        for inst in PC.READERS:
+            pv = json.loads((k.piece.audit_dir(k.d().sha) / ("%s.json" % inst)).read_text())["pv"]
+            self.assertEqual(pv["voice_fingerprint"], PC.voice_fingerprint(k.store), inst)
+            self.assertEqual(pv["brief_sha"], PC.brief_sha(k.piece.brief()), inst)
+
+    def test_fingerprint_ignores_pairs_flags_and_corpus(self):
+        k = self.k
+        before = PC.voice_fingerprint(k.store)
+        k.store.teach_add("Whetstones are a game changer for every kitchen.", comment="No.", labels=["lexicon"])
+        k.store.teach_add("A knife that cuts is a knife you use.", rewrite="I use the sharp one.", comment="Plain.", labels=["lexicon"])
+        extra = k.tmp / "paring.md"
+        extra.write_text("I strop the paring knife on an old belt after the fine stone.\n", encoding="utf-8")
+        k.store.corpus_add(extra, "own-hand", "workshop")
+        self.assertEqual(PC.voice_fingerprint(k.store), before)
+        k.store.dial_set("external.enabled", True)
+        self.assertEqual(PC.voice_fingerprint(k.store), before)
+        k.store.dial_set("rhythm.short_words", 9)
+        self.assertNotEqual(PC.voice_fingerprint(k.store)["dials"], before["dials"])
+        self.assertEqual(PC.voice_fingerprint(k.store)["rules"], before["rules"])
 
 
 class Brief(unittest.TestCase):
@@ -509,12 +584,48 @@ class Brief(unittest.TestCase):
         b["goal"] = ""
         self.k.write_brief(b)
         with self.assertRaises(PvError) as cm:
-            PC.approve_brief(self.k.piece, "yes")
+            PC.approve_brief(self.k.piece, "Yes, approve it.")
         self.assertIn("goal must be a non-empty string", str(cm.exception))
+
+    def test_approve_needs_three_words(self):
+        with self.assertRaises(PvError) as cm:
+            PC.approve_brief(self.k.piece, "Looks good")
+        self.assertIn("at least 3 of the author's own words", str(cm.exception))
+        self.assertIsNone(self.k.piece.brief()["approval"])
+        r = run_pv("brief", "approve", "--piece", "whetstone", "--quote", "ok", env=self.k.env, cwd=self.k.root)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "")
+
+    def test_approve_prints_author_decision_first(self):
+        k = self.k
+        r = run_pv("brief", "approve", "--piece", "whetstone", "--quote", "That is the piece.", env=k.env,
+                   cwd=k.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = r.stdout.splitlines()[0]
+        self.assertTrue(first.startswith("AUTHOR DECISION approve the brief of piece whetstone"), first)
+        self.assertIn('"Sharpening a kitchen knife on a whetstone", sha %s' % PC.brief_sha(k.piece.brief())[:12],
+                      first)
+
+    def test_list_asset_kind(self):
+        b = K.brief()
+        b["assets"].append({"id": "A3", "kind": "list", "purpose": "p", "shows": "s", "near": "S1",
+                            "capture": "c", "path": "", "status": "planned"})
+        b["outline"][0]["assets"].append("A3")
+        self.assertEqual(self.errors(b), [])
+        self.assertIn("list", PC.ASSET_KINDS)
+
+    def test_asset_path_must_stay_inside_the_project(self):
+        for path, why in (("/etc/hostname", "must be relative to the project, not absolute"),
+                          ("../outside.png", "leaves the project"),
+                          ("~/x.png", "must be relative to the project, not absolute")):
+            b = K.brief()
+            b["assets"][1]["path"] = path
+            self.assertTrue(any("asset A2 path %s %s" % (path, why) in e for e in self.errors(b)),
+                            (path, self.errors(b)))
 
     def test_approval_cleared_by_any_change(self):
         k = self.k
-        PC.approve_brief(k.piece, "Approved.")
+        PC.approve_brief(k.piece, "Approved, go ahead.")
         self.assertEqual(PC.approval_state(k.piece.brief())[0], "approved")
         b = k.piece.brief()
         b["avoid"].append("Talking about steel chemistry")
@@ -528,7 +639,7 @@ class Brief(unittest.TestCase):
 
     def test_whitespace_only_reformat_keeps_approval(self):
         k = self.k
-        PC.approve_brief(k.piece, "Approved.")
+        PC.approve_brief(k.piece, "Approved, go ahead.")
         b = k.piece.brief()
         k.piece.brief_file.write_text(json.dumps(b, indent=4), encoding="utf-8")
         self.assertEqual(PC.approval_state(k.piece.brief())[0], "approved")
@@ -595,13 +706,14 @@ class Gate(unittest.TestCase):
         self.k.draft.unlink()
         conds = self.conds()
         self.assertFalse(conds["draft exists"].ok)
-        self.assertTrue(all(not c.ok for n, c in conds.items() if n != "brief approved and unchanged"
-                            and n != "external reader ok"))
+        self.assertTrue(all(not c.ok for n, c in conds.items() if n not in (
+            "a voice resolves", "brief approved and unchanged", "external reader ok")))
 
     def test_check_zero_block(self):
         self.k.store.rule_add({"id": "r-no-stroke", "title": "No strokes", "statement": "Say pass, not stroke.",
                                "kind": "ban", "severity": "block", "scope": "sentence",
                                "patterns": [{"regex": r"\bstrokes?\b", "flags": "i", "note": ""}]})
+        self.k.ingest_all()
         self.assertOnlyFails("pv check has zero block findings")
 
     def _drop(self, inst):
@@ -639,8 +751,20 @@ class Gate(unittest.TestCase):
         self.k.store.rule_add({"id": "r-plenty", "title": "Plenty", "statement": "Give the number.",
                                "kind": "prefer", "severity": "candidate", "scope": "sentence",
                                "patterns": [{"regex": r"\bburr\b", "flags": "i", "note": ""}]})
-        c = self.assertOnlyFails("every check candidate dispositioned")
-        self.assertIn("have no disposition", c.detail)
+        k = self.k
+        PC.ingest("check", k.check_json(), str(k.draft))
+        for inst in ("facts", "requirements", "coldread"):
+            PC.ingest(inst, k.artifact(inst), str(k.draft))
+        # The old voice artifact predates the rule, so it is refused and its missing dispositions are named.
+        c = self.assertOnlyFails("every check candidate dispositioned",
+                                 also=("voice artifact for the current draft",
+                                       "zero open block findings across the readers"))
+        self.assertIn("have no disposition in the stored one", c.detail)
+        old = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())
+        old.pop("pv")
+        with self.assertRaises(PC.Rejected) as cm:
+            PC.ingest("voice", old, str(k.draft))
+        self.assertIn("dispositions is missing", cm.exception.render())
 
     def _restore(self, inst, change):
         """Store an artifact through pv's own writer, as an older segmenter would have left it."""
@@ -650,16 +774,25 @@ class Gate(unittest.TestCase):
         change(a)
         PC._store_artifact(k.piece, k.d(), inst, a, "test")
 
+    FACTS_LINES = ("zero open block findings across the readers", "fact map covers every unit",
+                   "connective share within dials", "connective run within dials",
+                   "zero unsupported, filler or fabricated units", "no unit uses an unverified fact")
+
     def test_fact_map_covers_every_unit(self):
+        # A map that skips a unit cannot be stored by ingest, and the gate validates the stored file again.
         self._restore("facts", lambda a: a.update(map=a["map"][1:]))
-        self.assertOnlyFails("fact map covers every unit")
+        c = self.assertOnlyFails("facts artifact for the current draft", also=self.FACTS_LINES)
+        self.assertIn("no longer passes ingest", c.detail)
+        self.assertIn("is missing unit", c.detail)
+        self.assertEqual(self.conds()["fact map covers every unit"].detail, "no confirmed facts artifact")
 
     def test_voice_paragraphs_rechecked(self):
         self._restore("voice", lambda a: a.update(paragraphs=a["paragraphs"][1:]))
         c = self.assertOnlyFails("voice artifact for the current draft",
                                  also=("zero open block findings across the readers",
                                        "every check candidate dispositioned"))
-        self.assertIn("does not list every paragraph", c.detail)
+        self.assertIn("no longer passes ingest", c.detail)
+        self.assertIn("paragraphs is missing para", c.detail)
 
     def test_artifact_changed_outside_pv(self):
         p = self.k.piece.audit_dir(self.k.d().sha) / "voice.json"
@@ -683,9 +816,8 @@ class Gate(unittest.TestCase):
 
     def test_hand_written_approval_does_not_count(self):
         b = self.k.piece.brief()
-        b["angle"] = "Another angle"
         b["approval"] = {"by": "author", "at": "2026-01-01T00:00:00Z", "brief_sha": PC.brief_sha(b),
-                         "quote": "Looks good."}
+                         "quote": "Looks good to me."}
         self.k.write_brief(b)
         c = self.assertOnlyFails("brief approved and unchanged")
         self.assertIn("not recorded by pv brief approve", c.detail)
@@ -698,7 +830,8 @@ class Gate(unittest.TestCase):
         self.assertIn("1 of 8 units", c.detail)
 
     def test_connective_run(self):
-        self.k.store.dial_set("facts.connective_max_share", 0.5)
+        self.k.store.dial_set("facts.connective_max_share", 0.25)
+        self.k.ingest_all()
         art = self.k.artifact("facts")
         for n in (1, 2):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
@@ -726,7 +859,8 @@ class Gate(unittest.TestCase):
         b["facts"][0]["verified"] = False
         b["approval"] = None
         self.k.write_brief(b)
-        PC.approve_brief(self.k.piece, "Approved again.")
+        PC.approve_brief(self.k.piece, "Approved again, fine.")
+        self.k.ingest_all()
         c = self.assertOnlyFails("no unit uses an unverified fact")
         self.assertIn("uses unverified F1", c.detail)
 
@@ -742,9 +876,58 @@ class Gate(unittest.TestCase):
         self.assertIn("Q2 unmet", c.detail)
 
     def test_every_asset_file_exists(self):
+        c = self.conds()["every asset file exists"]
+        self.assertEqual(c.detail, "A1 in the draft at line %d, A2 img/angle.png" % self.k.line_of("| Grit | Use |"))
         (self.k.root / "img" / "angle.png").unlink()
         c = self.assertOnlyFails("every asset file exists")
-        self.assertIn("A2 img/angle.png", c.detail)
+        self.assertIn("A2 img/angle.png does not exist", c.detail)
+
+    def _asset_path(self, path):
+        """Point A2 at another path, approve the brief again and audit again, so only the asset line can fail."""
+        k = self.k
+        b = k.piece.brief()
+        b["assets"][1]["path"] = path
+        b["approval"] = None
+        k.write_brief(b)
+        k.draft.write_text(k.draft.read_text().replace("../img/angle.png", path), encoding="utf-8")
+        PC.approve_brief(k.piece, "Use that picture instead.")
+        k.ingest_all()
+
+    def test_empty_asset_file(self):
+        (self.k.root / "img" / "empty.png").write_bytes(b"")
+        self._asset_path("img/empty.png")
+        c = self.assertOnlyFails("every asset file exists")
+        self.assertIn("A2 img/empty.png is empty", c.detail)
+
+    def test_directory_as_asset(self):
+        (self.k.root / "img" / "shots.png").mkdir()
+        self._asset_path("img/shots.png")
+        c = self.assertOnlyFails("every asset file exists")
+        self.assertIn("A2 img/shots.png is not a regular file", c.detail)
+
+    def test_absolute_asset_path(self):
+        # The brief refuses an absolute path, and the gate refuses it again on its own.
+        k = self.k
+        outside = k.tmp / "outside.png"
+        outside.write_bytes(b"\x89PNG synthetic")
+        b = k.piece.brief()
+        b["assets"][1]["path"] = str(outside)
+        self.assertIn("must be relative to the project", " ".join(PC.validate_brief(b, k.root, k.store)[0]))
+        ok, how = PC.asset_status(k.piece, k.d(), b["assets"][1])
+        self.assertFalse(ok)
+        self.assertIn("must be relative to the project, not absolute", how)
+        ok, how = PC.asset_status(k.piece, k.d(), dict(b["assets"][1], path="../outside.png"))
+        self.assertFalse(ok)
+        self.assertIn("leaves the project", how)
+
+    def test_symlink_out_of_the_project(self):
+        k = self.k
+        outside = k.tmp / "outside.png"
+        outside.write_bytes(b"\x89PNG synthetic")
+        (k.root / "img" / "link.png").symlink_to(outside)
+        ok, how = PC.asset_status(k.piece, k.d(), dict(k.piece.brief()["assets"][1], path="img/link.png"))
+        self.assertFalse(ok)
+        self.assertIn("leaves the project", how)
 
     def test_every_asset_referenced(self):
         (self.k.root / "img" / "edge.png").write_bytes(b"png")
@@ -754,14 +937,26 @@ class Gate(unittest.TestCase):
         b["outline"][0]["assets"].append("A3")
         b["approval"] = None
         self.k.write_brief(b)
-        PC.approve_brief(self.k.piece, "Approved again.")
+        PC.approve_brief(self.k.piece, "Approved again, fine.")
+        k = self.k
+        PC.ingest("check", k.check_json(), str(k.draft))
+        for inst in ("voice", "facts", "coldread"):
+            PC.ingest(inst, k.artifact(inst), str(k.draft))
+        art = k.artifact("requirements")
+        art["assets"].append({"id": "A3", "referenced_at": None, "file_exists": True})
+        art["findings"] = [{"id": "q001", "code": "REQ-ASSET", "severity": "warn", "line": 1,
+                            "excerpt": "# Sharpening", "message": "No edge picture.", "evidence": ["A3"],
+                            "fix": None, "status": "open"}]
+        PC.ingest("requirements", art, str(k.draft))
         c = self.assertOnlyFails("every asset referenced in the draft")
         self.assertIn("A3", c.detail)
 
     def test_in_draft_table_needs_its_block(self):
         k = self.k
         k.draft.write_text(k.draft.read_text().replace("| Grit | Use |", "Grit and use:"), encoding="utf-8")
-        self.assertFalse(self.conds()["every asset file exists"].ok)
+        c = self.conds()["every asset file exists"]
+        self.assertFalse(c.ok)
+        self.assertIn("A1 line %d after the reference is not a table" % k.line_of("Grit and use:"), c.detail)
 
     def test_cold_reader_would_act(self):
         art = self.k.artifact("coldread")
@@ -780,7 +975,7 @@ class Gate(unittest.TestCase):
         art = {"schema": PC.SCHEMA_AUDIT, "instrument": "external", "draft_sha256": k.d().sha,
                "reader": {"kind": "external", "model": "grok"}, "findings": [], "status": "inconclusive",
                "detail": "the reader timed out after 600s"}
-        PC.ingest("external", art, str(k.draft))
+        k.ingest_external(art)
         c = self.assertOnlyFails("external reader ok")
         self.assertIn("inconclusive", c.detail)
         PC.waive("external:status", "Grok is down today, go ahead.", str(k.draft))
@@ -791,8 +986,11 @@ class Gate(unittest.TestCase):
     def test_external_ok_passes(self):
         k = self.k
         k.store.dial_set("external.enabled", True)
-        PC.ingest("external", k.artifact("external"), str(k.draft))
-        self.assertTrue(all(c.ok for c in self.conds().values()))
+        k.ingest_external(k.artifact("external"))
+        conds = self.conds()
+        self.assertTrue(all(c.ok for c in conds.values()), [c.line() for c in conds.values() if not c.ok])
+        self.assertIn("not bound to the brief, since its pack carries no brief content",
+                      conds["external reader ok"].detail)
 
     def test_stale_audits_after_edit(self):
         k = self.k
@@ -801,6 +999,322 @@ class Gate(unittest.TestCase):
         for inst in PC.READERS:
             self.assertFalse(conds["%s artifact for the current draft" % inst].ok)
         self.assertTrue(conds["brief approved and unchanged"].ok)
+
+
+def _forge(kit, inst, art):
+    """Write an artifact into the audits directory by hand and forge the log line that records its hash."""
+    import hashlib
+    d = kit.d()
+    adir = kit.piece.audit_dir(d.sha)
+    adir.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(art, indent=2) + "\n").encode("utf-8")
+    path = adir / ("%s.json" % inst)
+    path.write_bytes(data)
+    rel = path.relative_to(kit.piece.dir).as_posix()
+    with open(kit.piece.log_file, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"at": "2026-01-01T00:00:00Z", "event": "ingest", "instrument": inst,
+                             "draft_sha256": d.sha, "source": "pv external run" if inst == "external" else "x",
+                             "file": rel, "file_sha256": hashlib.sha256(data).hexdigest()}) + "\n")
+    return path
+
+
+class GateBindings(unittest.TestCase):
+    """Each artifact is bound to the voice, the brief and the log entry it was stored under."""
+
+    def setUp(self):
+        self.k = K.Kit()
+        self.k.ingest_all()
+
+    def tearDown(self):
+        self.k.close()
+
+    def conds(self):
+        return {c.name: c for c in PC.gate(self.k.piece)[0]}
+
+    def readers_fail(self, conds, fragment, readers=PC.READERS):
+        for inst in readers:
+            c = conds["%s artifact for the current draft" % inst]
+            self.assertFalse(c.ok, inst)
+            self.assertIn(fragment, c.detail, inst)
+
+    # The voice the gate judges against.
+
+    def test_gate_with_no_voice_fails_closed(self):
+        import os
+        os.environ["PLAINVOICE_HOME"] = str(self.k.tmp / "no-voice-here")
+        conds = self.conds()
+        self.assertFalse(conds["a voice resolves"].ok)
+        self.assertIn("no plainvoice 2 voice at %s" % (self.k.tmp / "no-voice-here"), conds["a voice resolves"].detail)
+        self.readers_fail(conds, "no plainvoice 2 voice resolves, so nothing confirms the voice")
+        r = run_pv("gate", "--draft", self.k.draft, env=dict(self.k.env, PLAINVOICE_HOME=os.environ["PLAINVOICE_HOME"]),
+                   cwd=self.k.root)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL  a voice resolves", r.stdout)
+        self.assertTrue(r.stdout.splitlines()[-1].startswith("Gate failed:"))
+
+    def test_gate_with_a_blank_voice_fails_closed(self):
+        import os
+        from plainvoice.voice import Store
+        blank = self.k.tmp / "blank-voice"
+        Store(blank).init("Nobody", summary="Blank.", registers={"workshop": "anything"})
+        os.environ["PLAINVOICE_HOME"] = str(blank)
+        conds = self.conds()
+        self.assertFalse(conds["a voice resolves"].ok)
+        self.assertIn("holds no confirmed corpus", conds["a voice resolves"].detail)
+        self.readers_fail(conds, "read against another voice than the one that resolves now")
+
+    def test_changed_rules_name_the_rules(self):
+        self.k.store.rule_add({"id": "r-no-honestly", "title": "No honestly", "statement": "Drop honestly.",
+                               "kind": "ban", "severity": "warn", "scope": "sentence",
+                               "patterns": [{"regex": r"\bhonestly\b", "flags": "i", "note": ""}]})
+        self.readers_fail(self.conds(), "the rules of the voice changed since it was read, so a new audit is due")
+
+    def test_changed_dials_name_the_dials(self):
+        self.k.store.dial_set("facts.connective_max_share", 0.2)
+        self.readers_fail(self.conds(), "the dials of the voice changed since it was read")
+
+    def test_pairs_flags_and_corpus_keep_the_audit(self):
+        k = self.k
+        k.store.teach_add("Every knife deserves a little love on the stone.", comment="No.", labels=["lexicon"])
+        extra = k.tmp / "strop.md"
+        extra.write_text("I strop the paring knife on an old belt after the fine stone.\n", encoding="utf-8")
+        k.store.corpus_add(extra, "own-hand", "workshop")
+        conds = self.conds()
+        self.assertTrue(all(c.ok for c in conds.values()), [c.line() for c in conds.values() if not c.ok])
+
+    # The brief each reader read against.
+
+    def test_changed_and_reapproved_brief_refuses_old_artifacts(self):
+        k = self.k
+        old = PC.brief_sha(k.piece.brief())
+        b = k.piece.brief()
+        b["requirements"][0]["text"] = "Name the grit that restores a dull edge and the one that polishes it"
+        b["call_to_action"] = "Buy a combination stone and sharpen every knife this weekend"
+        b["audience"]["who"] = "Home cooks who own a full block of knives"
+        b["facts"][0]["claim"] = "A 1000 grit stone restores a dull edge in about ten minutes, often less."
+        b["approval"] = None
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Yes, the new brief is right.")
+        new = PC.brief_sha(k.piece.brief())
+        conds = self.conds()
+        self.assertTrue(conds["brief approved and unchanged"].ok)
+        for inst in PC.BRIEF_BOUND:
+            c = conds["%s artifact for the current draft" % inst]
+            self.assertFalse(c.ok, inst)
+            self.assertIn("read against brief sha %s, but the approved brief is %s" % (old[:12], new[:12]), c.detail)
+        v = conds["voice artifact for the current draft"]
+        self.assertTrue(v.ok, v.line())
+        self.assertIn("not bound to the brief, since its pack carries no brief content", v.detail)
+        k.ingest_all()
+        conds = self.conds()
+        self.assertTrue(all(c.ok for c in conds.values()), [c.line() for c in conds.values() if not c.ok])
+
+    def test_brief_edit_before_reapproval_reports_only_the_brief(self):
+        k = self.k
+        b = k.piece.brief()
+        b["goal"] = "Get the reader to keep one knife sharp"
+        k.write_brief(b)
+        failed = sorted(n for n, c in self.conds().items() if not c.ok)
+        self.assertEqual(failed, ["brief approved and unchanged"])
+
+    def test_voice_pack_carries_no_brief_content(self):
+        from plainvoice import pack as PK
+        k = self.k
+        text = PK.reader_pack("voice", str(k.draft), k.piece)
+        b = k.piece.brief()
+        for value in (b["goal"], b["call_to_action"], b["angle"], b["audience"]["who"], b["facts"][0]["claim"],
+                      b["requirements"][0]["text"]):
+            self.assertNotIn(value, text)
+
+    def test_brief_with_errors(self):
+        k = self.k
+        b = k.piece.brief()
+        b["goal"] = ""
+        k.write_brief(b)
+        c = self.conds()["brief approved and unchanged"]
+        self.assertFalse(c.ok)
+        self.assertEqual(c.detail, "the brief has 1 error; run pv brief validate")
+
+    # Files written by hand.
+
+    def test_forged_log_line_around_an_invalid_artifact(self):
+        k = self.k
+        art = k.artifact("voice")
+        art["paragraphs"] = art["paragraphs"][1:]
+        art["pv"] = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())["pv"]
+        _forge(k, "voice", art)
+        c = self.conds()["voice artifact for the current draft"]
+        self.assertFalse(c.ok)
+        self.assertIn("the stored file no longer passes ingest with 1 problem, the first is paragraphs is missing",
+                      c.detail)
+
+    def test_forged_log_line_around_a_defect_with_a_warn(self):
+        k = self.k
+        art = _defect(k, k.artifact("voice"), "warn")
+        art["pv"] = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())["pv"]
+        _forge(k, "voice", art)
+        c = self.conds()["voice artifact for the current draft"]
+        self.assertFalse(c.ok)
+        self.assertIn("no block finding covers the candidate's text", c.detail)
+
+    def test_forged_artifact_without_pv_block(self):
+        _forge(self.k, "coldread", self.k.artifact("coldread"))
+        c = self.conds()["coldread artifact for the current draft"]
+        self.assertFalse(c.ok)
+        self.assertIn("records no voice fingerprint", c.detail)
+
+    def test_forged_waiver_with_a_hash_line_only(self):
+        import hashlib
+        k = self.k
+        PC.ingest("voice", _block_on(k, k.artifact("voice"), "Hold the blade"), str(k.draft))
+        f = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())["findings"][-1]
+        forged = [{"finding": "voice:v009", "instrument": "voice", "id": "v009", "code": f["code"], "line": f["line"],
+                   "excerpt": f["excerpt"], "quote": "That is fine by me.", "by": "author", "at": "x",
+                   "draft_sha256": k.d().sha}]
+        data = (json.dumps(forged) + "\n").encode("utf-8")
+        p = k.piece.audit_dir(k.d().sha) / "waivers.json"
+        p.write_bytes(data)
+        with open(k.piece.log_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "x", "file": p.relative_to(k.piece.dir).as_posix(),
+                                 "file_sha256": hashlib.sha256(data).hexdigest()}) + "\n")
+        self.assertFalse(self.conds()["zero open block findings across the readers"].ok)
+
+    def test_hand_ingested_external_is_refused(self):
+        k = self.k
+        with self.assertRaises(PvError) as cm:
+            PC.ingest("external", k.artifact("external"), str(k.draft))
+        self.assertIn("external artifacts come only from pv external run", str(cm.exception))
+        path = k.tmp / "external.json"
+        path.write_text(json.dumps(k.artifact("external")), encoding="utf-8")
+        r = run_pv("audit", "ingest", "external", path, "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("external artifacts come only from pv external run", r.stderr)
+        self.assertFalse((k.piece.audit_dir(k.d().sha) / "external.json").exists())
+
+    def test_external_stored_outside_pv_external_run_does_not_count(self):
+        k = self.k
+        k.store.dial_set("external.enabled", True)
+        art = k.artifact("external")
+        art["pv"] = PC.pv_block(k.piece, k.ctx(), "pv audit ingest")
+        PC._store_artifact(k.piece, k.d(), "external", art, "pv audit ingest")
+        c = self.conds()["external reader ok"]
+        self.assertFalse(c.ok)
+        self.assertIn("the log does not show it came from pv external run", c.detail)
+
+    # Conditions pv computes alone.
+
+    def test_draft_length_within_the_brief(self):
+        k = self.k
+        words = k.d().doc.word_count()
+        c = self.conds()["draft length within the brief"]
+        self.assertTrue(c.ok)
+        self.assertEqual(c.detail, "%d words as pv counts them, the brief asks 80 to 600" % words)
+        b = k.piece.brief()
+        b["length"] = {"min": words + 1, "max": words + 500}
+        b["approval"] = None
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Make it longer then.")
+        k.ingest_all()
+        failed = sorted(n for n, c in self.conds().items() if not c.ok)
+        self.assertEqual(failed, ["draft length within the brief"])
+        self.assertIn("the brief asks %d to %d" % (words + 1, words + 500),
+                      self.conds()["draft length within the brief"].detail)
+
+    def test_connective_dials_are_capped(self):
+        k = self.k
+        k.store.dial_set("facts.connective_max_share", 1.0)
+        k.store.dial_set("facts.connective_max_run", 100)
+        k.ingest_all()
+        art = k.artifact("facts")
+        for n in (1, 2, 3):
+            art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
+        PC.ingest("facts", art, str(k.draft))
+        conds = self.conds()
+        share, run = conds["connective share within dials"], conds["connective run within dials"]
+        self.assertFalse(share.ok)
+        self.assertIn("against a maximum of 0.25 (the dial says 1.0, and pv caps it at 0.25)", share.detail)
+        self.assertFalse(run.ok)
+        self.assertIn("longest run 3 against a maximum of 2 (the dial says 100, and pv caps it at 2)", run.detail)
+
+    def test_unmet_requirement_excused_by_waiver(self):
+        k = self.k
+        art = k.artifact("requirements")
+        art["requirements"][1]["met"] = False
+        art["findings"] = [{"id": "q001", "code": "REQ-UNMET", "severity": "block", "line": 1,
+                            "excerpt": "# Sharpening", "message": "No picture of the angle.", "evidence": ["Q2"],
+                            "fix": None, "status": "open"}]
+        PC.ingest("requirements", art, str(k.draft))
+        self.assertFalse(self.conds()["every requirement met"].ok)
+        PC.waive("requirements:q001", "The table is picture enough.", str(k.draft))
+        c = self.conds()["every requirement met"]
+        self.assertTrue(c.ok, c.line())
+        self.assertIn("1 excused by waiver", c.detail)
+
+
+class Protected(unittest.TestCase):
+    def test_names(self):
+        self.assertEqual(PC.PROTECTED_NAMES, ("audits", "log.jsonl", "waivers.json"))
+
+    def test_paths(self):
+        base = "/p/.plainvoice/pieces/whetstone"
+        for path in (base + "/log.jsonl", base + "/audits", base + "/audits/0123456789ab/voice.json",
+                     base + "/audits/0123456789ab/waivers.json", base + "/audits/0123456789ab/draft.md"):
+            self.assertTrue(PC.is_protected_path(path), path)
+        for path in (base + "/brief.json", base + "/piece.json", "/p/drafts/log.jsonl", "/p/waivers.json",
+                     "/p/.plainvoice/voice/rules.json", "/p/.plainvoice/pieces"):
+            self.assertFalse(PC.is_protected_path(path), path)
+
+
+class CliErrors(unittest.TestCase):
+    """An OSError or a not-found exits 2 with one line. Exit 1 is kept for a failed gate or a rejected ingest."""
+
+    def setUp(self):
+        self.k = K.Kit()
+
+    def tearDown(self):
+        import os
+        for p in (self.k.piece.dir, self.k.piece.log_file):
+            if p.exists():
+                os.chmod(p, 0o755 if p.is_dir() else 0o644)
+        self.k.close()
+
+    def assertOneLine(self, r):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_ingest_a_directory(self):
+        k = self.k
+        r = run_pv("audit", "ingest", "voice", k.root / "img", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertOneLine(r)
+        self.assertIn("cannot read", r.stderr)
+
+    def test_ingest_a_missing_file(self):
+        k = self.k
+        r = run_pv("audit", "ingest", "voice", k.tmp / "nope.json", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertOneLine(r)
+        self.assertIn("no such file", r.stderr)
+
+    def test_unreadable_log(self):
+        import os
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        k = self.k
+        os.chmod(k.piece.log_file, 0)
+        r = run_pv("gate", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertOneLine(r)
+        self.assertIn("cannot read %s" % k.piece.log_file, r.stderr)
+
+    def test_read_only_piece_directory(self):
+        import os
+        if os.geteuid() == 0:
+            self.skipTest("root writes anywhere")
+        k = self.k
+        k.ingest_all()
+        os.chmod(k.piece.log_file, 0o444)
+        r = run_pv("waive", "voice:v001", "--quote", "Leave it as it is.", env=k.env, cwd=k.root)
+        self.assertOneLine(r)
+        self.assertIn("cannot write", r.stderr)
 
 
 class FindingsAndWaive(unittest.TestCase):
@@ -844,14 +1358,26 @@ class FindingsAndWaive(unittest.TestCase):
         k = self.k
         r = run_pv("waive", "voice:v001", "--quote", " ", env=k.env, cwd=k.root)
         self.assertEqual(r.returncode, 2)
-        r = run_pv("waive", "voice:v404", "--quote", "x", env=k.env, cwd=k.root)
+        r = run_pv("waive", "voice:v001", "--quote", "x", env=k.env, cwd=k.root)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("at least 3 of the author's own words", r.stderr)
+        self.assertFalse((k.piece.audit_dir(k.d().sha) / "waivers.json").exists())
+        r = run_pv("waive", "voice:v404", "--quote", "Leave it be.", env=k.env, cwd=k.root)
         self.assertEqual(r.returncode, 2)
         self.assertIn("no finding voice:v404", r.stderr)
 
+    def test_waive_prints_author_decision_first(self):
+        k = self.k
+        r = run_pv("waive", "voice:v001", "--quote", "Water is fine, leave it.", env=k.env, cwd=k.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first = r.stdout.splitlines()[0]
+        self.assertEqual(first, 'AUTHOR DECISION waive voice:v001 warn VOICE-READ on line %d, "I soak the stone in '
+                                'water" in piece whetstone' % k.line_of("I soak the stone"))
+
     def test_waive_twice_refused(self):
-        PC.waive("voice:v001", "fine", str(self.k.draft))
+        PC.waive("voice:v001", "That is fine.", str(self.k.draft))
         with self.assertRaises(PvError):
-            PC.waive("voice:v001", "fine again", str(self.k.draft))
+            PC.waive("voice:v001", "That is fine again.", str(self.k.draft))
 
     def test_check_block_cannot_be_waived(self):
         k = self.k
@@ -908,13 +1434,16 @@ class Pieces(unittest.TestCase):
         r = run_pv("piece", "find", "drafts/whetstone.md", env=k.env, cwd=k.root)
         self.assertEqual(r.stdout.strip(), "whetstone drafts/whetstone.md")
         r = run_pv("piece", "find", "README.md", env=k.env, cwd=k.root)
-        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertIn("no piece owns README.md", r.stderr)
         r = run_pv("piece", "path", "whetstone", env=k.env, cwd=k.root)
         self.assertEqual(r.stdout.strip(), str(k.piece.dir.resolve()))
 
     def test_list_gate_states(self):
         k = self.k
-        PC.approve_brief(k.piece, "yes")
+        PC.approve_brief(k.piece, "Yes, write it.")
         k.ingest_all()
         self.assertEqual(PC.gate_state(k.piece), "pass")
         b = k.piece.brief()

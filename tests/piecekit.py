@@ -272,3 +272,15 @@ class Kit:
         PC.ingest("check", self.check_json(), str(self.draft))
         for inst in PC.READERS:
             PC.ingest(inst, self.artifact(inst), str(self.draft))
+
+    def ingest_external(self, art):
+        """Validate and store an external artifact the way pv external run does after a reply."""
+        from plainvoice import external as X
+        ctx = PC.Ctx(self.piece, self.d())
+        problems, _ = PC.validate_artifact("external", art, ctx)
+        if problems:
+            raise PC.Rejected("external", "(in memory)", problems)
+        return X._store(self.piece, ctx, art)
+
+    def log_events(self):
+        return [json.loads(x) for x in self.piece.log_file.read_text(encoding="utf-8").splitlines()]
