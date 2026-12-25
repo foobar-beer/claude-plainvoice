@@ -1,0 +1,232 @@
+"""The external reader adapter, driven by fake commands. The real grok is never called."""
+
+import json
+import os
+import sys
+import time
+import unittest
+
+import piecekit as K
+from helpers import run_pv
+from plainvoice import external as X
+from plainvoice import piece as PC
+
+GENERIC = """
+import sys, pathlib
+pathlib.Path({log!r}).write_text(sys.stdin.read())
+{body}
+"""
+
+GROK = """
+import sys, pathlib
+args = sys.argv[1:]
+with open({log!r}, "a") as fh:
+    fh.write(" ".join(args) + "\\n")
+if args[:1] == ["models"]:
+    print({banner!r})
+    sys.exit(0)
+if "--single" in args or "-p" in args:
+    print("error: the argument '--single' cannot be used with '--prompt-file'", file=sys.stderr)
+    sys.exit(2)
+prompt = open(args[args.index("--prompt-file") + 1]).read()
+pathlib.Path({prompt_log!r}).write_text(prompt)
+{body}
+"""
+
+
+class External(unittest.TestCase):
+    def setUp(self):
+        self.k = K.Kit()
+        self.bin = self.k.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.k.tmp / "fake.log"
+        self.prompt_log = self.k.tmp / "prompt.log"
+        self.env = {k: v for k, v in os.environ.items() if k != "XAI_API_KEY"}
+        self.reply = self.k.tmp / "reply.txt"
+
+    def tearDown(self):
+        self.k.close()
+
+    def fake(self, name, template, body, banner="You are logged in with grok.com."):
+        p = self.bin / name
+        p.write_text("#!%s\n" % sys.executable + template.format(log=str(self.log), body=body, banner=banner,
+                                                                  prompt_log=str(self.prompt_log)))
+        p.chmod(0o755)
+        self.k.store.dial_set("external.enabled", True)
+        return p
+
+    def generic(self, body):
+        p = self.fake("reader", GENERIC, body)
+        self.k.store.dial_set("external.command", [str(p)])
+        return p
+
+    def grok(self, body, banner="You are logged in with grok.com."):
+        p = self.fake("grok", GROK, body, banner)
+        self.k.store.dial_set("external.command", [str(p), "--single"])
+        return p
+
+    def reply_with(self, obj, before="Here is my read of the draft.\n"):
+        self.reply.write_text(before + json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+        return "print(open(%r).read())" % str(self.reply)
+
+    def run_ext(self, timeout=20, env=None):
+        return X.run(self.k.piece, timeout=timeout, env=env or self.env, sleep=lambda s: None)
+
+    def stored(self):
+        return json.loads((self.k.piece.audit_dir(self.k.d().sha) / "external.json").read_text())
+
+    def raw(self):
+        return (self.k.piece.audit_dir(self.k.d().sha) / "external.raw.txt").read_text()
+
+    def test_ok_generic_on_stdin(self):
+        self.generic(self.reply_with(self.k.external()))
+        status, detail, path = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        art = self.stored()
+        self.assertEqual(art["status"], "ok")
+        self.assertEqual(art["reader"]["kind"], "external")
+        self.assertEqual(art["findings"][0]["id"], "x001")
+        self.assertIn("Here is my read", self.raw())
+        prompt = self.log.read_text()
+        self.assertIn("# Reader pack (external)", prompt)
+        self.assertNotIn(K.CORPUS_A.split("\n")[0], prompt)
+        self.assertNotIn(str(self.k.voice_dir), prompt)
+
+    def test_ok_grok_drops_single_and_uses_prompt_file(self):
+        self.grok(self.reply_with(self.k.external()))
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(calls[0], "models")
+        run_args = calls[1].split()
+        self.assertNotIn("--single", run_args)
+        self.assertIn("--prompt-file", run_args)
+        for flag in ("--output-format", "--max-turns", "--permission-mode", "--disable-web-search",
+                     "--no-subagents", "--no-memory"):
+            self.assertIn(flag, run_args)
+        self.assertIn("# Reader pack (external)", self.prompt_log.read_text())
+
+    def test_first_json_object_is_taken(self):
+        obj = self.k.external()
+        self.generic(self.reply_with(obj, before='Notes first {"aside": true} then the artifact.\n'))
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+
+    def test_timeout_is_inconclusive(self):
+        self.generic("import subprocess\nsubprocess.run(['sleep', '30'])\nprint('{}')")
+        t0 = time.time()
+        status, detail, _ = self.run_ext(timeout=1)
+        self.assertLess(time.time() - t0, 10)
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("timed out after 1s", detail)
+        self.assertEqual(self.stored()["status"], "inconclusive")
+        self.assertEqual(self.stored()["findings"], [])
+        self.assertTrue((self.k.piece.audit_dir(self.k.d().sha) / "external.raw.txt").exists())
+
+    def test_garbage_is_inconclusive(self):
+        self.generic("print('{not json at all, [broken')")
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("holds no JSON object", detail)
+        self.assertEqual(self.raw().strip(), "{not json at all, [broken")
+
+    def test_refusal_is_inconclusive(self):
+        self.generic("print(\"I can't help with reviewing this draft.\")")
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("I can't help", detail)
+        self.assertEqual(self.stored()["findings"], [])
+
+    def test_empty_reply_is_inconclusive(self):
+        self.generic("pass")
+        status, detail, _ = self.run_ext()
+        self.assertEqual((status, detail), ("inconclusive", "the reply was empty"))
+
+    def test_nonzero_exit_is_inconclusive(self):
+        self.generic("print('partial'); sys.stderr.write('quota hit'); sys.exit(3)")
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("exited 3", detail)
+        self.assertIn("quota hit", self.raw())
+
+    def test_invalid_artifact_is_inconclusive_with_problems(self):
+        obj = self.k.external()
+        obj["findings"][0]["excerpt"] = "Words the draft never had"
+        self.generic(self.reply_with(obj))
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("did not pass ingest", detail)
+        self.assertTrue(any("is not in the draft" in p for p in self.stored()["problems"]))
+
+    def test_draft_changed_during_run(self):
+        body = ("p = %r\nopen(p, 'a').write('A late line.\\n')\n" % str(self.k.draft)) + \
+            self.reply_with(self.k.external())
+        self.generic(body)
+        status, detail, _ = self.run_ext()
+        self.assertEqual((status, detail), ("inconclusive", "the draft changed while the reader ran"))
+
+    def test_refuses_grok_with_xai_api_key(self):
+        self.grok(self.reply_with(self.k.external()))
+        env = dict(self.env, XAI_API_KEY="xai-not-a-real-key")
+        status, detail, _ = self.run_ext(env=env)
+        self.assertEqual(status, "unavailable")
+        self.assertIn("XAI_API_KEY is set", detail)
+        self.assertFalse(self.log.exists(), "the fake grok must not run at all")
+
+    def test_grok_without_login_is_unavailable(self):
+        self.grok(self.reply_with(self.k.external()), banner="You are not logged in.")
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "unavailable")
+        self.assertIn("no signed-in session", detail)
+        self.assertEqual(self.log.read_text().splitlines(), ["models"] * X.PROBE_ATTEMPTS)
+
+    def test_missing_command_is_unavailable(self):
+        self.k.store.dial_set("external.enabled", True)
+        self.k.store.dial_set("external.command", [str(self.bin / "no-such-reader")])
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "unavailable")
+        self.assertIn("was not found", detail)
+
+    def test_prompt_file_token_for_generic_commands(self):
+        p = self.fake("reader", GENERIC, "import sys\nopen(%r, 'w').write(open(sys.argv[1]).read())\n%s" % (
+            str(self.prompt_log), self.reply_with(self.k.external())))
+        self.k.store.dial_set("external.command", [str(p), "{prompt_file}"])
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        self.assertEqual(self.log.read_text(), "")
+        self.assertIn("# Reader pack (external)", self.prompt_log.read_text())
+
+    def test_cli_last_line_and_exit_codes(self):
+        k = self.k
+        cases = [(self.reply_with(k.external()), "ok"), ("print('nothing useful')", "inconclusive")]
+        for body, word in cases:
+            self.generic(body)
+            r = run_pv("external", "run", "--piece", "whetstone", "--draft", k.draft, env=k.env, cwd=k.root)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.splitlines()[-1], word)
+        self.k.store.dial_set("external.command", [str(self.bin / "gone")])
+        r = run_pv("external", "run", "--piece", "whetstone", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "unavailable"))
+        r = run_pv("external", "run", "--piece", "nope", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertEqual(r.returncode, 2)
+
+    def test_gate_reads_the_external_status(self):
+        k = self.k
+        k.ingest_all()
+        self.generic("print('no artifact here')")
+        self.run_ext()
+        conds = {c.name: c for c in PC.gate(k.piece)[0]}
+        self.assertFalse(conds["external reader ok"].ok)
+        self.assertIn("inconclusive", conds["external reader ok"].detail)
+
+    def test_grok_argv(self):
+        argv = X.grok_argv(["grok", "--single", "-m", "grok-4"], "/tmp/p.md")
+        self.assertEqual(argv[:3], ["grok", "-m", "grok-4"])
+        self.assertNotIn("--single", argv)
+        argv = X.grok_argv(["grok", "--single", "inline prompt", "--max-turns", "9"], "/tmp/p.md")
+        self.assertNotIn("inline prompt", argv)
+        self.assertEqual(argv.count("--max-turns"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
