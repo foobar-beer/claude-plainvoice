@@ -1,6 +1,6 @@
 import unittest
 
-from helpers import L, L2, expand, load_cases
+from helpers import FIXTURES, L, L2, expand, load_cases
 
 from plainvoice import detect
 from plainvoice.check import check_text
@@ -51,6 +51,53 @@ class DetectorCases(unittest.TestCase):
                                         or src.find(f["excerpt"]) == f["start"]
                                         or src[f["start"]:f["end"]] in f["excerpt"])
                         self.assertIn(src[f["start"]:f["end"]], f["excerpt"])
+
+
+# Codes added or widened after the first review. Each needs a wider case base.
+WIDENED = ("R-RESTATE", "L-CLEFT", "L-META", "L-LESSON", "L-ANALOGY", "L-TEASER", "C-NOTBUT", "P-ANIM",
+           "T-ZEROREL", "A-APPOS", "L-MACHINE", "L-TRIAD")
+IGNORED_FOR_PROBES = {"R-SHORT", "R-ONELINE"}
+
+
+def load_probes(name):
+    rows = []
+    for line in (FIXTURES / name).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        codes, anchor, text = line.split(" | ", 2)
+        rows.append((set(codes.split(",")), anchor, text))
+    return rows
+
+
+class WidenedCases(unittest.TestCase):
+    def test_new_and_widened_codes_have_five_each_way(self):
+        for code in WIDENED:
+            with self.subTest(code=code):
+                self.assertGreaterEqual(len(CASES[code]["pos"]), 5)
+                self.assertGreaterEqual(len(CASES[code]["neg"]), 5)
+
+    def test_no_case_is_a_review_probe(self):
+        probes = {t for _, _, t in load_probes("probes_round1.txt")}
+        for code, case in CASES.items():
+            for text in case["pos"] + case["neg"]:
+                self.assertNotIn(expand(text), probes, code)
+
+
+class ReviewProbesRound1(unittest.TestCase):
+    """Each round 1 probe draws its intended code on its intended span."""
+
+    def test_each_probe_is_caught_on_the_intended_span(self):
+        rows = load_probes("probes_round1.txt")
+        self.assertEqual(len(rows), 26)
+        for codes, anchor, text in rows:
+            with self.subTest(text=text):
+                self.assertIn(anchor, text)
+                a = text.index(anchor)
+                b = a + len(anchor)
+                found = [f for f in check_text(text).findings if f["code"] not in IGNORED_FOR_PROBES]
+                on_span = [f for f in found if f["code"] in codes and f["start"] < b and f["end"] > a]
+                self.assertTrue(on_span, "%s not on %r; found %s" % (codes, anchor,
+                                                                    [(f["code"], f["excerpt"]) for f in found]))
 
 
 class Severities(unittest.TestCase):
@@ -144,7 +191,7 @@ FRESH_LINES = [
     'The refactor bought us almost nothing.',
     "Docker doesn't forgive sloppy layers.",
     'Your tests are lying to you.',
-    'The config file lives in your home directory.',
+    'The config loader insists on a trailing newline.',
     'This is where caching earns its place.',
     'Nothing about it is magic.',
     "Speed isn't the feature; reliability is.",

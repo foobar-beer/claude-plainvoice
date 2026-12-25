@@ -169,13 +169,14 @@ ISOLATION_ARTIFACTS = {"R-ONELINE"}
 
 
 def _empty_profile():
-    return {"words": 0, "sentences": 0, "triads": 0, "codes": {}, "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
+    return {"words": 0, "sentences": 0, "triads": 0, "vtriads": 0, "codes": {},
+            "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
 
 
 def _add_profile(into, part, sign=1):
     """Add one habit part into another, or take it away with sign=-1."""
-    for k in ("words", "sentences", "triads"):
-        into[k] += sign * part[k]
+    for k in ("words", "sentences", "triads", "vtriads"):
+        into[k] += sign * part.get(k, 0)
     for c, n in part["codes"].items():
         into["codes"][c] = into["codes"].get(c, 0) + sign * n
         if not into["codes"][c]:
@@ -756,7 +757,7 @@ class Store:
                 _HABIT_CACHE[key] = parts
                 return parts
         from .check import check_text, deep_merge, default_dials
-        from .detect import Ctx, find_triads, metric_sentences
+        from .detect import Ctx, find_triads, metric_sentences, verb_triads
         dials, rules = self.dials_override(), self.rules()
         merged = deep_merge(default_dials(), dials)
         parts = []
@@ -773,6 +774,10 @@ class Store:
                 sub(u.para)["sentences"] += 1
             for _, start, _ in find_triads(Ctx(doc, merged, include_quotes=True)):
                 sub(para_at(doc, start))["triads"] += 1
+            for u in doc.units:
+                if u.kind in ("sentence", "list-item", "blockquote"):
+                    for st, _ in verb_triads(doc.masked[u.start:u.end]):
+                        sub(u.para)["vtriads"] += 1
             for h in res.hits:
                 sp = sub(para_at(doc, h.start))
                 sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1

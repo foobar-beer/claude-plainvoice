@@ -268,13 +268,26 @@
         "The problem wasn't the code. It was the process.",
         "We are not slow, we are careful.",
         "It is not just fast, it is cheap.",
-        "This tool is more than a linter."
+        "This tool is more than a linter.",
+        "Monitoring isn't a nice-to-have; it's the only way you learn what production is doing.",
+        "We didn't rewrite the parser, we deleted half of it.",
+        "The gateway doesn't just cache responses, it rewrites them on the way out.",
+        "Forget the architecture diagrams, because the real system lives in the cron jobs.",
+        "It would be wrong to treat the outage as bad luck when it was a design choice.",
+        "The migration was less about speed and more about getting rid of a vendor.",
+        "They\u2019re not bugs, they are decisions somebody made under pressure.",
+        "The hardware was never the problem; the deployment script was."
       ],
       "neg": [
         "This is a bug and we will fix it.",
         "Nothing but rain all week in Brno.",
         "We are not sure yet.",
-        "I cannot help but laugh at it."
+        "I cannot help but laugh at it.",
+        "I don't know, it might work after a restart.",
+        "We didn't deploy on Friday, they told us.",
+        "Forgetting the password locked the account for an hour.",
+        "It would be easy to add a second region later.",
+        "The new disk is not full yet."
       ]
     },
     "C-RATHER": {
@@ -335,7 +348,12 @@
         "The scheduler doesn't care about your deadline.",
         "The linter is happy now.",
         "That module earns its keep.",
-        "The log tells you everything."
+        "The log tells you everything.",
+        "The old billing service yearns for retirement after twelve years of patches.",
+        "Our staging cluster has a short temper when you deploy on a Friday.",
+        "The build server has its moods.",
+        "The linter takes a dim view of nested ternaries.",
+        "The legacy queue dreams of a quiet retirement."
       ],
       "neg": [
         "The developer wants a warm start.",
@@ -343,7 +361,12 @@
         "We decided to ship on Friday.",
         "The problem lies in the parser.",
         "It was a matter of trust.",
-        "Someone knows the answer."
+        "Someone knows the answer.",
+        "The cache sits in front of the database.",
+        "My manager has a short temper on Mondays.",
+        "The config lives in the etc directory.",
+        "The device has a memory of four gigabytes.",
+        "She dreams of a quiet week without pages."
       ]
     },
     "T-ZEROREL": {
@@ -351,13 +374,20 @@
         "This is the tool I built last year.",
         "Here is a bug we found in March.",
         "The thing you need is a cache.",
-        "It is the code the team wrote."
+        "It is the code the team wrote.",
+        "That is the kind of bug you only see after a leap year.",
+        "The template gives you everything you need for a first deploy.",
+        "It was the sort of thing nobody writes down.",
+        "Backups were the one thing we never tested."
       ],
       "neg": [
         "This is the tool that I built last year.",
         "Here is a bug which we found in March.",
         "The cache wants a warm start.",
-        "We built the tool in March."
+        "We built the tool in March.",
+        "In the end we shipped the smaller version.",
+        "I spent the morning reading the old tickets.",
+        "The sort order of the list is wrong."
       ]
     },
     "A-APPOS": {
@@ -365,12 +395,21 @@
         "We shipped the patch, exactly the one the team asked for.",
         "It runs on a laptop, just a regular one.",
         "She picked the slow path, precisely the wrong one.",
-        "It is a cache, simply a map in memory."
+        "It is a cache, simply a map in memory.",
+        "We standardized on Terraform, the tool every new hire already knew.",
+        "The client is a single class, a thin wrapper around the HTTP calls.",
+        "The outage hit in late December, the week everyone was on holiday.",
+        "We picked the second option, the one we could ship by Friday."
       ],
       "neg": [
         "We shipped exactly the patch the team asked for.",
         "It is just fine.",
-        "He arrived, just in time."
+        "He arrived, just in time.",
+        "In the end, the tests passed on the second run.",
+        "When the disk filled up, the logger stopped writing.",
+        "We bought apples, the pears and a melon.",
+        "After lunch, the team rolled back the release.",
+        "The build failed, the tests timed out."
       ]
     },
     "L-MACHINE": {
@@ -380,8 +419,10 @@
         "At its core, this is a parser.",
         "Here's the thing about caches.",
         "Think of it as a map.",
-        "It is worth noting that the cache is cold.",
-        "That's where the scheduler comes in."
+        "That's where the scheduler comes in.",
+        "The design has stood the test of time across three rewrites.",
+        "Automated backups give the whole team peace of mind.",
+        "The new dashboard takes the guesswork out of capacity planning."
       ],
       "neg": [
         "We look at the details next.",
@@ -389,7 +430,10 @@
         "The core module parses input.",
         "Think about it for a day.",
         "The real world is messy.",
-        "The `robust` flag is a variable name here."
+        "The `robust` flag is a variable name here.",
+        "The real cause of the outage was an expired certificate.",
+        "The time on the server drifted by two minutes.",
+        "We test the restore every month."
       ]
     },
     "L-SIGNPOST": {
@@ -476,13 +520,20 @@
         "Pick red, green or blue. Use tabs, spaces or both. Ship on Monday, Tuesday or Friday.",
         "We cut scope, time, and money. We kept tests, docs, and logs. We added one, two, and three.",
         "Less code, fewer bugs, happier users.",
-        "Build once, run anywhere, sleep at night."
+        "Build once, run anywhere, sleep at night.",
+        "Small services are faster to build, faster to test and faster to ship.",
+        "The platform team promised no meetings, no tickets and no handoffs.",
+        "The worker reads the queue, retries failed jobs and writes a report every hour."
       ],
       "neg": [
         "We need speed, cost and safety.",
         "We need speed, cost and safety. The team wants tests, docs and examples.",
         "It is, in a word, boring.",
-        "We need speed, cost and safety. {FILL} The team wants tests, docs and examples. {FILL} Users ask for logs, metrics and traces."
+        "We need speed, cost and safety. {FILL} The team wants tests, docs and examples. {FILL} Users ask for logs, metrics and traces.",
+        "We need apples, pears and plums for the cake.",
+        "The service is fast to build and easy to test.",
+        "When the build fails, retries run and the page goes out.",
+        "We tried Redis, then Memcached and finally a plain map."
       ]
     },
     "V-RULE": {
@@ -518,6 +569,109 @@
         "Every test passed on Friday.",
         "> It is very fast.",
         "The `very` keyword is code."
+      ]
+    },
+    "R-RESTATE": {
+      "pos": [
+        "The proxy now keeps every rendered page in memory for an hour before it asks the origin again. Pages stay cached.",
+        "Each worker pulls the oldest message from the queue as soon as it finishes the one it holds. The queue drains itself.",
+        "Every handler now catches its own exceptions and writes the full error with the request id to the log. Errors get logged.",
+        "All of the services now read their settings from one central configuration file at startup. Config is centralized.",
+        "Every deploy now goes to one canary host first and waits ten minutes for the error rate to settle. Deploys are safer this way."
+      ],
+      "neg": [
+        "The proxy now keeps every rendered page in memory for an hour before it asks the origin again. Hit rates went from 40 to 85 percent.",
+        "The proxy keeps pages for an hour. Pages stay cached.",
+        "Each worker pulls the oldest message from the queue as soon as it finishes the one it holds. Does the queue ever drain?",
+        "Every handler now catches its own exceptions and writes the error to the log. Petra wrote the handlers in March.",
+        "All of the services now read their settings from one central configuration file at startup. Then we went home for the weekend.\n\nConfig is centralized."
+      ]
+    },
+    "L-CLEFT": {
+      "pos": [
+        "What really counts is whether the on-call engineer can read the alert at three in the morning.",
+        "The thing is, nobody reads the runbook until something is already on fire.",
+        "Consistency across the whole codebase is what matters in a project this size.",
+        "What the team needed was a way to roll back without waking anyone up.",
+        "What surprised me was how little the users cared about the new colors.",
+        "The key is to keep each migration small enough to roll back."
+      ],
+      "neg": [
+        "Speed matters in a project this size.",
+        "What did the team need to roll back safely?",
+        "I asked what matters to the on-call engineer and wrote it down.",
+        "The thing broke on Tuesday after the update.",
+        "The key opens the server room on the second floor."
+      ]
+    },
+    "L-META": {
+      "pos": [
+        "Let me explain how the retry budget works before we change it.",
+        "As mentioned earlier, the cache sits in front of the database.",
+        "This brings us to the question of who owns the alerts.",
+        "It's worth pointing out that the old API still answers.",
+        "It is worth noting that the cache is cold.",
+        "Now that we've covered the basics, the deploy flow should make sense.",
+        "In the next section we set up the staging cluster.",
+        "As you'll see, the config is mostly defaults."
+      ],
+      "neg": [
+        "Let me know if the build breaks again.",
+        "We will see the new numbers on Monday.",
+        "Before we shipped, we froze the main branch for two days.",
+        "The section of the cable under the floor was damaged.",
+        "It is worth the money if you deploy every day."
+      ]
+    },
+    "L-LESSON": {
+      "pos": [
+        "The lesson here is that alerts need owners.",
+        "That outage taught us to keep the runbook next to the dashboard.",
+        "What I took from the whole thing is that small releases are cheaper.",
+        "At the end of the day, the users only care whether the page loads.",
+        "If there's one thing to remember, it is that backups need restores.",
+        "In the end, a boring stack is what lets a small team sleep."
+      ],
+      "neg": [
+        "In the end we shipped the smaller version and added the rest later.",
+        "It turns out the timeout was set in two places.",
+        "She teaches a night class on networking.",
+        "The lessons were held in the basement on Thursdays.",
+        "At the end of the hall there is a server room."
+      ]
+    },
+    "L-ANALOGY": {
+      "pos": [
+        "Imagine a library where every book reshelves itself after you read it.",
+        "Think of the scheduler as a traffic controller for your jobs.",
+        "Bash is the duct tape of the operations world.",
+        "The circuit breaker works like a fuse in your house.",
+        "Picture a warehouse with a thousand doors and one forklift.",
+        "A feature flag is like a light switch for code."
+      ],
+      "neg": [
+        "I can't imagine running this without backups.",
+        "The picture on the dashboard shows the last hour.",
+        "It looks like the build failed again.",
+        "Think about the cost before you add another region.",
+        "Prague is the capital of the Czech Republic."
+      ]
+    },
+    "L-TEASER": {
+      "pos": [
+        "But here's the catch.",
+        "So that's where things went wrong.",
+        "And this is the part nobody mentions.",
+        "Why?",
+        "Any guesses?",
+        "And then it got worse."
+      ],
+      "neg": [
+        "Why does the build take forty minutes?",
+        "Is the cache warm?",
+        "So we moved the cron job to the morning shift.",
+        "But the patch from March still applies cleanly.",
+        "And that build took nine minutes, which is twice what it took in January."
       ]
     }
   }
