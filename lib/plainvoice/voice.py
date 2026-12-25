@@ -143,11 +143,14 @@ class Txn:
 def audit_capture(store, draft_path, span):
     """What an audit had done with this line when the author flagged it.
 
-    Returns (audit_seen, audit_caught). The piece workspace records audits
-    per draft; until it exists nothing has been audited, so both are False.
-    The pieces task fills this in from the stored audit artifacts.
+    Returns (audit_seen, audit_caught). Seen means a stored reader audit of a
+    version of this draft held the text, caught means one of its findings
+    overlapped it. Without a draft or a located span both are False.
     """
-    return False, False
+    if not draft_path or span is None:
+        return False, False
+    from .piece import audit_capture as piece_capture
+    return piece_capture(draft_path, span)
 
 
 _HABIT_CACHE = {}
