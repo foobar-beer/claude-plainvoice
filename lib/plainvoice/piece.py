@@ -873,7 +873,7 @@ def _validate_findings(inst, art, ctx, P):
             P("%s line %r must be a line number of 1 or more" % (w, line))
             ok, line = False, None
         elif line > ctx.draft.n_lines:
-            P("%s line %d is past the end of the draft, which has %d lines" % (w, line, ctx.draft.n_lines))
+            P("%s line %d is past the end of the draft, which has %s" % (w, line, _plural(ctx.draft.n_lines, "line")))
             ok, line = False, None
         ex = f.get("excerpt")
         start = None
@@ -1065,8 +1065,8 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             else:
                 passages.add(passage)
         if len(passages) < need:
-            P("%s compared_with names %s; the corpus has %d passages, so name %d different ones"
-              % (w, _plural(len(passages), "distinct passage"), vindex.n_passages, need))
+            P("%s compared_with names %s; the corpus has %s, so name %d different ones"
+              % (w, _plural(len(passages), "distinct passage"), _plural(vindex.n_passages, "passage"), need))
         if verdict == "no":
             a, b = want[para]
             if not any(a <= f["line"] <= b for f, _ in located):
@@ -1219,7 +1219,7 @@ def _validate_requirements(art, ctx, P):
             where = []
         for x in where:
             if not 1 <= x <= ctx.draft.n_lines:
-                P("%s where names line %d, outside the draft's %d lines" % (w, x, ctx.draft.n_lines))
+                P("%s where names line %d, outside the draft's %s" % (w, x, _plural(ctx.draft.n_lines, "line")))
         if r.get("met") is True and not where:
             P(w + " is met, so where must list the lines that meet it")
         if not _nonempty(r.get("why")):
@@ -1715,8 +1715,9 @@ def gate(piece, store=None):
                 for d in voice.get("dispositions") or [] if isinstance(d.get("check"), dict)}
         open_c = [c["id"] for c in ctx.candidates() if (c["code"], c["start"], c["end"]) not in done]
         add("every check candidate dispositioned", not open_c,
-            "%d of %d candidates have no disposition: %s" % (len(open_c), len(ctx.candidates()), _ids(open_c, 8))
-            if open_c else "%d candidates" % len(ctx.candidates()))
+            "%d of %s have no disposition: %s" % (len(open_c), _plural(len(ctx.candidates()), "candidate"),
+                                                _ids(open_c, 8))
+            if open_c else _plural(len(ctx.candidates()), "candidate"))
 
     facts = arts.get("facts")
     fd = dials.get("facts", {})
@@ -1729,13 +1730,13 @@ def gate(piece, store=None):
         by_unit = {e.get("unit"): e for e in facts.get("map") or [] if isinstance(e, dict)}
         uncovered = [str(u.n) for u in units if u.n not in by_unit or by_unit[u.n].get("text_sha") != text_sha(u.text)]
         add("fact map covers every unit", not uncovered,
-            "unit %s not mapped" % _ids(uncovered, 8) if uncovered else "%d units" % len(units))
+            "unit %s not mapped" % _ids(uncovered, 8) if uncovered else _plural(len(units), "unit"))
         classes = [by_unit[u.n].get("class") if u.n in by_unit else None for u in units]
         n_conn = sum(1 for c in classes if c == "connective")
         share = n_conn / len(units) if units else 0.0
         mx = fd.get("connective_max_share", 0.10)
         add("connective share within dials", share <= mx + 1e-9,
-            "%d of %d units, %.3f against a maximum of %s" % (n_conn, len(units), share, mx))
+            "%d of %s, %.3f against a maximum of %s" % (n_conn, _plural(len(units), "unit"), share, mx))
         run = best = 0
         for c in classes:
             run = run + 1 if c == "connective" else 0
@@ -1781,17 +1782,17 @@ def gate(piece, store=None):
                 else:
                     unmet.append("%s unmet" % rid)
         add("every requirement met", not unmet,
-            (_ids(unmet, 6) if unmet else "%d requirements" % len(got)) +
+            (_ids(unmet, 6) if unmet else _plural(len(got), "requirement")) +
             (", %d excused by waiver" % excused if excused else ""))
     assets = [a for a in (brief or {}).get("assets") or [] if isinstance(a, dict) and isinstance(a.get("id"), str)]
     no_file = ["%s %s" % (a["id"], a["path"]) if (a.get("path") or "").strip() else "%s in-draft block" % a["id"]
                for a in assets if not asset_exists(piece, draft, a)]
     add("every asset file exists", not no_file,
-        "missing %s" % ", ".join(no_file) if no_file else "%d assets" % len(assets))
+        "missing %s" % ", ".join(no_file) if no_file else _plural(len(assets), "asset"))
     no_ref = [a["id"] for a in assets if asset_reference(draft, a) is None]
     add("every asset referenced in the draft", not no_ref,
         "no reference to %s (an HTML comment holding the id, or the image path)" % ", ".join(no_ref)
-        if no_ref else "%d assets" % len(assets))
+        if no_ref else _plural(len(assets), "asset"))
 
     cold = arts.get("coldread")
     if cold is None:

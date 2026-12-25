@@ -91,14 +91,16 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
             if ex:
                 out += ["", "%s examples:" % label, ""] + ["- %s" % normalize_ws(e) for e in ex]
     if dropped_ex:
-        notes.append("%d rule examples that repeat held-out text are left out" % dropped_ex)
+        notes.append("%s that %s held-out text %s left out" % (PC._plural(dropped_ex, "rule example"),
+                                                              "repeats" if dropped_ex == 1 else "repeat",
+                                                              "is" if dropped_ex == 1 else "are"))
 
     items = store.items()
     pairs = [i for i in items if i["_kind"] == "pair" and not (exclude_heldout and i.get("split") == "heldout")]
     flags = [i for i in items if i["_kind"] == "flag" and not (exclude_heldout and i.get("split") == "heldout")]
     if exclude_heldout:
         n_held = sum(1 for i in items if i.get("split") == "heldout")
-        notes.append("%d held-out pairs and flags are left out" % n_held)
+        notes.append("%d held-out %s left out" % (n_held, "item is" if n_held == 1 else "pairs and flags are"))
     out += ["", "## Pairs (%d)" % len(pairs), "",
             "Each pair is a machine passage the author rejected, then the author's own version and the reason."]
     for p in pairs:
@@ -120,9 +122,11 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
                 continue
             kept.append((e, text))
         if dropped:
-            notes.append("%d corpus files that hold held-out pair text are left out" % dropped)
+            notes.append("%s that %s held-out pair text %s left out" % (PC._plural(dropped, "corpus file"),
+                                                                   "holds" if dropped == 1 else "hold",
+                                                                   "is" if dropped == 1 else "are"))
         words = sum(len(t.split()) for _, t in kept)
-        out += ["", "## Corpus (%d files, about %d words)" % (len(kept), words), "",
+        out += ["", "## Corpus (%s, about %d words)" % (PC._plural(len(kept), "file"), words), "",
                 "The author's own text, verbatim. Cite a line of it as corpus:<file>#<exact quoted words>."]
         for e, text in kept:
             out += ["", "### corpus:%s (%s, register %s)" % (e["file"], e.get("provenance"), e.get("register")), "",

@@ -72,7 +72,7 @@ class Packs(unittest.TestCase):
         self.assertNotIn(self.k.held_flag["id"], text)
         self.assertNotIn("pair-soak.own.md", text)
         self.assertIn("2 held-out pairs and flags are left out", text)
-        self.assertIn("1 corpus files that hold held-out pair text are left out", text)
+        self.assertIn("1 corpus file that holds held-out pair text is left out", text)
 
     def test_heldout_present_without_the_flag(self):
         text = self.reader("voice")
