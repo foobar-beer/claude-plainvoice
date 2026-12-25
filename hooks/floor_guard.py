@@ -745,13 +745,13 @@ def guard_file(tool, tin, store, cwd):
 def guard_bash(tin, store, cwd):
     cmd = tin.get("command")
     if not isinstance(cmd, str):
-        return
+        return False
     dials = store.dials()
     if not dials.get("floor", {}).get("commit_messages"):
-        return
+        return False
     msgs = bash_messages(cmd, cwd)
     if not msgs:
-        return
+        return False
     codes = blocking_floor(dials, store.rules())
     hits = []
     for label, text in msgs:
@@ -760,12 +760,161 @@ def guard_bash(tin, store, cwd):
         findings, _ = run_floor(text, store, codes, with_voice_rules=False)
         hits += hits_in_regions(findings, text, [(0, len(text))], label)
     if not hits:
-        return
+        return False
     head = ("plainvoice floor guard denied this command because its message text has %d block "
             "finding%s (lines count within each message; voice %s)." % (
                 len(hits), "" if len(hits) == 1 else "s", store.path))
     deny(render_reason(head, hits, "Rewrite the message and run the command again. Only the message "
                                    "text was read, nothing else in the command."))
+    return True
+
+
+# The audit record ----------------------------------------------------------
+
+PROTECTED_REASON = ("plainvoice refused this %s of %s. It is part of the audit record of piece %s. These "
+                    "files are written only by pv audit ingest, pv waive and pv external run, so the "
+                    "record shows what the instruments and the author actually did. Run the pv command "
+                    "that records the change instead.")
+
+
+def _protected_here(path):
+    """The hook's own copy of the audit record rule, as (protected, slug).
+
+    Inside <project>/.plainvoice/pieces/<slug>/ these are protected: anything
+    under audits/, the piece's log.jsonl and any waivers.json.
+    """
+    p = Path(path)
+    try:
+        p = p.resolve()
+    except OSError:
+        pass
+    parts = p.parts
+    for i in range(len(parts) - 3):
+        if parts[i] == ".plainvoice" and parts[i + 1] == "pieces":
+            slug, rest = parts[i + 2], parts[i + 3:]
+            if rest[0] == "audits" or rest == ("log.jsonl",) or rest[-1] == "waivers.json":
+                return True, slug
+    return False, None
+
+
+def protected_piece_file(path):
+    """The slug when path is part of a piece's audit record, else None.
+
+    The library's piece.is_protected_path decides once it exists. Until then,
+    or if it fails, the hook's own copy of the same rule decides.
+    """
+    hit, slug = _protected_here(path)
+    try:
+        from plainvoice.piece import is_protected_path
+    except ImportError:
+        return slug if hit else None
+    try:
+        lib = bool(is_protected_path(path))
+    except Exception:
+        return slug if hit else None
+    if not lib:
+        return None
+    return slug or "unknown"
+
+
+# Decisions only the author makes --------------------------------------------
+
+WRAPPERS = {"env", "command", "exec", "time", "nohup", "nice", "sudo"}
+AUTHOR_ONLY_TAIL = ("Only the author may make this decision. Approve it only if you are the author and the "
+                    "quoted words are your own. If no one can answer this prompt, the model should stop "
+                    "and ask the author to run the command themselves with the ! prefix.")
+
+
+def _pv_args(seg):
+    """The arguments after pv when a simple command runs pv, else None."""
+    i = 0
+    while i < len(seg):
+        w = seg[i]
+        if re.fullmatch(r"[A-Za-z_]\w*=.*", w, re.S) or w in WRAPPERS or (i and seg[0] in WRAPPERS
+                                                                          and w.startswith("-")):
+            i += 1
+            continue
+        break
+    if i < len(seg) and re.fullmatch(r"(?:.*/)?python3?(?:\.\d+)?", seg[i]):
+        i += 1
+    if i < len(seg) and _is_cmd(seg[i], "pv"):
+        return seg[i + 1:]
+    return None
+
+
+PV_VALUE_OPTS = ("--quote", "--draft", "--piece", "--voice")
+
+
+def _positionals(args):
+    """Arguments that are neither options nor the value of a known pv option."""
+    out, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a in PV_VALUE_OPTS:
+            skip = True
+            continue
+        if not a.startswith("-"):
+            out.append(a)
+    return out
+
+
+def _opt(args, name):
+    for k, a in enumerate(args):
+        if a == name and k + 1 < len(args):
+            return args[k + 1]
+        if a.startswith(name + "="):
+            return a[len(name) + 1:]
+    return None
+
+
+def author_decisions(cmd):
+    """What a Bash command would waive or approve through pv, one description per decision."""
+    lifted, bodies = lift_heredocs(cmd)
+    try:
+        words = shell_words(lifted)
+    except ValueError:
+        # Unbalanced quotes: fall back to a plain word test so the decision still reaches the author.
+        if re.search(r"(?:^|[\s/;&|(])pv\s+(?:waive|brief\s+approve)\b", cmd):
+            return ["a pv waive or pv brief approve command that could not be parsed"]
+        return []
+    out = []
+    for seg in segments(words):
+        args = _pv_args(seg)
+        if not args:
+            continue
+        pos = _positionals(args)
+        quote = _opt(args, "--quote")
+        said = (' with the quote "%s"' % resolve_value(quote, bodies)) if quote else " with no quote"
+        if pos[:1] == ["waive"]:
+            fid = pos[1] if len(pos) > 1 else None
+            draft = _opt(args, "--draft")
+            out.append("waive finding %s%s%s" % (fid or "(none named)",
+                                                 (" of draft %s" % draft) if draft else "", said))
+        elif pos[:2] == ["brief", "approve"]:
+            out.append("approve the brief of piece %s%s" % (_opt(args, "--piece") or "(none named)", said))
+    return out
+
+
+def ask(reason):
+    pvhook.emit({"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "ask",
+                                        "permissionDecisionReason": reason}})
+
+
+def guard_author_decisions(data, cmd):
+    """Ask the user about pv waive and pv brief approve. True when a decision was emitted."""
+    found = author_decisions(cmd)
+    if not found:
+        return False
+    head = "plainvoice: this command would %s." % "; and would ".join(found)
+    if data.get("permission_mode") == "bypassPermissions":
+        # This mode answers prompts on its own, so a prompt would not reach the author.
+        deny("%s Only the author may make this decision. This session skips permission prompts. "
+             "Do not run it. Ask the author to run the command themselves with the ! prefix." % head)
+    else:
+        ask("%s %s" % (head, AUTHOR_ONLY_TAIL))
+    return True
 
 
 def main():
@@ -776,16 +925,24 @@ def main():
         return
     if tool == "Bash":
         cmd = tin.get("command")
-        # Cheap exit for the many commands that cannot publish a message.
-        if not isinstance(cmd, str) or ("commit" not in cmd and "gh" not in cmd):
+        # Cheap exit for the many commands that cannot publish a message or run pv.
+        if not isinstance(cmd, str) or not any(k in cmd for k in ("commit", "gh", "pv")):
+            return
+    else:
+        path = tin.get("file_path")
+        slug = protected_piece_file(path) if isinstance(path, str) and path else None
+        if slug:
+            # The audit record is guarded with or without a voice.
+            deny(PROTECTED_REASON % (tool, path, slug))
             return
     cwd = pvhook.enter_cwd(data)
     store = pvhook.resolve_voice(cwd)
-    if store is None:
-        return
     if tool == "Bash":
-        guard_bash(tin, store, cwd)
-    else:
+        if store is not None and guard_bash(tin, store, cwd):
+            return
+        if "pv" in cmd:
+            guard_author_decisions(data, cmd)
+    elif store is not None:
         guard_file(tool, tin, store, cwd)
 
 

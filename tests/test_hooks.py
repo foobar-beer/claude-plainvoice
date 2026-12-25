@@ -418,6 +418,122 @@ class TestCommitMessages(HookCase):
         self.assertAllowed(self.pre_bash('git commit -m "Describe the journey of the parser"'))
 
 
+class TestAuditRecord(HookCase):
+    """Writes into a piece's audit record are refused, with or without a voice."""
+
+    def record_paths(self):
+        base = self.proj / ".plainvoice" / "pieces" / "field-notes"
+        return [base / "audits" / "0123456789ab" / "voice.json",
+                base / "audits" / "0123456789ab" / "waivers.json",
+                base / "audits" / "notes.md",
+                base / "log.jsonl",
+                base / "waivers.json"]
+
+    def check_refused(self):
+        for p in self.record_paths():
+            reason = self.assertDenied(self.pre_write(p, "{}\n"), "audit record of piece field-notes",
+                                       "pv audit ingest, pv waive and pv external run")
+            self.assertIn(str(p), reason)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("{}\n", encoding="utf-8")
+            self.assertDenied(self.pre_edit(p, "{}", '{"a": 1}'), "audit record")
+
+    def test_refused_without_a_voice(self):
+        self.check_refused()
+
+    def test_refused_with_a_voice(self):
+        self.make_voice()
+        self.check_refused()
+
+    def test_rest_of_the_piece_is_writable(self):
+        base = self.proj / ".plainvoice" / "pieces" / "field-notes"
+        for p in (base / "brief.json", base / "piece.json", base / "notes" / "log.jsonl",
+                  self.proj / "audits" / "log.jsonl"):
+            self.assertAllowed(self.pre_write(p, "{}\n"))
+
+    def test_library_rule_wins_when_present(self):
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import floor_guard
+            from plainvoice import piece as PC
+            target = str(self.proj / ".plainvoice" / "pieces" / "x" / "audits" / "a.json")
+            self.assertEqual(floor_guard.protected_piece_file(target), "x")
+            had = hasattr(PC, "is_protected_path")
+            old = getattr(PC, "is_protected_path", None)
+            try:
+                PC.is_protected_path = lambda path: False
+                self.assertIsNone(floor_guard.protected_piece_file(target))
+                PC.is_protected_path = lambda path: True
+                self.assertEqual(floor_guard.protected_piece_file(str(self.proj / "other.json")), "unknown")
+
+                def broken(path):
+                    raise RuntimeError("boom")
+                PC.is_protected_path = broken
+                self.assertEqual(floor_guard.protected_piece_file(target), "x")
+            finally:
+                if had:
+                    PC.is_protected_path = old
+                else:
+                    del PC.is_protected_path
+        finally:
+            sys.path.remove(str(HOOKS))
+
+
+class TestAuthorDecisions(HookCase):
+    """pv waive and pv brief approve go to the user as a permission prompt."""
+
+    def asked(self, result, *needles):
+        code, out, err = result
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out, "expected an ask, got nothing (stderr %s)" % err)
+        hso = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(hso["permissionDecision"], "ask")
+        for n in needles + ("Only the author may make this decision", "! prefix"):
+            self.assertIn(n, hso["permissionDecisionReason"])
+        return hso["permissionDecisionReason"]
+
+    def test_waive_forms(self):
+        for cmd in ('pv waive voice:v003 --quote "That line is mine"',
+                    'bin/pv waive voice:v003 --quote "That line is mine"',
+                    '/opt/plainvoice/bin/pv waive --draft d.md voice:v003 --quote "That line is mine"',
+                    'python3 bin/pv waive voice:v003 --quote "That line is mine"',
+                    'git status && pv waive voice:v003 --quote "That line is mine"',
+                    'cd x; pv waive voice:v003 --quote "That line is mine"',
+                    'echo y | pv waive voice:v003 --quote "That line is mine"'):
+            self.asked(self.pre_bash(cmd), "waive finding voice:v003", 'with the quote "That line is mine"')
+
+    def test_waive_names_the_draft(self):
+        self.asked(self.pre_bash('pv waive --draft drafts/a.md check:c004 --quote "ok"'),
+                   "waive finding check:c004 of draft drafts/a.md")
+
+    def test_brief_approve(self):
+        self.asked(self.pre_bash('ls && pv brief approve --piece field-notes --quote "Yes, ship this brief"'),
+                   "approve the brief of piece field-notes", 'with the quote "Yes, ship this brief"')
+        self.asked(self.pre_bash("pv brief approve --piece field-notes"), "with no quote")
+
+    def test_asks_with_a_voice_too(self):
+        self.make_voice()
+        self.dial("floor.commit_messages", True)
+        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine"'), "waive finding voice:v003")
+
+    def test_floor_deny_wins_over_ask(self):
+        self.make_voice()
+        self.dial("floor.commit_messages", True)
+        self.assertDenied(self.pre_bash('git commit -m "a %s b" && pv waive v:v1 --quote "x"' % EM), "F-DASH")
+
+    def test_bypass_mode_denies(self):
+        r = self.run_hook("floor_guard", self.payload("PreToolUse", "Bash", {"command": 'pv waive v:v1 --quote "x"'},
+                                                      permission_mode="bypassPermissions"))
+        self.assertDenied(r, "waive finding v:v1", "skips permission prompts", "! prefix")
+
+    def test_other_pv_commands_and_text_pass(self):
+        for cmd in ("pv check draft.md", "pv brief validate --piece x", "pv findings --draft d.md --open",
+                    'echo "pv waive v:v1 is how you waive"', 'grep -n "pv brief approve" README.md',
+                    "pvx waive v:v1"):
+            self.assertAllowed(self.pre_bash(cmd))
+
+
 class TestFailOpen(HookCase):
     def test_malformed_stdin_each_hook(self):
         self.make_voice()
