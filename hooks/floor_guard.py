@@ -509,34 +509,54 @@ def message_file(path, seg, bodies, written, cwd):
 
 
 GIT_GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
-GIT_COMMIT_VALUE = {"-C", "-c", "-t", "--author", "--date", "--template", "--fixup", "--squash",
-                    "--cleanup", "--reuse-message", "--reedit-message", "--pathspec-from-file"}
-GIT_SHORT_VALUE = set("CctmF")
 
+# Message forms of git, by subcommand: the label for a hit, the options that
+# carry the message or name a message file, extra text options and the
+# options that take a value (so their value is never read as a message).
+GIT_FORMS = {
+    "commit": {"label": "commit message", "msg": {"--message"}, "file": {"--file"},
+               "extra": {"--trailer": "commit trailer"},
+               "value": {"-C", "-c", "-t", "--author", "--date", "--template", "--fixup", "--squash",
+                         "--cleanup", "--reuse-message", "--reedit-message", "--pathspec-from-file"},
+               "short_value": set("CctmF")},
+    "tag": {"label": "tag message", "msg": {"--message"}, "file": {"--file"}, "extra": {},
+            "value": {"-u", "--local-user", "--cleanup", "--sort", "--format", "--points-at", "--contains",
+                      "--no-contains", "--merged", "--no-merged", "--color", "--column"},
+            "short_value": set("umF")},
+    "notes add": {"label": "note", "msg": {"--message"}, "file": {"--file"}, "extra": {},
+                  "value": {"-C", "-c", "--reuse-message", "--reedit-message"},
+                  "short_value": set("mFCc")},
+}
+
+GH_TEXT_FLAGS = {"--title": "title", "-t": "title", "--body": "body", "-b": "body",
+                 "--body-file": "body-file", "-F": "body-file"}
+GH_BODY_FLAGS = {"--body": "body", "-b": "body", "--body-file": "body-file", "-F": "body-file"}
+GH_RELEASE_FLAGS = {"--title": "title", "-t": "title", "--notes": "body", "-n": "body",
+                    "--notes-file": "body-file", "-F": "body-file"}
 GH_TEXT = {
-    ("pr", "create"): {"--title": "title", "-t": "title", "--body": "body", "-b": "body",
-                       "--body-file": "body-file", "-F": "body-file"},
-    ("pr", "edit"): {"--title": "title", "-t": "title", "--body": "body", "-b": "body",
-                     "--body-file": "body-file", "-F": "body-file"},
-    ("issue", "create"): {"--title": "title", "-t": "title", "--body": "body", "-b": "body",
-                          "--body-file": "body-file", "-F": "body-file"},
-    ("issue", "comment"): {"--body": "body", "-b": "body", "--body-file": "body-file", "-F": "body-file"},
-    ("release", "create"): {"--title": "title", "-t": "title", "--notes": "body", "-n": "body",
-                            "--notes-file": "body-file", "-F": "body-file"},
+    ("pr", "create"): ("PR", GH_TEXT_FLAGS),
+    ("pr", "edit"): ("PR", GH_TEXT_FLAGS),
+    ("pr", "comment"): ("PR comment", GH_BODY_FLAGS),
+    ("pr", "review"): ("PR review", GH_BODY_FLAGS),
+    ("issue", "create"): ("issue", GH_TEXT_FLAGS),
+    ("issue", "edit"): ("issue", GH_TEXT_FLAGS),
+    ("issue", "comment"): ("issue comment", GH_BODY_FLAGS),
+    ("release", "create"): ("release", GH_RELEASE_FLAGS),
+    ("release", "edit"): ("release", GH_RELEASE_FLAGS),
 }
 GH_VALUE = {"-R", "--repo", "-B", "--base", "-H", "--head", "-l", "--label", "-a", "--assignee",
             "-r", "--reviewer", "-m", "--milestone", "-p", "--project", "-T", "--template",
             "--target", "--recover", "--editor", "--add-label", "--remove-label", "--add-assignee",
             "--remove-assignee", "--add-reviewer", "--remove-reviewer", "--add-project",
-            "--remove-project", "--notes-start-tag", "--discussion-category"}
+            "--remove-project", "--notes-start-tag", "--discussion-category", "--tag"}
 
 
 def _is_cmd(word, name):
     return word == name or word.endswith("/" + name)
 
 
-def git_commit_messages(seg, bodies, written, cwd):
-    """The message parts of a git commit in one simple command, as (label, text)."""
+def git_messages(seg, bodies, written, cwd):
+    """The message parts of git commit, git tag and git notes add in one simple command, as (label, text)."""
     i = 0
     while i < len(seg) and re.fullmatch(r"[A-Za-z_]\w*=.*", seg[i], re.S):
         i += 1
@@ -551,9 +571,20 @@ def git_commit_messages(seg, bodies, written, cwd):
             i += 2
         else:
             i += 1
-    if i >= len(seg) or seg[i] != "commit":
+    if i >= len(seg):
         return []
+    sub = seg[i]
     i += 1
+    if sub == "notes":
+        while i < len(seg) and seg[i].startswith("--ref"):
+            i += 1 if "=" in seg[i] else 2
+        if i >= len(seg) or seg[i] != "add":
+            return []
+        sub, i = "notes add", i + 1
+    form = GIT_FORMS.get(sub)
+    if form is None:
+        return []
+    label = form["label"]
     parts = []
     while i < len(seg):
         w = seg[i]
@@ -565,37 +596,34 @@ def git_commit_messages(seg, bodies, written, cwd):
             continue
         if w.startswith("--"):
             name, eq, val = w.partition("=")
-            if name in ("--message", "--file", "--trailer"):
+            if name in form["msg"] or name in form["file"] or name in form["extra"]:
                 if not eq:
                     val, i = nxt, i + 1
                 if val is not None:
-                    if name == "--file":
+                    if name in form["file"]:
                         val = message_file(val, seg, bodies, written, git_dir)
                         if val is not None:
-                            parts.append(("commit message file", val))
+                            parts.append((label + " file", val))
                     else:
-                        parts.append(("commit trailer" if name == "--trailer" else "commit message",
-                                      resolve_value(val, bodies)))
-            elif not eq and name in GIT_COMMIT_VALUE:
+                        parts.append((form["extra"].get(name, label), resolve_value(val, bodies)))
+            elif not eq and name in form["value"]:
                 i += 1
             i += 1
             continue
         if w.startswith("-") and len(w) > 1:
-            k = 1
-            while k < len(w):
+            for k in range(1, len(w)):
                 c = w[k]
-                if c in GIT_SHORT_VALUE:
+                if c in form["short_value"]:
                     val = w[k + 1:]
                     if not val:
                         val, i = nxt, i + 1
                     if val is not None and c == "m":
-                        parts.append(("commit message", resolve_value(val, bodies)))
+                        parts.append((label, resolve_value(val, bodies)))
                     elif val is not None and c == "F":
                         val = message_file(val, seg, bodies, written, git_dir)
                         if val is not None:
-                            parts.append(("commit message file", val))
+                            parts.append((label + " file", val))
                     break
-                k += 1
             i += 1
             continue
         i += 1
@@ -609,13 +637,10 @@ def gh_messages(seg, bodies, written, cwd):
         i += 1
     if i + 2 >= len(seg) or not _is_cmd(seg[i], "gh"):
         return []
-    key = (seg[i + 1], seg[i + 2])
-    flags = GH_TEXT.get(key)
-    if flags is None:
+    form = GH_TEXT.get((seg[i + 1], seg[i + 2]))
+    if form is None:
         return []
-    what = {"pr": "PR", "issue": "issue", "release": "release"}[key[0]]
-    if key == ("issue", "comment"):
-        what = "issue comment"
+    what, flags = form
     i += 3
     parts = []
     while i < len(seg):
@@ -646,7 +671,7 @@ def gh_messages(seg, bodies, written, cwd):
 
 
 def bash_messages(cmd, cwd):
-    """Every message text a Bash command would publish through git commit or gh, as (label, text)."""
+    """Every message text a Bash command would publish through git or gh, as (label, text)."""
     lifted, bodies = lift_heredocs(cmd)
     try:
         words = shell_words(lifted)
@@ -656,7 +681,7 @@ def bash_messages(cmd, cwd):
     written = files_from_heredocs(segs, bodies)
     out = []
     for seg in segs:
-        out += git_commit_messages(seg, bodies, written, cwd)
+        out += git_messages(seg, bodies, written, cwd)
         out += gh_messages(seg, bodies, written, cwd)
     return out
 
@@ -869,18 +894,58 @@ def _opt(args, name):
     return None
 
 
+_NESTED_PV = re.compile(r"(?:^|(?<=[\s;&|()<>=]))(?:\S*/)?pv\s+(waive|brief\s+approve)\b")
+
+
+def nested_decisions(cmd):
+    """pv waive and pv brief approve anywhere in a command, quotes stripped, as (kind, snippet).
+
+    Quotes, backslashes, backticks and $( are taken out first, so a call
+    inside bash -c, sh -c, eval, xargs or a command substitution is found the
+    same as a bare one.
+    """
+    flat = re.sub(r"[\"'\\`]", " ", cmd.replace("$(", " ( "))
+    out = []
+    for m in _NESTED_PV.finditer(flat):
+        end = re.search(r"[;&|)\n]", flat[m.end():])
+        snippet = " ".join(flat[m.start():m.end() + (end.start() if end else len(flat))].split())
+        out.append(("waive" if m.group(1) == "waive" else "approve", snippet[:160]))
+    return out
+
+
 def author_decisions(cmd):
-    """What a Bash command would waive or approve through pv, one description per decision."""
+    """What a Bash command would waive or approve through pv, one description per decision.
+
+    A pv call the shell parse finds directly is described from its
+    arguments. A search of the whole command with quotes stripped catches the
+    calls nested in another command, which are described by their text.
+    """
+    nested = nested_decisions(cmd)
     lifted, bodies = lift_heredocs(cmd)
     try:
         words = shell_words(lifted)
     except ValueError:
-        # Unbalanced quotes: fall back to a plain word test so the decision still reaches the author.
-        if re.search(r"(?:^|[\s/;&|(])pv\s+(?:waive|brief\s+approve)\b", cmd):
-            return ["a pv waive or pv brief approve command that could not be parsed"]
-        return []
-    out = []
-    for seg in segments(words):
+        words = None
+    out, direct = [], {"waive": 0, "approve": 0}
+    for seg in segments(words or []):
+        args = _pv_args(seg)
+        if not args:
+            continue
+        pos = _positionals(args)
+        if pos[:1] == ["waive"]:
+            direct["waive"] += 1
+        elif pos[:2] == ["brief", "approve"]:
+            direct["approve"] += 1
+    whole = " ".join(cmd.split())
+    whole = whole if len(whole) <= 300 else whole[:297] + "..."
+    for kind in ("waive", "approve"):
+        found = [s for k, s in nested if k == kind]
+        if len(found) > direct[kind]:
+            # Some call of this kind is nested. Its arguments can come from a pipe or a
+            # variable, so the author is shown the whole command.
+            what = "waive a finding" if kind == "waive" else "approve a brief"
+            out.append("%s through a pv call nested in the command, which reads in full [%s]" % (what, whole))
+    for seg in segments(words or []):
         args = _pv_args(seg)
         if not args:
             continue
@@ -917,6 +982,99 @@ def guard_author_decisions(data, cmd):
     return True
 
 
+# The audit record from Bash ---------------------------------------------------
+
+READ_ONLY = {"cat", "less", "head", "tail", "ls", "grep", "rg", "wc", "sha256sum", "stat", "diff", "jq"}
+NAVIGATE = {"cd", "pushd"}
+REDIRECTS = {">", ">>", ">|", "&>", "&>>", "<>"}
+_PATHLIKE = re.compile(r"[^\s'\"`<>|;&()=,]+")
+RECORD_NAMES = ("audits", "log.jsonl", "waivers.json")
+
+BASH_RECORD_REASON = ("plainvoice refused this command. It names %s, part of the audit record of piece %s, "
+                      "outside a pv command or a read-only command (%s). These files are written only by "
+                      "pv audit ingest, pv waive and pv external run. Read them with a read-only command "
+                      "and change them through pv.")
+
+
+def record_mentions(text, cwd):
+    """Protected audit record paths named in a piece of command text, as (path, slug)."""
+    out = []
+    for m in _PATHLIKE.finditer(text):
+        cand = m.group(0)
+        if not any(n in cand for n in RECORD_NAMES):
+            continue
+        p = Path(cand).expanduser()
+        p = p if p.is_absolute() else Path(cwd) / p
+        hit, slug = _protected_here(str(p))
+        if hit:
+            out.append((cand, slug))
+    return out
+
+
+def _command_at(seg):
+    """(index of the command word, its base name) after env assignments and wrappers."""
+    i = 0
+    while i < len(seg) and (re.fullmatch(r"[A-Za-z_]\w*=.*", seg[i], re.S) or seg[i] in WRAPPERS
+                            or (i and seg[0] in WRAPPERS and seg[i].startswith("-"))):
+        i += 1
+    if i >= len(seg):
+        return i, None
+    return i, seg[i].rsplit("/", 1)[-1]
+
+
+def _may_name_record(seg, k):
+    """True when word k of a simple command may name the audit record: pv, a read-only command, cd."""
+    w = seg[k]
+    if k and seg[k - 1] in REDIRECTS:
+        return False
+    if _pv_args(seg) is not None:
+        return True
+    if "$(" in w or "`" in w:
+        return False
+    i, name = _command_at(seg)
+    if name in READ_ONLY or name in NAVIGATE:
+        return k > i
+    if name and re.fullmatch(r"python3?(?:\.\d+)?", name) and seg[i + 1:i + 3] == ["-m", "json.tool"]:
+        # json.tool writes to its second positional, so only the first may name the record.
+        rest = [j for j in range(i + 3, len(seg)) if not seg[j].startswith("-")]
+        return bool(rest) and k == rest[0]
+    return False
+
+
+def guard_bash_record(cmd, cwd):
+    """Deny a command that names the audit record outside pv and read-only commands. True when denied."""
+    lifted, bodies = lift_heredocs(cmd)
+    try:
+        words = shell_words(lifted)
+    except ValueError:
+        words = None
+    if words is None:
+        found = record_mentions(cmd, cwd)
+        if found:
+            deny(BASH_RECORD_REASON % (found[0][0], found[0][1], "the command could not be parsed"))
+            return True
+        return False
+    here = cwd
+    for seg in segments(words):
+        i, name = _command_at(seg)
+        is_pv = _pv_args(seg) is not None
+        for k, w in enumerate(seg):
+            texts = [w]
+            for m in _PLACE_RE.finditer(w):
+                texts.append(bodies[int(m.group(1))])
+            for t_no, t in enumerate(texts):
+                for path, slug in record_mentions(t, here):
+                    # Text inside a heredoc counts as allowed only when pv consumes it.
+                    ok = is_pv if t_no else _may_name_record(seg, k)
+                    if not ok:
+                        deny(BASH_RECORD_REASON % (path, slug, name or "no command"))
+                        return True
+        if name in NAVIGATE and i + 1 < len(seg):
+            target = Path(seg[i + 1]).expanduser()
+            here = str(target if target.is_absolute() else Path(here) / target)
+    return False
+
+
 def main():
     data = pvhook.read_input()
     tool = data.get("tool_name")
@@ -925,8 +1083,13 @@ def main():
         return
     if tool == "Bash":
         cmd = tin.get("command")
-        # Cheap exit for the many commands that cannot publish a message or run pv.
-        if not isinstance(cmd, str) or not any(k in cmd for k in ("commit", "gh", "pv")):
+        if not isinstance(cmd, str):
+            return
+        # Cheap exit for the many commands that cannot publish a message, run pv or touch the record.
+        keys = ("commit", "tag", "notes", "gh", "pv", ".plainvoice") + RECORD_NAMES
+        if not any(k in cmd for k in keys) and ".plainvoice" not in str(data.get("cwd") or ""):
+            return
+        if guard_bash_record(cmd, pvhook.enter_cwd(data)):
             return
     else:
         path = tin.get("file_path")

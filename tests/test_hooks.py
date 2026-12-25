@@ -402,6 +402,23 @@ class TestCommitMessages(HookCase):
         self.both('gh release create v1.2 --title "One %s two" --notes "Plain."' % EM, "release title")
         self.both('gh release create v1.2 -n "Notes %s here."' % EM, "release body")
 
+    def test_more_gh_forms(self):
+        self.both('gh pr comment 12 --body "Seen it %s twice."' % EM, "PR comment body")
+        self.both('gh pr review 12 --approve -b "Looks right %s ship it."' % EM, "PR review body")
+        self.both('gh issue edit 7 --title "Bug %s here"' % EM, "issue title")
+        self.both('gh release edit v1.2 --notes "Notes %s here."' % EM, "release body")
+
+    def test_git_tag_and_notes(self):
+        self.both('git tag -a v1.2 -m "Release %s two"' % EM, "tag message L1 F-DASH")
+        self.both('git tag -am "Release %s two" v1.2' % EM, "tag message")
+        self.both('git tag v1.2 --message="Release %s two"' % EM, "tag message")
+        self.write("tag.txt", "Release %s notes\n" % EM)
+        self.both("git tag -F tag.txt v1.2", "tag message file")
+        self.both('git notes add -m "Reviewed %s twice" HEAD' % EM, "note L1 F-DASH")
+        self.both('git notes --ref=review add -m "Reviewed %s twice"' % EM, "note")
+        self.assertAllowed(self.pre_bash("git tag v1.2 && git notes show HEAD"))
+        self.assertAllowed(self.pre_bash('git tag -u key%s v1.2' % EM))
+
     def test_text_elsewhere_in_command_never_blocks(self):
         self.assertAllowed(self.pre_bash('echo "a %s b" > x.md && git commit -m "Clean message"' % EM))
         self.assertAllowed(self.pre_bash('grep -rn "%s" docs/ ; git status' % EM))
@@ -527,10 +544,88 @@ class TestAuthorDecisions(HookCase):
                                                       permission_mode="bypassPermissions"))
         self.assertDenied(r, "waive finding v:v1", "skips permission prompts", "! prefix")
 
-    def test_other_pv_commands_and_text_pass(self):
+    def test_other_pv_commands_pass(self):
         for cmd in ("pv check draft.md", "pv brief validate --piece x", "pv findings --draft d.md --open",
-                    'echo "pv waive v:v1 is how you waive"', 'grep -n "pv brief approve" README.md',
-                    "pvx waive v:v1"):
+                    "pvx waive v:v1", "mypv brief approve --piece x", "echo pv waived nothing"):
+            self.assertAllowed(self.pre_bash(cmd))
+
+    def test_nested_calls_ask(self):
+        for cmd in ('bash -c "pv waive voice:v003 --quote \'mine\'"',
+                    "sh -c 'pv brief approve --piece field-notes --quote yes'",
+                    "echo voice:v003 | xargs pv waive",
+                    'eval "pv waive voice:v003 --quote mine"',
+                    'out=$(pv waive voice:v003 --quote "mine")',
+                    "out=`bin/pv brief approve --piece field-notes --quote yes`"):
+            reason = self.asked(self.pre_bash(cmd))
+            # Either the parse found the call directly or the nested search did. Both name the target.
+            self.assertTrue("voice:v003" in reason or "field-notes" in reason, reason)
+        self.asked(self.pre_bash('bash -c "pv waive voice:v003 --quote x"'), "nested in the command")
+
+    def test_quoted_mentions_ask_too(self):
+        # The search strips quotes so nesting cannot hide a call. Text that only
+        # mentions the command asks as well, which costs one prompt and hides nothing.
+        self.asked(self.pre_bash('echo "pv waive v:v1 is how you waive"'), "waive a finding")
+        self.asked(self.pre_bash('grep -n "pv brief approve" README.md'), "approve a brief")
+
+
+class TestBashRecord(HookCase):
+    """Bash commands that name the audit record outside pv and read-only commands are refused."""
+
+    REC = ".plainvoice/pieces/field-notes"
+
+    def refused(self, cmd, cwd=None):
+        payload = self.payload("PreToolUse", "Bash", {"command": cmd})
+        if cwd:
+            payload["cwd"] = str(cwd)
+        return self.assertDenied(self.run_hook("floor_guard", payload), "audit record of piece field-notes",
+                                 "pv audit ingest, pv waive and pv external run")
+
+    def test_writes_refused_without_a_voice(self):
+        r = self.REC
+        for cmd in ("echo x > %s/log.jsonl" % r,
+                    "echo x >> %s/audits/0123456789ab/waivers.json" % r,
+                    "rm -rf %s/audits" % r,
+                    "cp v.json %s/audits/0123456789ab/voice.json" % r,
+                    "sed -i s/a/b/ %s/log.jsonl" % r,
+                    "cat v.json | tee %s/waivers.json" % r,
+                    "cd %s && rm log.jsonl" % r,
+                    'bash -c "echo > %s/log.jsonl"' % r,
+                    "python3 - <<'EOF'\nopen('%s/log.jsonl', 'w').write('')\nEOF" % r,
+                    'cat "$(rm %s/log.jsonl)"' % r,
+                    "pv findings --draft d.md > %s/log.jsonl" % r,
+                    "python3 -m json.tool a.json %s/log.jsonl" % r,
+                    "truncate -s 0 %s/%s/log.jsonl" % (self.proj, r)):
+            self.refused(cmd)
+
+    def test_relative_path_inside_the_piece(self):
+        d = self.proj / self.REC
+        d.mkdir(parents=True)
+        self.refused("rm log.jsonl", cwd=d)
+        self.refused("mv x.json audits/0123456789ab/voice.json", cwd=d)
+
+    def test_refused_with_a_voice(self):
+        self.make_voice()
+        self.refused("echo x > %s/log.jsonl" % self.REC)
+
+    def test_reads_and_pv_pass(self):
+        r = self.REC
+        for cmd in ("cat %s/log.jsonl" % r,
+                    "tail -n 5 %s/log.jsonl | jq ." % r,
+                    "ls -la %s/audits" % r,
+                    "grep -c ingest %s/log.jsonl" % r,
+                    "sha256sum %s/audits/*/voice.json" % r,
+                    "wc -l %s/log.jsonl && stat %s/waivers.json" % (r, r),
+                    "diff a.json %s/audits/0123456789ab/voice.json" % r,
+                    "head -3 %s/log.jsonl; less %s/log.jsonl; rg x %s/audits" % (r, r, r),
+                    "python3 -m json.tool %s/audits/0123456789ab/voice.json" % r,
+                    "cd %s && cat log.jsonl" % r,
+                    "pv audit status --draft drafts/notes.md",
+                    "bin/pv audit ingest voice %s/../v.json --draft d.md" % r):
+            self.assertAllowed(self.pre_bash(cmd))
+
+    def test_commands_that_name_no_record_pass(self):
+        for cmd in ("echo hi > notes.md", "cat %s/brief.json > /tmp/b.json" % self.REC,
+                    "rm -rf build/audits/log.jsonl", "cp a.json %s/brief.json" % self.REC):
             self.assertAllowed(self.pre_bash(cmd))
 
 
