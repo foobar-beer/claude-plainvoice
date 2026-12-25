@@ -10,6 +10,7 @@ else in a Bash command is read. Any internal error lets the call through.
 """
 
 import fnmatch
+import os
 import re
 import shlex
 from pathlib import Path
@@ -141,6 +142,9 @@ def apply_edit(original, old, new, replace_all):
     When the file or old_string cannot be found the new text stands alone,
     which is what the tool would refuse anyway.
     """
+    if original is not None and old and old not in original and "\r\n" in original:
+        # The tool may send LF text for a CRLF file. Match on LF then.
+        original = original.replace("\r\n", "\n")
     if original is None or not old or old not in original:
         return new, [(0, len(new))]
     if not replace_all:
@@ -162,10 +166,12 @@ def apply_edit(original, old, new, replace_all):
 
 
 def read_text(path):
+    """A file as UTF-8 with its line endings kept, the way pv reads a draft."""
     try:
-        return Path(path).read_text(encoding="utf-8")
+        text = Path(path).read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    return text[1:] if text.startswith("\ufeff") else text
 
 
 def new_text(tool, tin):
@@ -802,44 +808,46 @@ PROTECTED_REASON = ("plainvoice refused this %s of %s. It is part of the audit r
                     "that records the change instead.")
 
 
+FALLBACK_PROTECTED_NAMES = ("audits", "log.jsonl", "waivers.json")
+
+
 def _protected_here(path):
-    """The hook's own copy of the audit record rule, as (protected, slug).
+    """The hook's copy of piece.is_protected_path, used only when the library cannot be imported.
 
     Inside <project>/.plainvoice/pieces/<slug>/ these are protected: anything
-    under audits/, the piece's log.jsonl and any waivers.json.
+    under audits/, the piece's log.jsonl and any waivers.json. It looks only
+    at the path, the way the library does.
     """
-    p = Path(path)
-    try:
-        p = p.resolve()
-    except OSError:
-        pass
-    parts = p.parts
+    parts = Path(os.path.abspath(os.path.expanduser(str(path)))).parts
     for i in range(len(parts) - 3):
         if parts[i] == ".plainvoice" and parts[i + 1] == "pieces":
-            slug, rest = parts[i + 2], parts[i + 3:]
-            if rest[0] == "audits" or rest == ("log.jsonl",) or rest[-1] == "waivers.json":
-                return True, slug
-    return False, None
+            rest = parts[i + 3:]
+            if rest and (rest[0] in FALLBACK_PROTECTED_NAMES or rest[-1] == "waivers.json"):
+                return True
+    return False
 
 
-def protected_piece_file(path):
-    """The slug when path is part of a piece's audit record, else None.
-
-    The library's piece.is_protected_path decides once it exists. Until then,
-    or if it fails, the hook's own copy of the same rule decides.
-    """
-    hit, slug = _protected_here(path)
+def is_protected(path):
+    """The single audit record rule: the library's, or the hook's copy when the import fails."""
     try:
         from plainvoice.piece import is_protected_path
     except ImportError:
-        return slug if hit else None
-    try:
-        lib = bool(is_protected_path(path))
-    except Exception:
-        return slug if hit else None
-    if not lib:
-        return None
-    return slug or "unknown"
+        return _protected_here(path)
+    return bool(is_protected_path(path))
+
+
+def piece_slug(path):
+    """The slug a .plainvoice/pieces path belongs to, for the message."""
+    parts = Path(os.path.abspath(os.path.expanduser(str(path)))).parts
+    for i in range(len(parts) - 2):
+        if parts[i] == ".plainvoice" and parts[i + 1] == "pieces":
+            return parts[i + 2]
+    return "unknown"
+
+
+def protected_piece_file(path):
+    """The slug when path is part of a piece's audit record, else None."""
+    return piece_slug(path) if is_protected(path) else None
 
 
 # Decisions only the author makes --------------------------------------------
@@ -944,22 +952,43 @@ def author_decisions(cmd):
             # Some call of this kind is nested. Its arguments can come from a pipe or a
             # variable, so the author is shown the whole command.
             what = "waive a finding" if kind == "waive" else "approve a brief"
-            out.append("%s through a pv call nested in the command, which reads in full [%s]" % (what, whole))
+            out.append("%s through a pv call nested in the command, which reads in full [%s]. pv needs a "
+                       "quote of at least %d of the author's own words" % (what, whole, min_quote_words()))
     for seg in segments(words or []):
         args = _pv_args(seg)
         if not args:
             continue
         pos = _positionals(args)
         quote = _opt(args, "--quote")
-        said = (' with the quote "%s"' % resolve_value(quote, bodies)) if quote else " with no quote"
+        said = quote_note(resolve_value(quote, bodies) if quote is not None else None)
         if pos[:1] == ["waive"]:
             fid = pos[1] if len(pos) > 1 else None
             draft = _opt(args, "--draft")
-            out.append("waive finding %s%s%s" % (fid or "(none named)",
-                                                 (" of draft %s" % draft) if draft else "", said))
+            out.append("waive %s%s%s" % (fid or "a finding it does not name",
+                                         (" of draft %s" % draft) if draft else "", said))
         elif pos[:2] == ["brief", "approve"]:
             out.append("approve the brief of piece %s%s" % (_opt(args, "--piece") or "(none named)", said))
     return out
+
+
+def min_quote_words():
+    try:
+        from plainvoice.piece import MIN_QUOTE_WORDS
+    except ImportError:
+        return 3
+    return MIN_QUOTE_WORDS
+
+
+def quote_note(quote):
+    """How a decision's quote reads in the reason, with pv's minimum when it falls short."""
+    need = min_quote_words()
+    if quote is None:
+        return " with no quote. pv refuses it without a quote of at least %d of the author's own words" % need
+    n = len(quote.split())
+    said = " with the author's words \"%s\"" % quote
+    if n < need:
+        said += ". That quote has %d word%s and pv refuses fewer than %d" % (n, "" if n == 1 else "s", need)
+    return said
 
 
 def ask(reason):
@@ -972,7 +1001,8 @@ def guard_author_decisions(data, cmd):
     found = author_decisions(cmd)
     if not found:
         return False
-    head = "plainvoice: this command would %s." % "; and would ".join(found)
+    # The same words pv prints on the first line when it records the decision.
+    head = " ".join("AUTHOR DECISION %s." % f for f in found)
     if data.get("permission_mode") == "bypassPermissions":
         # This mode answers prompts on its own, so a prompt would not reach the author.
         deny("%s Only the author may make this decision. This session skips permission prompts. "
@@ -1005,9 +1035,8 @@ def record_mentions(text, cwd):
             continue
         p = Path(cand).expanduser()
         p = p if p.is_absolute() else Path(cwd) / p
-        hit, slug = _protected_here(str(p))
-        if hit:
-            out.append((cand, slug))
+        if is_protected(str(p)):
+            out.append((cand, piece_slug(str(p))))
     return out
 
 

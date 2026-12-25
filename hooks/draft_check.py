@@ -93,8 +93,9 @@ def main():
     p = Path(path)
     if not p.is_file():
         return
-    text = p.read_text(encoding="utf-8")
-    from plainvoice.check import check_with_voice
+    from plainvoice.check import check_with_voice, read_draft
+    # pv check reads the draft this way too, line endings kept, so lines and excerpts match it.
+    text, _ = read_draft(p)
     store = pvhook.resolve_voice(cwd)
     try:
         display = piece.draft_rel

@@ -1,8 +1,9 @@
 """The three hooks, each run as a subprocess fed hook JSON on stdin.
 
 Every test builds its own home, cache, project and (when it needs one) voice
-under a temp directory. The hook runs with an environment that holds
-only those, so no real voice or cache on the machine can leak in. The long
+inside the suite's sandbox from helpers.py. The hook runs with an environment
+that holds only those and the sandbox's XDG dirs, so no real voice or cache on
+the machine can leak in. The sandbox is removed when the run ends. The long
 dashes are written as escapes so this file stays clean.
 """
 
@@ -16,11 +17,13 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-HOOKS = ROOT / "hooks"
-sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import helpers  # noqa: E402  (the hermetic sandbox plus lib/ on sys.path)
 
 from plainvoice.voice import Store  # noqa: E402
+
+ROOT = helpers.ROOT
+HOOKS = ROOT / "hooks"
 
 EM = "\u2014"
 EN = "\u2013"
@@ -35,7 +38,7 @@ class HookCase(unittest.TestCase):
     """A temp world with HOME, a cache, a project holding .git and an optional voice."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="pv-hooks-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="hooks-", dir=str(helpers.SANDBOX)))
         self.home = self.tmp / "home"
         self.cache = self.tmp / "cache"
         self.proj = self.tmp / "proj"
@@ -83,11 +86,14 @@ class HookCase(unittest.TestCase):
 
     # Running a hook
     def env(self):
-        e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home),
-             "PLAINVOICE_CACHE": str(self.cache), "CLAUDE_PROJECT_DIR": str(self.proj),
-             "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+        e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+        e.update(helpers.HERMETIC_ENV)
+        e.update({"HOME": str(self.home), "PLAINVOICE_CACHE": str(self.cache),
+                  "CLAUDE_PROJECT_DIR": str(self.proj)})
         if self.store is not None:
             e["PLAINVOICE_HOME"] = str(self.voice_dir)
+        else:
+            e.pop("PLAINVOICE_HOME")
         return e
 
     def run_hook(self, name, payload=None, raw=None):
@@ -201,6 +207,13 @@ class TestFloorGuardFiles(HookCase):
         reason = self.assertDenied(self.pre_edit(p, "The end of it.", "A first line.\nA second %s line." % EM),
                                    "F-DASH", "L2", "new text")
         self.assertNotIn("L1 ", reason)
+
+    def test_edit_on_crlf_file(self):
+        p = self.proj / "crlf.md"
+        p.write_bytes(("%s\r\n\r\nOld %s line.\r\n\r\nThe end of it.\r\n" % (CLEAN, EM)).encode("utf-8"))
+        self.assertAllowed(self.pre_edit(p, "The end of it.", "The real end."))
+        self.assertDenied(self.pre_edit(p, "The end of it.", "One line.\r\nTwo %s lines." % EM), "F-DASH", "L2")
+        self.assertDenied(self.pre_edit(p, "\nThe end of it.", "\nOne line.\nTwo %s lines." % EM), "F-DASH", "L3")
 
     def test_edit_into_code_fence_allowed(self):
         p = self.write("a.md", "%s\n\n```\nprint(1)\n```\n" % CLEAN)
@@ -468,32 +481,44 @@ class TestAuditRecord(HookCase):
                   self.proj / "audits" / "log.jsonl"):
             self.assertAllowed(self.pre_write(p, "{}\n"))
 
-    def test_library_rule_wins_when_present(self):
-        sys.path.insert(0, str(HOOKS))
-        try:
-            import floor_guard
-            from plainvoice import piece as PC
-            target = str(self.proj / ".plainvoice" / "pieces" / "x" / "audits" / "a.json")
-            self.assertEqual(floor_guard.protected_piece_file(target), "x")
-            had = hasattr(PC, "is_protected_path")
-            old = getattr(PC, "is_protected_path", None)
-            try:
-                PC.is_protected_path = lambda path: False
-                self.assertIsNone(floor_guard.protected_piece_file(target))
-                PC.is_protected_path = lambda path: True
-                self.assertEqual(floor_guard.protected_piece_file(str(self.proj / "other.json")), "unknown")
+    def floor_guard(self):
+        if str(HOOKS) not in sys.path:
+            sys.path.insert(0, str(HOOKS))
+        import floor_guard
+        return floor_guard
 
-                def broken(path):
-                    raise RuntimeError("boom")
-                PC.is_protected_path = broken
-                self.assertEqual(floor_guard.protected_piece_file(target), "x")
-            finally:
-                if had:
-                    PC.is_protected_path = old
-                else:
-                    del PC.is_protected_path
+    def test_hook_copy_agrees_with_the_library(self):
+        from plainvoice import piece as PC
+        fg = self.floor_guard()
+        self.assertEqual(tuple(fg.FALLBACK_PROTECTED_NAMES), tuple(PC.PROTECTED_NAMES))
+        base = self.proj / ".plainvoice" / "pieces" / "field-notes"
+        paths = [base / "audits", base / "audits" / "0123456789ab" / "voice.json",
+                 base / "audits" / "0123456789ab" / "waivers.json", base / "log.jsonl", base / "waivers.json",
+                 base / "notes" / "waivers.json", base / "brief.json", base / "piece.json", base / "notes" / "log.jsonl",
+                 base / "draft.md", base, self.proj / ".plainvoice" / "pieces", self.proj / ".plainvoice" / "voice" / "log.jsonl",
+                 self.proj / "audits" / "log.jsonl", self.proj / "pieces" / "x" / "audits" / "a.json",
+                 Path("relative/.plainvoice/pieces/x/log.jsonl"), Path("~/.plainvoice/pieces/x/audits/a"),
+                 str(base) + "/../field-notes/log.jsonl", base / "audits.md", base / "logs" / "log.jsonl.bak"]
+        for p in paths:
+            self.assertEqual(fg._protected_here(p), PC.is_protected_path(p), str(p))
+        self.assertTrue(any(PC.is_protected_path(p) for p in paths))
+        self.assertFalse(all(PC.is_protected_path(p) for p in paths))
+
+    def test_library_is_the_rule_and_the_copy_is_the_fallback(self):
+        from plainvoice import piece as PC
+        fg = self.floor_guard()
+        target = str(self.proj / ".plainvoice" / "pieces" / "x" / "audits" / "a.json")
+        real = PC.is_protected_path
+        try:
+            PC.is_protected_path = lambda path: False
+            self.assertIsNone(fg.protected_piece_file(target))
+            PC.is_protected_path = lambda path: True
+            self.assertEqual(fg.protected_piece_file(str(self.proj / ".plainvoice" / "pieces" / "y" / "a.md")), "y")
+            del PC.is_protected_path  # the import now fails, so the copy decides
+            self.assertEqual(fg.protected_piece_file(target), "x")
+            self.assertIsNone(fg.protected_piece_file(str(self.proj / "a.md")))
         finally:
-            sys.path.remove(str(HOOKS))
+            PC.is_protected_path = real
 
 
 class TestAuthorDecisions(HookCase):
@@ -518,21 +543,31 @@ class TestAuthorDecisions(HookCase):
                     'git status && pv waive voice:v003 --quote "That line is mine"',
                     'cd x; pv waive voice:v003 --quote "That line is mine"',
                     'echo y | pv waive voice:v003 --quote "That line is mine"'):
-            self.asked(self.pre_bash(cmd), "waive finding voice:v003", 'with the quote "That line is mine"')
+            self.asked(self.pre_bash(cmd), "AUTHOR DECISION waive voice:v003",
+                       'with the author\'s words "That line is mine"')
 
     def test_waive_names_the_draft(self):
-        self.asked(self.pre_bash('pv waive --draft drafts/a.md check:c004 --quote "ok"'),
-                   "waive finding check:c004 of draft drafts/a.md")
+        self.asked(self.pre_bash('pv waive --draft drafts/a.md check:c004 --quote "fine as it stands"'),
+                   "AUTHOR DECISION waive check:c004 of draft drafts/a.md")
+
+    def test_short_quote_is_named(self):
+        reason = self.asked(self.pre_bash('pv waive voice:v003 --quote "mine"'),
+                            "That quote has 1 word and pv refuses fewer than 3")
+        self.assertNotIn("That quote has 1 words", reason)
+        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine all mine"'), '"mine all mine"')
+        self.assertNotIn("refuses", self.asked(self.pre_bash('pv waive voice:v003 --quote "mine all mine"')))
 
     def test_brief_approve(self):
         self.asked(self.pre_bash('ls && pv brief approve --piece field-notes --quote "Yes, ship this brief"'),
-                   "approve the brief of piece field-notes", 'with the quote "Yes, ship this brief"')
-        self.asked(self.pre_bash("pv brief approve --piece field-notes"), "with no quote")
+                   "AUTHOR DECISION approve the brief of piece field-notes",
+                   'with the author\'s words "Yes, ship this brief"')
+        self.asked(self.pre_bash("pv brief approve --piece field-notes"),
+                   "with no quote. pv refuses it without a quote of at least 3")
 
     def test_asks_with_a_voice_too(self):
         self.make_voice()
         self.dial("floor.commit_messages", True)
-        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine"'), "waive finding voice:v003")
+        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine"'), "AUTHOR DECISION waive voice:v003")
 
     def test_floor_deny_wins_over_ask(self):
         self.make_voice()
@@ -542,7 +577,7 @@ class TestAuthorDecisions(HookCase):
     def test_bypass_mode_denies(self):
         r = self.run_hook("floor_guard", self.payload("PreToolUse", "Bash", {"command": 'pv waive v:v1 --quote "x"'},
                                                       permission_mode="bypassPermissions"))
-        self.assertDenied(r, "waive finding v:v1", "skips permission prompts", "! prefix")
+        self.assertDenied(r, "AUTHOR DECISION waive v:v1", "skips permission prompts", "! prefix")
 
     def test_other_pv_commands_pass(self):
         for cmd in ("pv check draft.md", "pv brief validate --piece x", "pv findings --draft d.md --open",
@@ -709,6 +744,24 @@ class TestDraftCheck(HookCase):
         self.assertGreater(shown, 20)
         # Every block finding is either listed or counted, none twice.
         self.assertEqual(shown + more, 400)
+
+    def test_crlf_draft_lines(self):
+        self.make_voice()
+        text = ("# Field notes\r\n\r\n| Grit | Use |\r\n| --- | --- |\r\n| 1000 | Restore %s fast |\r\n\r\n"
+                "It broke. We fixed it. Then it broke again.\r\n\r\n%s\r\n" % (EM, CLEAN))
+        p = self.proj / "crlf.md"
+        p.write_bytes(text.encode("utf-8"))
+        from plainvoice import piece as PC
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.proj)
+        try:
+            PC.new_piece("crlf", str(p))
+        finally:
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        self.assertIn(b"\r\n", p.read_bytes())
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertRegex(ctx, r"\nL5 F-DASH[^\n]*Restore")
+        self.assertIn('L7 R-RUN3 [r-short-run]: "It broke. We fixed it. Then it broke again."', ctx)
+        self.assertNotIn("\r", ctx)
 
     def test_other_tools_are_ignored(self):
         self.make_voice()
