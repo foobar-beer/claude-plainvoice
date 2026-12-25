@@ -182,7 +182,7 @@ def _wb(frag):
     """Compile a lexicon fragment with word boundaries."""
     if frag.startswith("^"):
         return re.compile(r"^[\s\"'(\[]*(" + frag[1:] + r")(?![\w'-])", re.I)
-    return re.compile(r"(?<![\w'-])(" + frag + r")(?![\w'-])", re.I)
+    return re.compile(r"(?<![\w'\ue000\ue001-])(" + frag + r")(?![\w'-])", re.I)
 
 
 def required_literal(pattern):
@@ -248,17 +248,17 @@ class Lexicon:
         sp = sorted(data.get("signposts", []), key=len, reverse=True)
         self.signpost = re.compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
                                    + r")(?![\w'-])", re.I)
-        self.animate = re.compile(r"(?<![\w'-])(" + "|".join(data.get("animate", []))
+        self.animate = re.compile(r"(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
                                   + r")(?![\w'-])", re.I)
         base = "|".join(data.get("animate_after_aux", []))
         self.animate_aux = re.compile(
-            r"(?<![\w'-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
+            r"(?<![\w'\ue000\ue001-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
             r"cannot|could|couldn't|should|shouldn't|may|might|must|never|always|really|actually|"
             r"still|also|just|to)\s+(?:not\s+|really\s+|actually\s+|even\s+|truly\s+)*(" + base
             + r")(?![\w'-])", re.I)
         self.persons = set(data.get("person_nouns", []))
         self.abstractions = set(data.get("abstractions", []))
-        self.verdicts = [re.compile(r"(?<![\w'-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
+        self.verdicts = [re.compile(r"(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
                          for v in data.get("verdicts", [])]
         self.number_words = set(data.get("number_words", []))
         spell = data.get("spelling", {})
@@ -383,17 +383,21 @@ class Ctx:
         self.rules = list(rules or [])
         self.voice_metrics = voice_metrics
         self.habits = habits
+        over = (dials or {}).get("severity", {})
+        self.sev_over = {k: v for k, v in over.items() if v in OVERRIDE_SEVERITIES} if isinstance(over, dict) else {}
+        # The rule that decides a code's severity. An author rule beats dials.severity, which beats a
+        # shipped default rule, so a default rule only binds a code the author did not set.
         self.bound = {}
-        for r in self.rules:
-            if r.get("detector"):
-                self.bound.setdefault(r["detector"], r)
+        for r in sorted((r for r in self.rules if r.get("detector")), key=lambda r: r.get("origin") == "default"):
+            code = r["detector"]
+            if r.get("origin") == "default" and code in self.sev_over:
+                continue
+            self.bound.setdefault(code, r)
         self.units = list(doc.units) if include_quotes else doc.prose_units()
         extra = self.dial("personification", "person_nouns", default=[]) or []
         self.persons = set(self.lex.persons) | {str(x).lower() for x in extra}
         self._m = {}
         self._tk = {}
-        over = self.dial("severity", default={})
-        self.sev_over = {k: v for k, v in over.items() if v in OVERRIDE_SEVERITIES} if isinstance(over, dict) else {}
 
     def habit_rate(self, code):
         """The corpus rate of a code per 1000 words, or None without a corpus."""
@@ -417,8 +421,9 @@ class Ctx:
     def severity(self, code, default):
         """The severity a code reports at.
 
-        A voice rule bound to the code decides first, then dials.severity,
-        then the detector's own default. F-DASH and F-ATTR are always block.
+        An author rule bound to the code decides first, then dials.severity,
+        then a shipped default rule, then the detector's own default. F-DASH
+        and F-ATTR are always block.
         """
         r = self.bound.get(code)
         if r:
@@ -494,6 +499,9 @@ def d_dash(ctx):
     fix = "use a spaced hyphen, a comma, a parenthesis or two sentences (use 'to' for a range)"
     for u, m in ctx.finditer(RE_DASH):
         yield ctx.hit("F-DASH", sev, u.start + m.start(), u.start + m.end(), msg, fix)
+    for a, b in ctx.doc.opaque_spans:
+        for m in RE_DASH.finditer(ctx.doc.source, a, b):
+            yield ctx.hit("F-DASH", sev, m.start(), m.end(), msg + " (inside a long token)", fix)
     fm = ctx.doc.front_matter
     if fm:
         for m in RE_DASH.finditer(ctx.doc.source, fm[0], fm[1]):
@@ -513,6 +521,7 @@ def d_attr(ctx):
     src = ctx.doc.source
     regions += [(a, b, src[a:b]) for a, b in ctx.doc.comments]
     regions += [(a, b, src[a:b]) for a, b in ctx.doc.url_spans]
+    regions += [(a, b, src[a:b]) for a, b in ctx.doc.opaque_spans]
     if ctx.doc.front_matter:
         a, b = ctx.doc.front_matter
         regions.append((a, b, src[a:b]))
@@ -568,6 +577,10 @@ RE_LIST_TAIL = re.compile(r"\b(?:following|as\s+follows|these|those|include|incl
                           r"several|both|list|items|fields|values|flags|commands)\s*$", re.I)
 
 
+RE_COLON = re.compile(r":(?=[ \t\n]+\S)")
+COLON_WINDOW = 400
+
+
 def _looks_like_list(rest):
     rest = re.sub(r"[.!?]+\s*$", "", rest)
     items = [p for p in re.split(r",|;|\s+and\s+|\s+or\s+", rest) if p.strip()]
@@ -587,8 +600,11 @@ def d_colon_dash(ctx):
         if u.kind == "code-lead-in":
             continue
         mt = ctx.m(u)
-        for m in re.finditer(r":(?=[ \t\n]+\S)", mt):
-            before, after = mt[:m.start()], mt[m.end():]
+        for m in RE_COLON.finditer(mt):
+            # Each colon reads a bounded window on each side, so many colons in one sentence stay linear.
+            far = m.start() > COLON_WINDOW
+            before = mt[max(0, m.start() - COLON_WINDOW):m.start()]
+            after = mt[m.end():m.end() + COLON_WINDOW]
             if not before.strip():
                 continue
             last = before.rstrip()[-1]
@@ -599,9 +615,9 @@ def d_colon_dash(ctx):
             if first in PLACEHOLDERS or first in "\"'`([" or first.isdigit():
                 continue
             label = before.strip(" \t\n*_\"'")
-            if label.lower() in KEY_LABELS:
+            if not far and label.lower() in KEY_LABELS:
                 continue
-            nlabel = len(label.split())
+            nlabel = 99 if far else len(label.split())
             if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not RE_DET_START.match(label):
                 continue
             if RE_LIST_TAIL.search(before) or _looks_like_list(rest):
@@ -624,7 +640,7 @@ def d_banned(ctx):
         words = [re.escape(w) for w in str(p).split()]
         if not words:
             continue
-        rx = re.compile(r"(?<![\w'-])" + r"\s+".join(words) + r"(?![\w'-])", re.I)
+        rx = re.compile(r"(?<![\w'\ue000\ue001-])" + r"\s+".join(words) + r"(?![\w'-])", re.I)
         for u, m in ctx.finditer(rx):
             yield ctx.hit("F-BANNED", sev, u.start + m.start(), u.start + m.end(),
                           "banned phrase '%s'" % p, "remove it or say the plain thing it replaces")
@@ -1005,6 +1021,9 @@ def d_notbut(ctx):
         yield ctx.hit("C-NOTBUT", sev, s, e, msg, fix)
 
 
+DENSITY_MIN_HITS = 3
+
+
 def _density_hits(ctx, code, phrase_rx, dial_key, label):
     hits = list(ctx.finditer(phrase_rx))
     if not hits:
@@ -1016,7 +1035,9 @@ def _density_hits(ctx, code, phrase_rx, dial_key, label):
         # The author's own measured rate is never a defect.
         per = max(per, 1.5 * own)
     allowed = max(1.0, per * words / 1000.0)
-    base = "candidate" if len(hits) <= allowed else "block"
+    # A block needs at least DENSITY_MIN_HITS uses as well as the density. Two honest uses in a short note stay
+    # candidates.
+    base = "candidate" if len(hits) < DENSITY_MIN_HITS or len(hits) <= allowed else "block"
     sev = ctx.severity(code, base) if code in ctx.bound and base == "candidate" else base
     note = "" if base == "candidate" else " (%d in %d words, limit %.1f per 1000)" % (len(hits), words, per)
     for u, m in hits:
@@ -1025,18 +1046,18 @@ def _density_hits(ctx, code, phrase_rx, dial_key, label):
 
 
 @detector(("C-RATHER", "contrast",
-           "Every 'rather than'. Candidate each; block when the count exceeds "
-           "contrast.rather_than_per_1000 per 1000 words, or 1.5 times the author's own corpus rate "
-           "when that is higher. At least one is always allowed."))
+           "Every 'rather than'. Candidate each. They block when the piece has at least three and the "
+           "count exceeds contrast.rather_than_per_1000 per 1000 words, or 1.5 times the author's own "
+           "corpus rate when that is higher."))
 def d_rather(ctx):
     yield from _density_hits(ctx, "C-RATHER", re.compile(r"\brather\s+than\b", re.I),
                              "rather_than_per_1000", "rather than")
 
 
 @detector(("C-INSTEAD", "contrast",
-           "Every 'instead of'. Candidate each; block when the count exceeds "
-           "contrast.instead_of_per_1000 per 1000 words, or 1.5 times the author's own corpus rate "
-           "when that is higher. At least one is always allowed."))
+           "Every 'instead of'. Candidate each. They block when the piece has at least three and the "
+           "count exceeds contrast.instead_of_per_1000 per 1000 words, or 1.5 times the author's own "
+           "corpus rate when that is higher."))
 def d_instead(ctx):
     yield from _density_hits(ctx, "C-INSTEAD", re.compile(r"\binstead\s+of\b", re.I),
                              "instead_of_per_1000", "instead of")
@@ -1214,7 +1235,7 @@ def _not_a_predicate(tk, vs, ve):
            "Candidate."))
 def d_anim(ctx):
     sev = ctx.severity("P-ANIM", "candidate")
-    seen = []
+    seen = set()
     for u in ctx.units:
         if u.kind == "heading":
             continue
@@ -1236,7 +1257,7 @@ def d_anim(ctx):
             key = (u.n, at)
             if key in seen:
                 continue
-            seen.append(key)
+            seen.add(key)
             yield ctx.hit("P-ANIM", sev, s, e,
                           "'%s' %s gives a thing a mind" % (subj, mt[vs:ve].strip()),
                           "say what the thing does mechanically, or name the person who does it")
@@ -1244,7 +1265,7 @@ def d_anim(ctx):
             key = (u.n, "trait", s)
             if key in seen:
                 continue
-            seen.append(key)
+            seen.add(key)
             yield ctx.hit("P-ANIM", sev, u.start + s, u.start + e,
                           "a thing given a human trait: '%s'" % " ".join(mt[s:e].split()),
                           "say what the thing does mechanically")
@@ -1580,8 +1601,8 @@ def bare_appositives(mt, tk=None):
     verb ('In the end, the tests pass'), opens with a subordinator ('When it
     failed, the team rolled back'), when the phrase is itself a clause (det,
     noun, finite verb) or when it is one item of a list. Every position is
-    found once up front, so the cost grows with the text and not with the
-    square of it.
+    found once up front, so the cost grows in step with the length of the
+    text.
     """
     tk = tk or Toks(mt)
     punct = [m.start() for m in RE_CLAUSE_PUNCT.finditer(mt)]
@@ -1635,9 +1656,9 @@ def bare_appositives(mt, tk=None):
            "after an introductory phrase and det-noun-verb clauses are not counted. Candidate."))
 def d_appos(ctx):
     sev = ctx.severity("A-APPOS", "candidate")
-    seen = []
+    seen = set()
     for u, m in ctx.finditer(RE_APPOS):
-        seen.append(u.start + m.start())
+        seen.add(u.start + m.start())
         yield ctx.hit("A-APPOS", sev, u.start + m.start(), u.start + m.end(), "bare appositive",
                       "make it a full clause or cut it")
     for u in ctx.units:
@@ -1831,17 +1852,20 @@ def d_emoji(ctx):
                     yield ctx.hit("L-EMOJI", sev, cs, cs + 1, "emoji used as a bullet", "remove it")
 
 
-RE_TRIAD = re.compile(r"(?<![\w'-])[\w'-]+(?:[ \t]+[\w'-]+){0,2},[ \t\n]+[\w'-]+(?:[ \t]+[\w'-]+){0,2},?"
+RE_TRIAD = re.compile(r"(?<![\w'\ue000\ue001-])[\w'-]+(?![\w'-])(?:[ \t]+[\w'-]+(?![\w'-])){0,2},[ \t\n]+[\w'-]+(?![\w'-])"
+                      r"(?:[ \t]+[\w'-]+(?![\w'-])){0,2},?"
                       r"[ \t\n]+(?:and|or)[ \t\n]+[\w'-]+")
 
 
-RE_ANAPHORA = re.compile(r"(?<![\w'-])(?P<w>[A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*)?)\s+[^,;.!?]{1,40}?,\s+(?P=w)\s+"
+RE_ANAPHORA = re.compile(r"(?<![\w'\ue000\ue001-])(?P<w>[A-Za-z][\w'-]*(?:\s+[A-Za-z][\w'-]*)?)\s+[^,;.!?]{1,40}?,\s+(?P=w)\s+"
                          r"[^,;.!?]{1,40}?,?\s+(?:(?:and|or)\s+)?(?P=w)\b", re.I)
 ANAPHORA_SKIP = {"the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "at", "by", "is"}
 RE_TAIL = re.compile(r"[.!?\s\"')*_]+$")
 RE_LIST_SPLIT = re.compile(r",|\s+(?:and|or)\s+")
-RE_PRED_LIST = re.compile(r"(?P<a>[\w'-]+(?:[ \t]+[\w'-]+)?),[ \t]+(?P<b>[\w'-]+(?:[ \t]+[\w'-]+)?),?[ \t]+(?:and|or)"
-                          r"[ \t]+(?P<c>[\w'-]+(?:[ \t]+[\w'-]+)?)$")
+# Every word is bounded on both sides, so the engine never retries a shorter piece of a long word.
+_W = r"[\w'-]+(?![\w'-])"
+RE_PRED_LIST = re.compile(r"(?<![\w'\ue000\ue001-])(?P<a>" + _W + r"(?:[ \t]+" + _W + r")?),[ \t]+(?P<b>" + _W + r"(?:[ \t]+" + _W
+                          + r")?),?[ \t]+(?:and|or)[ \t]+(?P<c>" + _W + r"(?:[ \t]+" + _W + r")?)$")
 COPULAS = {"is", "are", "was", "were", "be", "been", "feels", "felt", "feel", "looks", "looked", "seems",
            "seemed", "stays", "stayed", "remains", "remained", "becomes", "became", "sounds", "sounded"}
 RE_ABSTRACT = re.compile(r"(?:ity|ness|ion|ment|ance|ence|dom|ship|ism|cy|th)$")
@@ -2228,12 +2252,12 @@ def d_cleft(ctx):
         found = [(m.start(1), m.end(1), 1) for m in RE_CLEFT_STOCK.finditer(mt)]
         found += [(m.start(1), m.end(1), 1) for m in RE_CLEFT_REVERSE.finditer(mt)]
         found += [(m.start(1), m.end(1), 0) for m in RE_CLEFT_GENERAL.finditer(mt)]
-        taken = []
+        reach = -1
         # A stock frame wins over the general one at the same place; both are candidates.
         for s, e, _ in sorted(found, key=lambda x: (x[0], -x[2])):
-            if any(a <= s < b or s <= a < e for a, b in taken):
+            if s < reach:
                 continue
-            taken.append((s, e))
+            reach = e
             yield ctx.hit("L-CLEFT", ctx.severity("L-CLEFT", "candidate"), u.start + s, u.start + e,
                           "cleft frame '%s' delays the claim" % " ".join(mt[s:e].split()),
                           "start with the thing itself: 'Speed matters' rather than 'What matters is speed'")
@@ -2355,7 +2379,8 @@ def d_lesson(ctx):
         for m in RE_LESSON.finditer(mt):
             if m.group("gen"):
                 # 'In the end we shipped it' narrates; 'In the end, good tests are what count' draws a lesson.
-                rest = [w.lower() for w in RE_TOK.findall(mt[m.end():])]
+                tk = ctx.tk(u)
+                rest = tk.low[tk.at_or_after(m.end()):tk.at_or_after(m.end()) + 40]
                 if any((w in IRREG_PAST and w not in PAST_AMBIG) or w in COMMON_PAST or w in ("was", "were", "had", "did")
                        or (len(w) > 3 and w.endswith("ed")) for w in rest):
                     continue

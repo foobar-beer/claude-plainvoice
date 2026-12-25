@@ -287,15 +287,17 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
     return CheckResult(doc, findings, path, kept, source_sha)
 
 
-def check_with_voice(text, store=None, habits=True, **kw):
+def check_with_voice(text, store=None, habits=True, voice_rules=True, **kw):
     """Check text against a voice store, or against the defaults when store is None.
 
     habits is True for the profile of the whole confirmed corpus, False for
     none, or a profile from Store.habit_profile (the eval passes one that
-    leaves out the text under measurement).
+    leaves out the text under measurement). With no store and voice_rules
+    False no rule applies at all, not even the shipped universal ones, so
+    only the floor and the detectors at their shipped dials report.
     """
     if store is None:
-        return check_text(text, **kw)
+        return check_text(text, rules=None if voice_rules else [], **kw)
     prof = store.habit_profile() if habits is True else (habits or None)
     return check_text(text, dials=store.dials_override(), rules=store.rules(),
                       voice_metrics=store.metrics_values(), habits=prof, **kw)

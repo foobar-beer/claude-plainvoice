@@ -12,7 +12,6 @@ L-META | What follows is a walkthrough | What follows is a walkthrough of the mi
 L-LESSON | What this teaches us | What this teaches us is that small habits compound.
 L-LESSON | Looking back | Looking back, the real mistake was waiting so long to ask for help.
 L-LESSON | Moral of the story | Moral of the story: never trust a default.
-L-MACHINE | The result is a smoother experience | The result is a smoother experience for everyone involved.
 L-ANALOGY | It's like a | It's like a kitchen with only one cook.
 L-ANALOGY | Consider a post office that | Consider a post office that sorts letters by weight.
 L-TEASER | What happened next | What happened next surprised us.

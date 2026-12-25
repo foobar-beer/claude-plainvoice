@@ -1,12 +1,13 @@
 """Second review: severity defaults, dials.severity, linear detectors and the round 3 shapes."""
 
+import gc
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
-from helpers import FIXTURES, L, L2, expand, load_cases, run_pv
+from helpers import FILL, FIXTURES, L, L2, expand, load_cases, run_pv
 
 from plainvoice import detect
 from plainvoice.check import check_text, default_dials, default_rules
@@ -67,7 +68,8 @@ class SeverityOverrides(unittest.TestCase):
         self.assertEqual(sev_of(check_text(self.TEXT, dials={"severity": {"C-NOTBUT": "warn"}}), "C-NOTBUT"),
                          ["warn"])
         run3 = "It works. It scales. It ships."
-        self.assertEqual(sev_of(check_text(run3, rules=[], dials={"severity": {"R-RUN3": "candidate"}}), "R-RUN3"),
+        self.assertEqual(sev_of(check_text(run3), "R-RUN3"), ["block"])
+        self.assertEqual(sev_of(check_text(run3, dials={"severity": {"R-RUN3": "candidate"}}), "R-RUN3"),
                          ["candidate"])
 
     def test_off_drops_the_findings(self):
@@ -86,11 +88,27 @@ class SeverityOverrides(unittest.TestCase):
         res = check_text("Generated with ChatGPT.", dials={"severity": {"F-ATTR": "off"}})
         self.assertEqual(sev_of(res, "F-ATTR"), ["block"])
 
-    def test_a_bound_rule_decides_before_the_override(self):
-        rule = {"id": "r-contrast", "title": "contrast", "statement": "no contrast frames", "kind": "ban",
-                "severity": "block", "scope": "sentence", "detector": "C-NOTBUT"}
-        res = check_text(self.TEXT, rules=[rule], dials={"severity": {"C-NOTBUT": "candidate"}})
-        self.assertEqual(sev_of(res, "C-NOTBUT"), ["block"])
+    @staticmethod
+    def _rule(origin, severity):
+        return {"id": "r-contrast-" + origin, "title": "contrast", "statement": "no contrast frames",
+                "kind": "ban", "severity": severity, "scope": "sentence", "detector": "C-NOTBUT",
+                "origin": origin}
+
+    def test_three_layers_author_rule_then_dial_then_default_rule(self):
+        author, default = self._rule("author", "block"), self._rule("default", "warn")
+        over = {"severity": {"C-NOTBUT": "candidate"}}
+        # A shipped default rule alone decides.
+        self.assertEqual(sev_of(check_text(self.TEXT, rules=[default]), "C-NOTBUT"), ["warn"])
+        # dials.severity beats the shipped default rule.
+        self.assertEqual(sev_of(check_text(self.TEXT, rules=[default], dials=over), "C-NOTBUT"), ["candidate"])
+        # An author rule beats dials.severity, whichever order the rules come in.
+        for rules in ([author, default], [default, author]):
+            res = check_text(self.TEXT, rules=rules, dials=over)
+            self.assertEqual(sev_of(res, "C-NOTBUT"), ["block"])
+            self.assertEqual({f["rule_id"] for f in res.findings if f["code"] == "C-NOTBUT"}, {"r-contrast-author"})
+        # off from the dial drops a code a default rule binds.
+        self.assertEqual(sev_of(check_text(self.TEXT, rules=[default], dials={"severity": {"C-NOTBUT": "off"}}),
+                                "C-NOTBUT"), [])
 
     def test_shipped_default_is_an_empty_map(self):
         self.assertEqual(default_dials()["severity"], {})
@@ -142,30 +160,132 @@ class SeverityDial(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("cannot be set below block", r.stderr)
 
+    def test_cli_set_beats_the_shipped_run_rule(self):
+        env = {"PLAINVOICE_HOME": str(self.store.path)}
+        draft = self.dir / "d.md"
+        draft.write_text("It works. It scales. It ships.\n", encoding="utf-8")
+        self.assertEqual(run_pv("check", draft, env=env).returncode, 1)
+        r = run_pv("dials", "set", "severity.R-RUN3", "candidate", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip().splitlines(), ['severity.R-RUN3 = "candidate"'])
+        res = json.loads(run_pv("check", draft, "--json", env=env).stdout)
+        self.assertEqual({f["severity"] for f in res["findings"] if f["code"] == "R-RUN3"}, {"candidate"})
+        self.assertEqual(run_pv("check", draft, env=env).returncode, 0)
+
+    def test_cli_set_names_the_author_rule_that_overrides_it(self):
+        env = {"PLAINVOICE_HOME": str(self.store.path)}
+        self.store.rule_add({"id": "r-my-runs", "title": "runs", "statement": "no three short sentences",
+                             "kind": "ban", "severity": "block", "scope": "paragraph", "detector": "R-RUN3",
+                             "origin": "author"})
+        r = run_pv("dials", "set", "severity.R-RUN3", "candidate", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2, r.stdout)
+        self.assertIn("r-my-runs", lines[1])
+        draft = self.dir / "d.md"
+        draft.write_text("It works. It scales. It ships.\n", encoding="utf-8")
+        self.assertEqual(run_pv("check", draft, env=env).returncode, 1)
+
 
 class Speed(unittest.TestCase):
-    """Every detector stays linear, so a 50,000 character line of a repeated payload takes under 2 seconds."""
+    """Every detector and the segmenter grow linearly with the text, whatever the text is made of.
 
-    PAYLOADS = ["a b, ", "think of ", "not x but ", "the thing we ", "x, y and ", "It works. ",
-                "(a) [b] \"c\" ", "is grumpy about ", "the errors users see "]
-    LIMIT = 2.0
+    Each payload is repeated to 50,000 and to 200,000 characters. A run fails when
+    a detector takes more than 1 second at 50,000, or when four times the text
+    costs more than six times the time (against a floor, so that a detector
+    measured in milliseconds cannot flake). Time is the process's own CPU time
+    with the garbage collector paused, as timeit does it. A failing pair is
+    measured up to four more times and the fastest run counts, so a busy
+    machine does not fail the test.
+    """
 
-    def test_each_detector_on_each_payload(self):
-        dials = default_dials()
-        for p in self.PAYLOADS:
-            text = (p * (50000 // len(p) + 1))[:50000]
-            t = time.perf_counter()
+    PAYLOADS = {
+        "one 20,000 character token": "x" * 20000 + " ",
+        "5,000 character words": "b" * 5000 + " ",
+        "190 character words": "c" * 190 + " ",
+        "64 character hashes": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 ",
+        "unclosed paren": "(alpha beta ",
+        "unclosed quote": "\"alpha beta ",
+        "unclosed bracket": "[alpha beta ",
+        "escaped bracket": "\\[ ",
+        "unpaired backticks": "`` a ` b ",
+        "unclosed tag": "<a href ",
+        "nested commas": "a, b, (c, d, e), f, ",
+        "runs of capitals": "QWERTYUIOPASDFGH ",
+        "initials": "A. B. C. D. ",
+        "repeated not": "not ",
+        "one sentence with no period": "the parser reads every line and writes ",
+        "2,000 short sentences": "The build passed today. ",
+        "a b,": "a b, ", "think of": "think of ", "not x but": "not x but ", "the thing we": "the thing we ",
+        "x, y and": "x, y and ", "It works.": "It works. ", "brackets": "(a) [b] \"c\" ",
+        "grumpy": "is grumpy about ", "errors users see": "the errors users see ",
+    }
+    SMALL, LARGE = 50000, 200000
+    LIMIT = 1.0
+    RATIO = 6.0
+    FLOOR = 0.05
+
+    @staticmethod
+    def _text(p, n):
+        return (p * (n // len(p) + 1))[:n]
+
+    @staticmethod
+    def _times(text, dials, rules):
+        clock = time.process_time
+        was_on = gc.isenabled()
+        gc.disable()
+        try:
+            t = clock()
             doc = segment(text)
-            took = time.perf_counter() - t
-            self.assertLess(took, self.LIMIT, "segment on %r took %.2fs" % (p, took))
-            ctx = detect.Ctx(doc, dials, rules=default_rules())
+            out = {"segment": clock() - t}
+            ctx = detect.Ctx(doc, dials, rules=rules)
             for codes, f in detect.FUNCS:
-                t = time.perf_counter()
+                t = clock()
                 for _ in f(ctx):
                     pass
-                took = time.perf_counter() - t
-                with self.subTest(payload=p, detector=codes[0]):
-                    self.assertLess(took, self.LIMIT, "%s on %r took %.2fs" % (codes[0], p, took))
+                out[codes[0]] = clock() - t
+        finally:
+            if was_on:
+                gc.enable()
+        return out
+
+    def _bad(self, small, large):
+        return sorted(k for k in small if small[k] > self.LIMIT
+                      or large[k] > self.RATIO * max(small[k], self.FLOOR))
+
+    def test_each_detector_on_each_payload_at_two_sizes(self):
+        dials, rules = default_dials(), default_rules()
+        for name, p in self.PAYLOADS.items():
+            small_text, large_text = self._text(p, self.SMALL), self._text(p, self.LARGE)
+            small = self._times(small_text, dials, rules)
+            large = self._times(large_text, dials, rules)
+            for _ in range(4):
+                if not self._bad(small, large):
+                    break
+                for k, v in self._times(small_text, dials, rules).items():
+                    small[k] = min(small[k], v)
+                for k, v in self._times(large_text, dials, rules).items():
+                    large[k] = min(large[k], v)
+            with self.subTest(payload=name):
+                self.assertEqual(self._bad(small, large), [],
+                                 "; ".join("%s %.2fs at 50k, %.2fs at 200k" % (k, small[k], large[k])
+                                           for k in self._bad(small, large)))
+
+    def test_a_token_longer_than_200_characters_is_opaque(self):
+        doc = segment("We read " + "x" * 201 + " and then " + "y" * 200 + " twice.")
+        self.assertEqual(doc.masked.count("x"), 0)
+        self.assertEqual(doc.masked.count("y"), 200)
+        self.assertEqual(len(doc.masked), len(doc.source))
+        blob = "Stable, " + "q" * 300 + ", and fast"
+        self.assertEqual([f for f in check_text(blob).findings if f["code"] == "L-TRIAD"], [])
+
+    def test_the_floor_still_reads_a_long_token(self):
+        word = "\u2014".join(["word"] * 60)
+        res = check_text("We wrote " + word + " once.")
+        self.assertEqual(len([f for f in res.findings if f["code"] == "F-DASH" and f["severity"] == "block"]), 59)
+        self.assertEqual(segment("Plain " + "z" * 300 + " text.").units[0].words, 3)
+        in_code = check_text("Run `" + word + "` once.")
+        self.assertEqual([f for f in in_code.findings if f["code"] == "F-DASH"], [])
 
     def test_the_lexicon_prefilter_changes_no_result(self):
         lex = detect.load_lexicon()
@@ -201,10 +321,46 @@ def _probe_rows(name):
 SHAPES = json.loads((FIXTURES / "shape_cases.json").read_text(encoding="utf-8"))["shapes"]
 
 
+class ReviewThree(unittest.TestCase):
+    def test_two_honest_contrasts_in_a_short_note_stay_candidates(self):
+        for text in ("We read from disk rather than memory. The job polls rather than subscribes.",
+                     "Use the flag instead of the env var. Pin the tag instead of main."):
+            with self.subTest(text=text):
+                res = check_text(text)
+                found = {f["severity"] for f in res.findings if f["code"] in ("C-RATHER", "C-INSTEAD")}
+                self.assertEqual(found, {"candidate"})
+
+    def test_three_dense_contrasts_block(self):
+        text = "Read disk rather than memory. Poll rather than subscribe. Log rather than alert."
+        self.assertEqual(set(sev_of(check_text(text), "C-RATHER")), {"block"})
+        text = "Use flags instead of env. Pin tags instead of main. Ship weekly instead of daily."
+        self.assertEqual(set(sev_of(check_text(text), "C-INSTEAD")), {"block"})
+
+    def test_three_sparse_contrasts_stay_candidates(self):
+        # Three in about 1,900 words sit under the shipped two per 1,000.
+        text = " ".join([FILL] * 2 + ["We read disk rather than memory."])
+        text = " ".join([text] * 3)
+        self.assertEqual(set(sev_of(check_text(text), "C-RATHER")), {"candidate"})
+
+    def test_no_voice_applies_no_default_rule(self):
+        with tempfile.TemporaryDirectory() as d:
+            draft = Path(d) / "d.md"
+            draft.write_text("We moved the cache to disk last week.\n\nHope this helps!\n", encoding="utf-8")
+            env = {"PLAINVOICE_HOME": str(Path(d) / "absent")}
+            plain = json.loads(run_pv("check", draft, "--json", env=env).stdout)
+            self.assertIn("r-service-signoff", {f["rule_id"] for f in plain["findings"]})
+            bare = json.loads(run_pv("check", draft, "--json", "--no-voice", env=env).stdout)
+            self.assertEqual([f for f in bare["findings"] if f["rule_id"] or f["code"] == "V-RULE"], [])
+            draft.write_text("It works. It scales. It ships.\n", encoding="utf-8")
+            r = run_pv("check", draft, "--no-voice", env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("R-RUN3 block:", r.stdout)
+
+
 class Round3Shapes(unittest.TestCase):
     def test_round3_probes_are_caught_on_the_intended_span(self):
         rows = _probe_rows("probes_round3.txt")
-        self.assertEqual(len(rows), 22)
+        self.assertEqual(len(rows), 21)
         for codes, anchor, text in rows:
             with self.subTest(text=text):
                 a = text.index(anchor)
@@ -214,7 +370,7 @@ class Round3Shapes(unittest.TestCase):
                                 "%s not on %r; found %s" % (codes, anchor, [(f["code"], f["excerpt"]) for f in found]))
 
     def test_each_shape_has_five_cases_each_way(self):
-        self.assertEqual(len(SHAPES), 12)
+        self.assertEqual(len(SHAPES), 11)
         for name, shape in SHAPES.items():
             with self.subTest(shape=name):
                 self.assertGreaterEqual(len(shape["pos"]), 5)

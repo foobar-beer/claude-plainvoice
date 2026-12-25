@@ -72,7 +72,7 @@ def check_store(args):
     rules and dials cannot be trusted.
     """
     if getattr(args, "no_voice", False):
-        return None, "voice none (shipped defaults only)"
+        return None, "voice none (--no-voice, so the floor and the detectors at shipped dials, no voice rules)"
     if getattr(args, "voice", None):
         return _require_valid(store_for(args)), "voice %s" % args.voice
     path = resolve_path()
@@ -438,6 +438,12 @@ def cmd_dials_set(args):
         value = args.value
     s.dial_set(args.key, value)
     out("%s = %s" % (args.key, json.dumps(value, ensure_ascii=False)))
+    if args.key.startswith("severity.") and value is not None:
+        code = args.key.split(".", 1)[1]
+        rule = next((r for r in s.rules() if r.get("detector") == code and r.get("origin") != "default"), None)
+        if rule:
+            out("note: author rule %s is bound to %s and decides its severity (%s) ahead of this dial"
+                % (rule["id"], code, rule.get("severity")))
     return 0
 
 
@@ -516,7 +522,8 @@ def reg_check(sub):
     a.add_argument("draft", nargs="?")
     a.add_argument("--json", action="store_true")
     _voice_opt(a)
-    a.add_argument("--no-voice", action="store_true", help="use the shipped defaults only")
+    a.add_argument("--no-voice", action="store_true",
+                   help="check with the floor and the detectors at their shipped dials and no voice rules")
     a.add_argument("--only", metavar="CODES", help="comma-separated codes or prefixes such as R- or L-*")
     a.add_argument("--lines", metavar="A-B")
     a.add_argument("--explain", metavar="CODE", nargs="?", const="all",
@@ -542,7 +549,8 @@ def cmd_check(args):
     lines = _lines(args.lines) if args.lines else None
     text, sha = C.read_draft(args.draft)
     store, note = check_store(args)
-    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha)
+    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
+                             voice_rules=not getattr(args, "no_voice", False))
     for w in res.doc.warnings:
         err("pv: warning: %s" % w)
     if args.json:

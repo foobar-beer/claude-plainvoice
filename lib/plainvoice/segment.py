@@ -63,10 +63,16 @@ RE_CAPTION_LEAD = re.compile(
     r"^\s*[*_]*(?:Figure|Fig\.|Table|Image|Diagram|Screenshot|Chart|Listing|Source)\s*\d*[.:]")
 RE_EMPH_LINE = re.compile(r"^\s*([*_])[^*_\s].*\1\s*$")
 
-RE_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.S)
+RE_TICKS = re.compile(r"`+")
+# A run of non-space characters longer than this is opaque to prose detectors, like code.
+MAX_TOKEN = 200
+RE_LONG_TOKEN = re.compile(r"(?<!\S)\S{%d,}" % (MAX_TOKEN + 1))
+RE_NOT_CODE = re.compile("[^\ue000]+")
 RE_AUTOLINK = re.compile(r"<(?:https?|ftp|mailto):[^>\s]+>|<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>")
+# Link text and nested brackets are bounded, so an unclosed '[' cannot make the scan quadratic.
 RE_LINK = re.compile(
-    r"(!?\[)((?:[^\[\]\n]|\[[^\]\n]*\])*)(\]\(\s*<?[^)\s>]*>?(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\))")
+    r"(!?\[)((?:[^\[\]\n]|\[[^\[\]\n]{0,200}\]){0,500})(\]\(\s*<?[^)\s>]{0,2000}>?(?:\s+(?:\"[^\"\n]{0,500}\"|"
+    r"'[^'\n]{0,500}'))?\s*\))")
 RE_REFLINK = re.compile(r"(!?\[)((?:[^\[\]\n])+)(\]\[[^\]\n]*\])")
 RE_FOOTREF = re.compile(r"\[\^[^\]\s]+\]")
 RE_URL = re.compile(r"(?<![\w/@.])(?:https?://|ftp://|www\.)[^\s<>\[\]\"'`]+")
@@ -139,6 +145,7 @@ class Doc:
         self.line_starts = []
         self.comments = []      # (start, end) of HTML comments
         self.url_spans = []     # (start, end) of masked URLs
+        self.opaque_spans = []  # (start, end) of tokens longer than MAX_TOKEN, masked as code
         self.front_matter = None
         self.warnings = []      # problems the reader should hear about, such as an unclosed fence
 
@@ -638,8 +645,8 @@ def segment(source):
 
     # Units. Words the draft writes as code spans may open a sentence in lowercase.
     lower = set(LOWER_STARTS)
-    for m in RE_CODE_SPAN.finditer(source):
-        w = m.group(2).strip()
+    for _, _, cs, ce in code_spans(source):
+        w = source[cs:ce].strip()
         if re.fullmatch(r"[\w.+-]+", w):
             lower.add(w)
     para = 0
@@ -678,13 +685,13 @@ def segment(source):
             units.append(u)
             b.units.append(u)
 
-    # The last sentence before a code block introduces it.
+    # The last sentence of a paragraph directly above a code block introduces it when it ends with a colon.
     for bi, b in enumerate(blocks):
         if b.kind == "code" and bi > 0:
             p = blocks[bi - 1]
             if p.kind == "paragraph" and p.units and p.units[-1].kind == "sentence":
                 last = p.units[-1]
-                if last.text.rstrip("*_ ").endswith(":") or len(p.units) == 1:
+                if last.text.rstrip("*_ ").endswith(":"):
                     last.kind = "code-lead-in"
 
     doc.blocks = blocks
@@ -731,9 +738,50 @@ def _table_row(i, lines, masked, struct):
     return (i + 1, cs, ce)
 
 
+def code_spans(text):
+    """(start, end, content start, content end) of every inline code span, in one linear pass.
+
+    A span opens with a run of backticks and closes at the next run of the
+    same length, as CommonMark has it.
+    """
+    runs = [(m.start(), m.end()) for m in RE_TICKS.finditer(text)]
+    by_len = {}
+    for k, (a, b) in enumerate(runs):
+        by_len.setdefault(b - a, []).append(k)
+    out = []
+    k = 0
+    while k < len(runs):
+        a, b = runs[k]
+        same = by_len[b - a]
+        j = bisect.bisect_right(same, k)
+        if j < len(same):
+            ca, cb = runs[same[j]]
+            out.append((a, cb, b, ca))
+            k = same[j] + 1
+            continue
+        k += 1
+    return out
+
+
 def _mask_inline(seg, base, doc):
     seg = _sub_same_len(RE_ESCAPE, seg, lambda m: " ")
-    seg = _sub_same_len(RE_CODE_SPAN, seg, lambda m: CODE_CH * len(m.group(0)))
+    chars = list(seg)
+    for a, b, _, _ in code_spans(seg):
+        chars[a:b] = CODE_CH * (b - a)
+    seg = "".join(chars)
+
+    # A pasted blob or hash longer than MAX_TOKEN reads as code, which keeps every detector linear on it.
+    # The floor still reads the parts outside code (doc.opaque_spans, or doc.url_spans for a long URL),
+    # so a long token cannot hide a dash or an attribution.
+    def opaque(m):
+        t = m.group(0)
+        is_url = RE_URL.match(t.lstrip("(<\"'"), 0) is not None
+        for p in RE_NOT_CODE.finditer(t):
+            (doc.url_spans if is_url else doc.opaque_spans).append((base + m.start() + p.start(),
+                                                                  base + m.start() + p.end()))
+        return CODE_CH * len(t)
+
+    seg = _sub_same_len(RE_LONG_TOKEN, seg, opaque)
 
     def url(m):
         doc.url_spans.append((base + m.start(), base + m.end()))

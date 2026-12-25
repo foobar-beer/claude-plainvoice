@@ -449,12 +449,7 @@
     "(?:a )?force to be reckoned with",
     "the (?:holy grail|gold standard) of",
     "(?:sets?|setting) (?:it|them|us|you) apart",
-    "what sets [\\w' -]{1,30}? apart",
-    {
-      "re": "the\\s+(?:end\\s+|net\\s+)?result\\s+(?:is|was|will\\s+be)\\s+(?:a|an)\\s+(?:(?:much|far|more|less|truly|genuinely|noticeably)\\s+)?(?:[a-z]+(?:er|ier)\\s+[a-z]+|(?:[a-z-]+\\s+){0,2}?[a-z]+(?:ity|ness|ion|ment|ance|ence|ship|ism|ure))",
-      "severity": "candidate"
-    },
-    "for\\s+(?:everyone|everybody|all|all\\s+parties)\\s+involved"
+    "what sets [\\w' -]{1,30}? apart"
   ],
   "signposts": [
     "Moreover",
