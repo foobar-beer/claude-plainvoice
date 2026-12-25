@@ -219,6 +219,58 @@ class External(unittest.TestCase):
         self.assertFalse(conds["external reader ok"].ok)
         self.assertIn("inconclusive", conds["external reader ok"].detail)
 
+    def test_gate_passes_on_an_ok_run(self):
+        k = self.k
+        self.generic(self.reply_with(k.external()))
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        conds = PC.gate(k.piece)[0]
+        self.assertTrue(all(c.ok for c in conds), [c.line() for c in conds if not c.ok])
+
+    def test_child_never_sees_xai_api_key(self):
+        seen = self.k.tmp / "seen.txt"
+        self.generic("import os\nopen(%r, 'w').write(repr(os.environ.get('XAI_API_KEY')))\n%s"
+                     % (str(seen), self.reply_with(self.k.external())))
+        status, detail, _ = self.run_ext(env=dict(self.env, XAI_API_KEY="xai-not-a-real-key"))
+        self.assertEqual(status, "ok", detail)
+        self.assertEqual(seen.read_text(), "None")
+
+    def test_grok_anywhere_in_the_command_is_refused_with_the_key(self):
+        env = dict(self.env, XAI_API_KEY="xai-not-a-real-key")
+        wrapper = self.fake("grok-review", GENERIC, self.reply_with(self.k.external()))
+        for cmd in (["env", "grok", "--single"], [str(wrapper)], ["/usr/bin/env", str(wrapper)]):
+            self.k.store.dial_set("external.command", cmd)
+            status, detail, _ = self.run_ext(env=env)
+            self.assertEqual(status, "unavailable", cmd)
+            self.assertIn("XAI_API_KEY is set", detail)
+            self.assertFalse(self.log.exists(), "the wrapper must not run at all")
+
+    def test_stale_raw_reply_is_removed_and_not_printed(self):
+        k = self.k
+        adir = k.piece.audit_dir(k.d().sha)
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "external.raw.txt").write_text("an old reply\n", encoding="utf-8")
+        k.store.dial_set("external.enabled", True)
+        k.store.dial_set("external.command", [str(self.bin / "gone")])
+        r = run_pv("external", "run", "--piece", "whetstone", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertEqual((r.returncode, r.stdout.splitlines()[-1]), (0, "unavailable"), r.stderr)
+        self.assertNotIn("raw reply", r.stdout)
+        self.assertFalse((adir / "external.raw.txt").exists())
+        self.assertIsNone(self.stored()["pv"]["raw_reply"])
+        self.generic("print('nothing useful')")
+        r = run_pv("external", "run", "--piece", "whetstone", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertIn("raw reply %s" % (adir / "external.raw.txt"), r.stdout)
+        self.assertEqual(self.raw(), "nothing useful\n")
+
+    def test_stored_external_records_its_source(self):
+        k = self.k
+        self.generic(self.reply_with(k.external()))
+        self.run_ext()
+        ingest = [e for e in k.log_events() if e.get("event") == "ingest" and e.get("instrument") == "external"]
+        self.assertEqual(ingest[-1]["source"], PC.EXTERNAL_SOURCE)
+        self.assertEqual(self.stored()["pv"]["voice_fingerprint"], PC.voice_fingerprint(k.store))
+
     def test_grok_argv(self):
         argv = X.grok_argv(["grok", "--single", "-m", "grok-4"], "/tmp/p.md")
         self.assertEqual(argv[:3], ["grok", "-m", "grok-4"])

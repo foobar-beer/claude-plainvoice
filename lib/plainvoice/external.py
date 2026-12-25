@@ -7,8 +7,10 @@ cannot run is stored as inconclusive or unavailable with the raw reply beside
 it. pv never fills in a verdict the reader did not give.
 
 For grok the run bills the signed-in subscription only. It refuses when
-XAI_API_KEY is set, since that would bill metered API credits. It checks
-the login with `grok models` first, the way craftline's grok-review does.
+XAI_API_KEY is set and any token of the command names grok, since that would
+bill metered API credits. It checks the login with `grok models` first, the
+way craftline's grok-review does. Whatever the command, XAI_API_KEY never
+reaches the child process.
 """
 
 import json
@@ -23,7 +25,7 @@ from pathlib import Path
 
 from . import pack as PK
 from . import piece as PC
-from .voice import PvError, atomic_write, now
+from .voice import PvError
 
 # grok's headless flags. --single cannot be combined with --prompt-file. A
 # pack holding a corpus is longer than one command line argument may be, so the
@@ -33,10 +35,24 @@ GROK_FLAGS = (("--output-format", "plain"), ("--max-turns", "4"), ("--permission
 GROK_DROP = ("--single", "-p")
 PROMPT_TOKEN = "{prompt_file}"
 PROBE_ATTEMPTS = 3
+RAW_NAME = "external.raw.txt"
+
+
+SECRET_ENV = ("XAI_API_KEY",)
 
 
 def is_grok(cmd):
+    """Whether any token of the command names grok, so env grok and a grok-review wrapper count too."""
+    return any(isinstance(a, str) and Path(a).name.startswith("grok") for a in cmd or [])
+
+
+def grok_exe(cmd):
+    """Whether the program itself is grok, so the grok flags and the login probe apply."""
     return bool(cmd) and Path(cmd[0]).name == "grok"
+
+
+def child_env(env):
+    return {k: v for k, v in env.items() if k not in SECRET_ENV}
 
 
 def grok_argv(cmd, prompt_file):
@@ -143,11 +159,10 @@ def _artifact(draft, model, status, detail, **extra):
     return a
 
 
-def _store(piece, draft, art, raw_name=None):
+def _store(piece, ctx, art, raw_name=None):
     art = dict(art)
-    art["pv"] = {"ingested_at": now(), "source": "pv external run", "draft": piece.draft_rel,
-                 "raw_reply": raw_name}
-    return PC._store_artifact(piece, draft, "external", art, "pv external run")
+    art["pv"] = dict(PC.pv_block(piece, ctx, PC.EXTERNAL_SOURCE), raw_reply=raw_name)
+    return PC._store_artifact(piece, ctx.draft, "external", art, PC.EXTERNAL_SOURCE)
 
 
 def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
@@ -166,21 +181,29 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     timeout = timeout or ext.get("timeout_s") or 600
     model = model_name(cmd)
     adir = piece.audit_dir(draft.sha)
-    raw_path = adir / "external.raw.txt"
+    raw_path = adir / RAW_NAME
+    ctx = PC.Ctx(piece, draft, store, include_corpus=bool(ext.get("include_corpus")))
+    # A raw reply left by an earlier run must never pass for this run's.
+    try:
+        raw_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise PvError("cannot remove the stale %s (%s)" % (raw_path, e.strerror or e))
 
     def settle(status, detail, raw=None, **extra):
         raw_name = None
         if raw is not None:
-            adir.mkdir(parents=True, exist_ok=True)
-            atomic_write(raw_path, raw)
+            PC._write(raw_path, raw)
             raw_name = raw_path.name
-        path = _store(piece, draft, _artifact(draft, model, status, detail, **extra), raw_name)
+        path = _store(piece, ctx, _artifact(draft, model, status, detail, **extra), raw_name)
         return status, detail, path
 
-    grok = is_grok(cmd)
-    if grok and env.get("XAI_API_KEY"):
+    if is_grok(cmd) and env.get("XAI_API_KEY"):
         return settle("unavailable", "refused to run grok because XAI_API_KEY is set, which would bill metered "
                                      "API credits. Unset it and rely on the signed-in grok session")
+    grok = grok_exe(cmd)
+    env = child_env(env)
     exe = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0], path=env.get("PATH"))
     if not exe or not os.access(exe, os.X_OK):
         return settle("unavailable", "the command %s was not found or is not executable" % cmd[0])
@@ -221,17 +244,12 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
                 "reader": {"kind": "external", "model": rd.get("model") if PC._nonempty(rd.get("model"))
                            else model},
                 "status": "ok", "detail": ""})
-    ctx = PC.Ctx(piece, draft, store)
-    ctx.include_corpus = bool(ext.get("include_corpus"))
-    problems, computed = PC.validate_artifact("external", art, ctx)
+    problems, _ = PC.validate_artifact("external", art, ctx)
     if problems:
-        return settle("inconclusive", "the reply did not pass ingest with %s, first %s"
+        return settle("inconclusive", "the reply did not pass ingest with %s, the first is %s"
                       % (PC._plural(len(problems), "problem"), problems[0]), raw, problems=problems)
-    adir.mkdir(parents=True, exist_ok=True)
-    atomic_write(raw_path, raw)
-    if computed.get("dispositions"):
-        art["dispositions"] = computed["dispositions"]
-    path = _store(piece, draft, art, raw_path.name)
+    PC._write(raw_path, raw)
+    path = _store(piece, ctx, art, raw_path.name)
     return "ok", "%s" % PC._plural(len(art.get("findings") or []), "finding"), path
 
 
@@ -244,8 +262,12 @@ def cmd_external_run(args):
     out("external reader %s\n" % status)
     out("%s\n" % detail)
     out("stored %s\n" % path)
-    if (path.parent / "external.raw.txt").is_file():
-        out("raw reply %s\n" % (path.parent / "external.raw.txt"))
+    try:
+        raw_name = (json.loads(path.read_text(encoding="utf-8")).get("pv") or {}).get("raw_reply")
+    except (OSError, ValueError):
+        raw_name = None
+    if raw_name and (path.parent / raw_name).is_file():
+        out("raw reply %s\n" % (path.parent / raw_name))
     out("%s\n" % status)
     return 0
 
