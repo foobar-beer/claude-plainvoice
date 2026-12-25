@@ -1,0 +1,14 @@
+{
+  "name": "plainvoice",
+  "description": "The plainvoice plugin, served from its own repository.",
+  "owner": {
+    "name": "Jakub Stonavsky"
+  },
+  "plugins": [
+    {
+      "name": "plainvoice",
+      "source": "./",
+      "description": "Learns an author's voice from their own text and corrections, then briefs, writes and audits articles against it with independent readers."
+    }
+  ]
+}
