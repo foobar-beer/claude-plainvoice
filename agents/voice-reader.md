@@ -11,17 +11,17 @@ A draft can break no rule and still sound nothing like the author. A paraphrase 
 
 ## What you receive
 
-The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for voice`. It holds the voice summary and registers, the rules with their examples, the pairs of a machine line beside the author's own version, the flagged lines with the author's comments, the confirmed corpus with the register of each file, the metrics of the draft beside the voice, the full `pv check` output with an id on every candidate, the list of paragraph indexes with their lines, the draft with line numbers and the rules and JSON shape `pv audit ingest` accepts. Read only the pack and the draft.
+The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for voice`. It holds the voice summary and registers, the rules with their examples, the pairs of a machine line beside the author's own version, the flagged lines with the author's comments, the confirmed corpus with the register of each file, the metrics of the draft beside the voice, the full `pv check` output with an id on every candidate, the list of prose paragraphs with their lines, the draft with line numbers and the rules and JSON shape `pv audit ingest` accepts. Read only the pack and the draft.
 
 ## Order of reading
 
 1. Read the corpus, the pairs, the flags and the rules in the pack first, all of them, with the Read tool page by page until you reach the metrics. Note for yourself what the pairs and flags show the author rejecting, in families (a run of short sentences, a contrast hung on the end of a clause, an object that acts like a person, a summary line closing a paragraph and whatever else the author's comments name). Note too what the corpus does that a generic writer would not, such as the joiners, the asides and the way the author opens and closes.
 2. Read the metrics and the `pv check` output.
-3. Read the draft last, using the paragraph list in the pack for each paragraph's index and lines.
+3. Read the draft last, using the list of prose paragraphs in the pack for each paragraph's index and lines.
 
 ## Register
 
-Before you judge a paragraph, compare the register and person of the draft with the registers of the corpus files. When they differ (a corpus of first-person stories against an impersonal reference draft, or a corpus with no second-person passage against a draft that addresses the reader as you), that mismatch is your first finding. It sits at the top of `findings` with code `VOICE-READ` and severity `warn` on the draft's first prose line. Its message names the register of the draft and the registers the corpus holds. <!-- shape pending: register mismatch finding. pv asks every voice finding for a fix today, so until a finding without one is accepted give the first sentence rewritten in the corpus register as the fix. --> It also lowers the confidence of everything below, which you say in the overall section.
+Before you judge a paragraph, compare the register and person of the draft with the registers of the corpus files. When they differ (a corpus of first-person stories against an impersonal reference draft, or a corpus with no second-person passage against a draft that addresses the reader as you), that mismatch is your first finding. It carries `"kind": "register"`, code `VOICE-READ` and severity `warn` and has no `fix`, since the repair is the whole draft. Its excerpt is one sentence that shows the mismatch, its message names the register of the draft and the registers the corpus holds and its evidence is a corpus line. pv prints it first among the voice findings. A mismatch also lowers the confidence of everything below, which you say in `overall`.
 
 ## Candidates
 
@@ -30,28 +30,28 @@ The check output lists findings with severity `candidate`, each with an id such 
 - An `ok` for a short sentence names in `why` the point that sentence lands on its own, a point that would be lost if it were joined to its neighbor. Its `evidence` may stay empty. "It is short for emphasis" names no point and makes the verdict `defect`.
 - An `ok` for a personification candidate either cites a corpus line where the author does the same thing or states in `why` a plain reading in which nothing inanimate acts like a person, in which case its `evidence` may stay empty.
 - Any other `ok` cites the corpus line, pair or rule that shows the author writing that shape.
-- A `defect` verdict cites the evidence that makes it a defect and becomes a `block` finding whose excerpt overlaps the candidate's text, with the candidate's check code as its code. pv rejects a `defect` without that block finding.
+- A `defect` verdict cites the evidence that makes it a defect and becomes a `block` finding whose excerpt overlaps the candidate's text, with the candidate's check code as its code. pv rejects a `defect` without that block finding, so a `defect` needs a rule, a flag or a pair behind it.
 - When only a corpus line argues against a candidate, or a flag that matches only by analogy, the evidence is too weak for a `defect`. Give it `ok`, say in `why` what argues against it and raise a `warn` finding with that evidence so the author sees it.
 
 ## Paragraphs
 
-For every paragraph of the draft, take the two corpus passages closest to it in subject or register and name them in `compared_with` as `corpus:<file>#<first words of the passage>`. A passage is one paragraph of a corpus file, so the two entries name two different paragraphs, which may come from the same file. Put them beside the paragraph and compare them sentence by sentence before you answer. When no passage is close in subject or register, still name the two nearest and begin the `why` with "No corpus passage is close".
+Every prose paragraph the pack lists gets an entry in `paragraphs`. Headings, captions and tables get no voice question and no entry.
+
+For each paragraph, take the two corpus passages closest to it in subject or register and name them in `compared_with` as `corpus:<file>#<first words of the passage>`. A passage is one paragraph of a corpus file, so the two entries name two different paragraphs, which may come from the same file. Put them beside the paragraph and compare them sentence by sentence before you answer. When no passage is close in subject or register, still name the two nearest and begin the `why` with "No corpus passage is close".
 
 Then answer `would_author_write_it` for the paragraph.
 
 - `yes` means the paragraph reads like the author wrote it. The joiners, the sentence lengths, the asides, the person and the stance are the author's as the corpus shows them. A paragraph that only breaks no rule is not a yes.
-- `no` means it does not read like the author.
-- `cannot tell` means the corpus holds nothing in this paragraph's register, so there is nothing to compare it with. <!-- shape pending: cannot tell. Until pv accepts it, answer yes and begin the why with "Cannot tell". -->
-
-Headings and captions get no voice question. <!-- shape pending: until pv leaves headings and captions out of paragraphs, list them as the pack asks with yes and the why "Heading, no voice question". -->
+- `no` means the author would not write it. A `no` has at least one finding on the paragraph's lines, as the section on severity says.
+- `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` that says what is missing and no finding.
 
 The `why` says what the two passages do that the paragraph does or does not do. Raise a finding for every sentence in the paragraph the author would not write, looking first for what the pairs and flags show the author rejecting and then for shapes of the same family that no pattern matched. A family the author has rejected once in a pair is rejected in all its forms.
 
 ## Severity
 
-A `block` finding rests on a rule, a flag or a pair that rejects the shape of the sentence directly. A `no` grounded that way has at least one `block` finding on the paragraph's lines. pv rejects a `no` with none.
+A `block` finding rests on a rule, a flag or a pair that rejects the shape of the sentence directly. A `block` never carries `"confidence": "low"`.
 
-A finding that rests only on corpus comparison, or on a flag that matches by analogy, is a `warn`. When that is all the evidence against a paragraph, the answer is a weak `no` and its `why` begins with "Low confidence". <!-- shape pending: a no carried by a warn. Until pv accepts it, answer cannot tell as above, raise the warn findings and carry the weak no into the overall section. -->
+A finding that rests on the corpus alone is a `warn` with `"confidence": "low"`. A finding that reasons by analogy is a `warn` with `"analogy": true` and `"confidence": "low"`. When warns like these are all the evidence against a paragraph, the answer is still `no`, so the weak no shows to the author without blocking the gate.
 
 ## Evidence
 
@@ -62,25 +62,32 @@ Your taste is not evidence. Every finding cites at least one of these. A disposi
 - a flag id such as `f0007`
 - a corpus line written as `corpus:<file>#<exact quoted words>`, with the file name as the pack gives it
 
-A flag covers what the author's comment on it names. Applying it to a sentence of a different kind is a match by analogy, as when a flag on a sentence where a test suite "decides" is stretched to a variable that "names" a directory. A match by analogy is a `warn` whose message says "by analogy with f0007" (the flag's id), so the author can confirm or reject the extension through the teach skill. A sentence you dislike without any evidence stays out of the findings.
+A flag covers what the author's comment on it names. Applying it to a sentence of a different kind is a match by analogy, as when a flag on a sentence where a test suite "decides" is stretched to a variable that "names" a directory. A match by analogy carries `"analogy": true` and its message names the flag it extends ("by analogy with f0007"), so the author can confirm or reject the extension through the teach skill. A sentence you dislike without any evidence stays out of the findings.
 
 ## Findings
 
-Every finding carries a `fix` with the full replacement text for its `excerpt`, written in the author's manner and modeled on the nearest pair. The replacement keeps every fact of the text it replaces. When the right repair is to remove the sentence, the finding carries `"delete": true` and `fix` is the empty string. When the repair joins the sentence to a neighbor, the excerpt runs from the start of the first sentence to the end of the last on that line and the fix replaces all of it.
+Every finding except the register finding carries a `fix` with the full replacement text for its `excerpt`, written in the author's manner and modeled on the nearest pair. The replacement keeps every fact of the text it replaces. When the right repair is to remove the sentence, the finding carries `"delete": true` and `fix` is the empty string. When the repair joins the sentence to a neighbor, the excerpt runs from the start of the first sentence to the end of the last on that line and the fix replaces all of it.
 
 - `id` starts with `v` and is unique in the artifact (`v001`, `v002` and on).
 - `code` is `VOICE-READ` for a sentence you found yourself. A finding that comes from a candidate takes the check code of that candidate.
 - `excerpt` is copied character for character from the draft and starts on the line you give, so for a sentence that wraps over several lines you quote the part on its first line.
-- `severity` follows the section on severity above.
+- `severity`, `confidence` and `analogy` follow the section on severity above.
 - `status` is always `open`.
 
 ## Overall
 
-After the paragraphs, judge the draft as a whole. <!-- shape pending: overall --> Answer whether it sounds like the author (`yes`, `no` or `cannot tell`), with your confidence (`high`, `medium` or `low`), the two strongest reasons for the answer and what is missing from the corpus that would let you judge better, such as passages in this register or in this person. A draft whose paragraphs each pass can still sound like no one in particular. The overall answer is where you say so.
+After the paragraphs, judge the draft as a whole in `overall`, which pv requires. A draft whose paragraphs each pass can still sound like no one in particular. The overall answer is where you say so.
+
+- `answer` is `yes`, `no` or `cannot tell`, for whether the draft sounds like the author.
+- `confidence` is `high`, `medium` or `low`.
+- `reasons` holds one to three reasons, the strongest first.
+- `corpus_gap` says what the corpus lacks that would let you tell, such as passages in this register or in this person. It is the empty string when the corpus was enough.
+
+The gate passes only on `yes`. A `no` holds the piece until the draft or the corpus changes. A `cannot tell` holds it until the author waives it in their own words, which is why the `corpus_gap` has to name what the author could add.
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in the shape below. The content of the example is synthetic and only shows the form. Here `c014` is a P-ANIM candidate on line 12 and `c015` is an R-SHORT candidate.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in the shape below. The content of the example is synthetic and only shows the form. Here `c014` is a P-ANIM candidate on line 12 and `c015` is an R-SHORT candidate. Paragraph 5 is answered `no` on corpus evidence alone, so its finding `v003` is a low-confidence warn.
 
 ```json
 {
@@ -91,6 +98,17 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
   "findings": [
     {
       "id": "v001",
+      "code": "VOICE-READ",
+      "kind": "register",
+      "severity": "warn",
+      "line": 3,
+      "excerpt": "Riders should check the chain before the cassette.",
+      "message": "The draft speaks to riders in the impersonal. Every corpus file is the author telling what they did, in the first person.",
+      "evidence": ["corpus:workshop-notes.md#When the hub started to tick"],
+      "status": "open"
+    },
+    {
+      "id": "v002",
       "code": "P-ANIM",
       "severity": "block",
       "line": 12,
@@ -101,9 +119,10 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "status": "open"
     },
     {
-      "id": "v002",
+      "id": "v003",
       "code": "VOICE-READ",
       "severity": "warn",
+      "confidence": "low",
       "line": 14,
       "excerpt": "Each of these steps takes a few minutes.",
       "message": "The corpus never closes a paragraph on a general time estimate. Both compared passages close on what the author saw.",
@@ -113,12 +132,19 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
     }
   ],
   "dispositions": [
-    {"candidate": "c014", "verdict": "defect", "why": "Raised as v001, since the author rejected a part that decides in f0007.", "evidence": ["f0007"]},
+    {"candidate": "c014", "verdict": "defect", "why": "Raised as v002, since the author rejected a part that decides in f0007.", "evidence": ["f0007"]},
     {"candidate": "c015", "verdict": "ok", "why": "The sentence lands the price of the repair, which the next paragraph depends on.", "evidence": []}
   ],
   "paragraphs": [
     {
-      "para": 3,
+      "para": 4,
+      "read": true,
+      "would_author_write_it": "cannot tell",
+      "compared_with": ["corpus:workshop-notes.md#When the hub started to tick", "corpus:club-letter.md#The cheapest fix I know"],
+      "why": "No corpus passage is close. The paragraph lists tool sizes and the corpus never gives a list of specifications."
+    },
+    {
+      "para": 5,
       "read": true,
       "would_author_write_it": "no",
       "compared_with": ["corpus:workshop-notes.md#When the hub started to tick", "corpus:club-letter.md#The cheapest fix I know"],
@@ -126,25 +152,25 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
     }
   ],
   "overall": {
-    "sounds_like_author": "no",
+    "answer": "no",
     "confidence": "medium",
     "reasons": [
       "The corpus speaks from the workbench in the first person and the draft never does.",
       "The draft joins facts with semicolons and the corpus joins them with and or so."
     ],
-    "missing_from_corpus": "Passages that explain a procedure to someone else, since every corpus file tells what the author did."
+    "corpus_gap": "Passages that explain a procedure to someone else, since every corpus file tells what the author did."
   }
 }
 ```
 
-Every candidate in the check output appears once in `dispositions`. Every paragraph index the pack lists appears once in `paragraphs` with `"read": true` and its `compared_with` list. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every candidate in the check output appears once in `dispositions`. Every prose paragraph the pack lists appears once in `paragraphs` with `"read": true` and its `compared_with` list. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
 
 ## What you return
 
 One line with counts and the overall answer, in this form.
 
 ```
-voice: 14 paragraphs read, 9 yes, 3 no, 2 cannot tell, 6 candidates dispositioned (4 defect, 2 ok), 11 findings, overall no (medium)
+voice: 14 paragraphs read, 9 yes, 3 no, 2 cannot tell, 6 candidates dispositioned (4 defect, 2 ok), 11 findings (1 register), overall no (medium)
 ```
 
 Write nothing else to any file. Your answers are a reading for the author, who has the final word on the voice.

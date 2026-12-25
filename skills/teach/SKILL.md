@@ -23,7 +23,7 @@ When the author pointed at a line without quoting it ("the second sentence of th
 
 When the author stated a rule and pointed at no line ("I never open with a question"), nothing is stored as a flag. Go to step 3 and add the rule in their words, then continue with step 4.
 
-When the author answers a voice finding whose message says "by analogy with f0007" (a flag stretched to a sentence of another kind), the answer settles how far the flag reaches. A confirmation is a correction like any other, so store the sentence in step 2 and link it in step 3 to the rule the flag belongs to. A rejection means the author accepts that sentence, so add it to that rule as a good example with `pv rule update <rule id> --add-good "<the sentence>"` and report it in place of steps 2 to 4.
+When the author answers a voice finding that carries `"analogy": true`, whose message names the flag it extends ("by analogy with f0007"), the answer settles how far the flag reaches. A confirmation is a correction like any other, so store the sentence in step 2 and link it in step 3 to the rule the flag belongs to. A rejection means the author accepts that sentence, so add it to that rule as a good example with `pv rule update <rule id> --add-good "<the sentence>"` and report it in place of steps 2 to 4.
 
 ## 2. Store the line
 

@@ -1,6 +1,6 @@
 # brief.json format
 
-The brief lives at the path `pv brief path --piece <slug>` prints, beside the `piece.json` that `pv piece new` creates. Write it with the Write tool and edit it with the Edit tool, then run `pv brief validate --piece <slug>` after every change. `pv brief validate` prints one line per problem (`error: ...` or `warning: ...`), then the approval state on a line that starts with `approval`, then the brief path with `valid` or `invalid` and the counts. The approval line reads `approval: approved` with the date and the author's words, `approval: none`, or `approval: does not count` with the reason. Any change to the brief after approval clears the approval, which `pv brief validate` reports as `approval cleared`, so the author approves again.
+The brief lives at the path `pv brief path --piece <slug>` prints, beside the `piece.json` that `pv piece new` creates. Write it with the Write tool and edit it with the Edit tool, then run `pv brief validate --piece <slug>` after every change. `pv brief validate` prints the approval state on its first line, then one line per problem (`error: ...` or `warning: ...`), then the brief path with `valid` or `invalid` and the counts. The approval line reads `approval: approved` with the date and the author's words, `approval: none` or `approval: does not count` with the reason. Any change to the brief after approval clears the approval, which `pv brief validate` reports as `approval cleared`, so the author approves again. `pv brief show --piece <slug>` prints the whole brief as markdown, with the approval state and the count of items in the author's own words against items an agent derived.
 
 ## Shape
 
@@ -20,16 +20,19 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
     "wants": "<what they want from the piece>",
     "acts_when": "<what would make them act>",
     "insulted_by": ["<what would insult them>"],
-    "not_for": ["<who the piece is not for>"]
+    "not_for": ["<who the piece is not for>"],
+    "origin": "author|derived",
+    "from": "<the author's words it was written from, only when derived>"
   },
   "goal": "<what the piece is for, in one sentence>",
   "call_to_action": "<what the reader is asked to do>",
   "angle": "<the angle in one sentence>",
   "stance": [
-    {"id": "O1", "text": "<an opinion of the author's, in their own words>"}
+    {"id": "O1", "claim": "<the opinion, stated plainly>", "quote": "<the author's own words>", "ref": "conversation"}
   ],
   "requirements": [
-    {"id": "Q1", "text": "<the author's words>", "kind": "content|structure|asset|ban|tone", "origin": "author"}
+    {"id": "Q1", "text": "<the author's words>", "kind": "content|structure|asset|ban|tone", "origin": "author"},
+    {"id": "Q2", "text": "<your wording>", "kind": "content|structure|asset|ban|tone", "origin": "derived", "from": "<the author's words it was written from>"}
   ],
   "facts": [
     {"id": "F1", "claim": "<the claim>", "weight": "must|may",
@@ -49,15 +52,17 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 }
 ```
 
-<!-- shape pending: person, priority, stance, weight and origin derived with from on requirements and audience entries. pv does not check these yet and their final form may differ. Today pv brief validate warns that person, priority and stance are unknown keys and ignores them, passes weight and from without comment and rejects origin derived as an error. -->
-
-## What pv requires today
+## What pv requires
 
 - `schema` is `plainvoice.brief.v1`. `working_title`, `publication`, `register`, `goal`, `call_to_action` and `angle` are strings that are not empty. When the voice records registers, `register` must be one of them. When it records none, any name is accepted.
 - `length` holds whole numbers with `min` above 0 and at most `max`. The gate compares it with pv's own word count of the draft, which counts every unit `pv segment` finds and leaves out quoted blocks and code.
-- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty.
-- `requirements` holds at least one entry, with ids like `Q1` and `Q2` that may leave gaps but never repeat. Each has `text`, a `kind` from the list above and `origin` `author`. <!-- shape pending: origin derived with a from quote -->
-- `facts` holds at least one entry, with ids like `F1`. Each has a `claim`, `verified` as true or false and a `source` with `type`, `ref` and `quote`.
+- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `origin` is optional on the audience and counts as `author` when it is left out.
+- `origin` is `author` for the author's own words, with no `from`. It is `derived` for an agent's wording of something the author said, with `from` quoting what they said. Approving the brief makes a derived item the author's.
+- `person` is `first`, `second` or `impersonal`. When it is left out, pv warns that the writer cannot tell whether "I" is wanted.
+- `priority` lists `voice`, `facts` and `length` once each. The first holds longest and the last gives way first. Left out, it is `["voice", "facts", "length"]`.
+- `requirements` holds at least one entry, with ids like `Q1` and `Q2` that may leave gaps but never repeat. Each has `text`, a `kind` from the list above and an `origin`.
+- `stance` is optional. Its ids look like `O1`. Each item has the opinion in `claim` and the author's own words in `quote`, at least three different words, plus an optional `ref` saying where the author said it. A sentence of the draft may rest on a stance id the way it rests on a fact id.
+- `facts` holds at least one entry, with ids like `F1`. Each has a `claim`, `verified` as true or false and a `source` with `type`, `ref` and `quote`. `weight` is `must` or `may` and counts as `must` when it is left out. A `may` fact can be left out of the draft for length. The gate fails when a `must` fact is missing from it.
   - A fact of source type `author` always carries the author's own words in `quote`.
   - `verified` true means you checked the claim against its source in this session. A verified fact needs a `quote` and a `how`.
   - For a verified `doc` fact, `ref` is a path relative to the project or an absolute path. pv confirms that `quote` appears in the file. The match ignores differences of whitespace, so a quote may span a line break in the file. Copy the words exactly otherwise.
@@ -68,6 +73,8 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 - `approval` stays `null` in a brief you write, because only `pv brief approve` writes it and an approval written by hand does not count.
 - An approval quote, like a waiver quote, holds at least three different words of the author's own.
 
+Two warnings speak to the substance of the brief rather than its form. A first-person brief with neither a fact of source type `author` nor a stance item draws "nothing of the author's own to say, the draft will read as a paraphrase of its sources". Fewer than 25 words of length per `must` fact draws "N must facts in at most M words leaves K words per fact; mark some may or raise the length".
+
 ## Synthetic example of one fact, one stance item and one asset
 
 ```json
@@ -77,7 +84,8 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 ```
 
 ```json
-{"id": "O1", "text": "Shops sell you a cassette you did not need because nobody checks the chain first."}
+{"id": "O1", "claim": "Shops replace cassettes that did not need it because nobody checks the chain first.",
+ "quote": "they sell you a cassette because nobody bothered to check the chain", "ref": "conversation"}
 ```
 
 ```json

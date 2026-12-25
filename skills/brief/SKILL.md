@@ -22,7 +22,7 @@ pv piece new <slug> --draft <draft path relative to the project>
 pv brief path --piece <slug>
 ```
 
-For an existing piece, run `pv brief validate --piece <slug>` and show the author its line that starts with `approval`, which is the approval state of the brief. <!-- shape pending: pv brief show --piece <slug> will also show it -->
+For an existing piece, run `pv brief validate --piece <slug>` and show the author its first line, which is the approval state of the brief (`approval: approved` with the date and the author's words, `approval: none` or `approval: does not count` with the reason).
 
 ## 2. The author's own material
 
@@ -33,24 +33,24 @@ Before you gather a single documented fact, ask for what only the author has. Ta
 3. What annoys them about the way the reader does it today, or about the alternative.
 4. What they would tell a colleague about it over a coffee.
 
-Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation` and their words as the quote. An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) holding their words. <!-- shape pending: stance -->
+Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation` and their words as the quote. An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) with the opinion stated plainly in `claim`, the author's exact words in `quote` (at least three different words) and `ref` `conversation`.
 
 Ask until you hold at least three such items. When the author has fewer, say plainly why it matters. Without their own material the draft will read as a paraphrase of its sources, since the writer may invent neither an experience nor an opinion. Ask once more in different words. If they still have fewer than three, record what there is and repeat that warning when you show the brief for approval.
 
 ## 3. The reader, the purpose and the frame
 
-Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it.
+Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from.
 
 1. The reader. Who reads the piece (`audience.who`), what they already know (`knows`) and what they use or do today (`uses_today`).
 2. What moves the reader. What they want (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
 3. The purpose. The goal of the piece, the call to action and the angle in one sentence.
 4. The frame. The publication and the length range in words.
-5. Person and register. Whether the piece speaks as I, addresses the reader as you or stays impersonal (`person` is `first`, `second` or `impersonal`). <!-- shape pending: person --> The register is one of the registers `pv voice show` lists. When it lists none, tell the author that the voice has no register recorded, so any register name is accepted and the writer and the voice reader have only the corpus to go by. Offer `/plainvoice:calibrate` to record one.
-6. Priority. When the voice, the facts and the length pull against each other, which wins first, second and third (`priority`, an ordered list of `voice`, `facts` and `length`). <!-- shape pending: priority -->
+5. Person and register. Whether the piece speaks as I, addresses the reader as you or stays impersonal (`person` is `first`, `second` or `impersonal`). `pv brief validate` warns when the brief sets no person, since the writer then cannot tell whether "I" is wanted. The register is one of the registers `pv voice show` lists. When it lists none, tell the author that the voice has no register recorded, so any register name is accepted and the writer and the voice reader have only the corpus to go by. Offer `/plainvoice:calibrate` to record one.
+6. Priority. When the voice, the facts and the length pull against each other, which holds longest and which gives way first. `priority` lists `voice`, `facts` and `length` once each, the one that holds longest first, so the default `["voice", "facts", "length"]` lets the length give way first and keeps the voice to the last.
 
 ## 4. Requirements
 
-Every time the author says the piece must contain something, must look a certain way or must avoid something, it becomes a numbered requirement (`Q1`, `Q2` and on) in their own words with origin `author`. Ask once what earlier drafts on this topic got wrong and record each answer as a requirement as well. A requirement you propose yourself from the angle or the audience carries origin `derived` and a `from` quote of what it derives from. It goes in only when the author confirms it. <!-- shape pending: origin derived and from. pv rejects any origin other than author today, so until it accepts derived, record a confirmed requirement with origin author and keep its from quote. --> Read the list back and ask what is missing.
+Every time the author says the piece must contain something, must look a certain way or must avoid something, it becomes a numbered requirement (`Q1`, `Q2` and on) in their own words with origin `author`. Ask once what earlier drafts on this topic got wrong and record each answer as a requirement as well. A requirement you word yourself from something the author said carries origin `derived` and a `from` that quotes the author's words it comes from. It goes in only when the author confirms it. A requirement in the author's own words carries origin `author` without a `from`. Read the list back and ask what is missing.
 
 ## 5. Documented facts
 
@@ -62,7 +62,7 @@ Now build the rest of the fact sheet, with a source you have opened in this sess
 
 Never fill a fact from memory. A claim you cannot source goes in with `"verified": false` and you tell the author which claim it is and why it has no source. Where the piece needs something run for real, such as a product flow or a pipeline, write out the plan for the run, ask the author for the go-ahead, then run it and record the output as the source.
 
-Give each fact a weight (`must` or `may`). <!-- shape pending: weight --> A fact the piece cannot do without is `must`. A fact that only repeats what a table or code asset already shows is `may`.
+Give each fact a weight (`must` or `may`, with `must` when the field is left out). A fact the piece cannot do without is `must`. A fact that only repeats what a table or code asset already shows is `may`.
 
 While you read the sources, note every place where two sources disagree and every question the sources leave open that the piece would need answered, such as whether a cheaper product tier can use a feature the docs describe only for the top one. Put each one to the author as a question before approval. Their answer becomes an author fact, or the claim leaves the brief. None of them goes into the draft as a gap or a guess.
 
@@ -74,7 +74,7 @@ Steps of a flow are always a list or a table asset. Steps are actions the reader
 
 ## 7. Fact budget
 
-Count the `must` facts and divide the maximum length by that count. Then read the corpus median sentence length (p50) from `pv voice metrics`. A fact lands in this author's voice when it has room for its relation to its neighbors and for the author's own material around it, which takes about two median sentences. When the words per `must` fact fall below twice the p50, show the author both numbers in one line, such as "28 must facts in 500 words is 18 words each while your median sentence alone runs 24". Ask them to cut facts, raise the length or mark facts `may` until the number clears it, or to accept the risk in their own words.
+`pv brief validate` counts the `must` facts against the maximum length and warns below 25 words per fact, as in "28 must facts in at most 500 words leaves 17 words per fact; mark some may or raise the length". Read the corpus median sentence length (p50) from `pv voice metrics` as well. A fact lands in this author's voice when it has room for its relation to its neighbors and for the author's own material around it, which takes about two median sentences, so for an author whose median runs long the bar is twice the p50. When the words per `must` fact fall below either bar, show the author the numbers in one line and ask them to cut facts, raise the length or mark facts `may` until the number clears it, or to accept the risk in their own words.
 
 ## 8. Conflicts with the author's flags
 
@@ -86,14 +86,14 @@ Show the author each conflict as the fact beside the flag text and the author's 
 
 Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. Show the outline and adjust it with the author.
 
-## 10. Validate, render, approve
+## 10. Validate, show, approve
 
 ```
 pv brief validate --piece <slug>
-pv brief render --piece <slug>
+pv brief show --piece <slug>
 ```
 
-Fix every problem `pv brief validate` reports and run it again until it passes. Show the author the full render, then in a few lines the count of author items from step 2 (with the warning when there are fewer than three), the fact budget from step 7, any conflict from step 8 still standing and any question from step 5 still open. A brief with an open question from step 5 is not ready for approval, so settle those first.
+Fix every error `pv brief validate` reports and run it again until it passes. Show the author every warning it still prints, among them "nothing of the author's own to say" when a first-person brief holds neither an author fact nor a stance item. Show the author the full `pv brief show --piece <slug>` output, then in a few lines the count of author items from step 2 (with the warning when there are fewer than three), the fact budget from step 7, any conflict from step 8 still standing and any question from step 5 still open. A brief with an open question from step 5 is not ready for approval, so settle those first.
 
 Then ask the author whether they approve the brief, in their own words of at least three different words. When they give that approval, copy their words exactly into this command.
 
@@ -101,8 +101,8 @@ Then ask the author whether they approve the brief, in their own words of at lea
 pv brief approve --piece <slug> --quote "<the author's words>"
 ```
 
-The command records an author decision, so Claude Code asks the author to confirm it. In a session that skips permission prompts, the hook refuses it, so ask the author to run the command themselves with the `!` prefix. Show its output verbatim and tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
+The command records an author decision, so Claude Code asks the author to confirm it. In a session that skips permission prompts, the hook refuses it, so ask the author to run the command themselves with the `!` prefix. Show its output verbatim, which counts how many items of the brief are in the author's own words and how many an agent derived. Tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
 
 ## Without the author present
 
-When you prepare a brief and the author is not in the conversation (another agent asked for it, or the run is headless), you hold no author material. Mark everything you derived as derived with the passage it came from, record neither an author fact nor a stance item, run steps 5 to 9 and stop before step 10's approval. <!-- shape pending: origin derived and from. Until pv accepts derived, pv brief validate reports each derived requirement as an error, which is expected here and goes into the report. --> Report the brief path, what you derived and the questions the author must answer, beginning with the material of step 2.
+When you prepare a brief and the author is not in the conversation (another agent asked for it, or the run is headless), you hold only what the author wrote down somewhere you were given, such as a note or a message passed on. An item you word from those words is derived, with `from` quoting them. Their exact words may go in as author facts or stance items with the note or message as the `ref`. Record nothing as the author's that has no words of theirs behind it, run steps 5 to 9 and stop before step 10's approval. Report the brief path, what you derived, the `pv brief validate` output and the questions the author must answer, beginning with the material of step 2.

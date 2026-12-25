@@ -52,7 +52,7 @@ pv corpus add <file> --provenance own-hand --register <register> --note "<what i
 
 Use `--provenance own-rewrite` for text the author rewrote from their own earlier draft without a model. The register is a short name for the kind of writing, such as `blog`, `email` or `reference`. The same name always means the same kind.
 
-When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it. Each own side of a pair is stored once, as the pair. It never goes into the corpus as well. A reader shown the same text as a pair and again as a corpus passage counts it twice and leans on it. `pv voice import-source` adds the own side of every pair to the corpus as well, so import the pairs yourself and give the command a copy of the directory without them.
+When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it. Each own side of a pair is stored once, as the pair. It never goes into the corpus as well. A reader shown the same text as a pair and again as a corpus passage counts it twice and leans on it. `pv voice import-source` adds the own side of every pair to the corpus as well, so import the pairs yourself and give the command a copy of the directory without them. <!-- workaround until pv corpus list, pv corpus remove and the from_pair mark land in the core; then import the directory whole and remove or skip the pair own sides through pv -->
 
 1. Copy everything in the directory except `pairs/` into `WORK/import`, then run the import with the register of the own-hand files.
 

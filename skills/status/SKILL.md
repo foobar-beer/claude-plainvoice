@@ -5,7 +5,7 @@ description: Show where the plainvoice voice lives, what it holds and every piec
 
 # Status
 
-You show three outputs verbatim and without commentary.
+You show three outputs verbatim and without commentary, plus a fourth for a single piece when the author asks about one.
 
 ```
 pv voice path
@@ -14,3 +14,10 @@ pv piece list
 ```
 
 `pv piece list` prints one line per piece with its slug, its draft path and its gate state (pass, fail or no audit). Show each output in its own fenced block exactly as printed and add no summary, advice or verdict after them.
+
+When the author asks where one piece stands, also run `pv gate --draft <draft>` for its draft and show that output verbatim in its own fenced block. When it shows a FAIL, add one line per FAIL saying only what answers it. These lines are the one addition this skill makes to what pv prints.
+
+- "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive, with `pv waive voice:overall --quote "<the author's words>"`.
+- The same condition on `no`, and "cold reader would act" with its `COLD-NOACT` finding, are answered only by rewriting the draft through `/plainvoice:rewrite <slug>`.
+- "every must fact carried by the draft" is answered by writing the missing fact in, or by the author marking it `may` in the brief.
+- Every other FAIL is answered by what its detail names.

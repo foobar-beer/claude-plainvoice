@@ -19,7 +19,7 @@ If the argument is a slug, `pv piece list` gives its draft path. If it is a path
 pv piece find <path>
 ```
 
-When a piece owns the file, use its slug and draft path. Run `pv brief validate --piece <slug>` and show the author its line that starts with `approval`, which is the approval state of the brief, before any instrument runs. <!-- shape pending: pv brief show --piece <slug> --> The audit runs on a brief in any state. The gate shows an unapproved one as a FAIL. Then go to the Procedure section.
+When a piece owns the file, use its slug and draft path. Run `pv brief validate --piece <slug>` and show the author its first line, which is the approval state of the brief, before any instrument runs. The audit runs on a brief in any state. The gate shows an unapproved one as a FAIL. Then go to the Procedure section.
 
 When no piece owns it, the fact and requirements readers have no brief to read against, so you build a short brief first.
 
@@ -106,14 +106,23 @@ pv gate --draft <draft>
 
 Show both outputs to the author verbatim, each in its own fenced block, with nothing trimmed.
 
-`pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. `pv waive` takes the id in that form. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
+`pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. It prints a voice register finding first. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
+
+Two gate conditions rest on the readers' judgment of the whole draft. "every must fact carried by the draft" fails when the fact map leaves a fact of weight `must` with no supported unit. "the voice reader says the draft sounds like the author" passes only when the voice reader's overall answer is `yes`.
+
+What the author may waive and what only a rewrite answers:
+
+- Any open reader finding, by its id as `pv findings` prints it, with `pv waive <id> --quote "<the author's words>"`. A warn or candidate of the deterministic check (`check:c003`) can be waived too.
+- A `cannot tell` from the voice reader for the whole draft, which fails the gate condition "the voice reader says the draft sounds like the author", with `pv waive voice:overall --quote "<the author's words>"`.
+- An external status other than `ok`, with `pv waive external:status --quote "<the author's words>"`.
+- A block finding of `pv check` cannot be waived, since the gate reruns the check. Neither can a `COLD-NOACT` finding, which says the cold reader would not act, nor an overall `no` from the voice reader. Only a rewrite of the draft answers these, or for the overall `no` a change to the corpus.
 
 ## 2. Report
 
 When you are running this skill directly, report in this order and add no verdict of your own.
 
 1. The draft path and the four reader count lines as the readers returned them.
-2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it with `pv waive external:status --quote "<the author's words>"`.
-3. The `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and that the author may waive any one in their own words with `pv waive <id> --quote "<the author's words>"`, using an id as the output prints it.
+2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it.
+3. The voice reader's overall answer with its confidence and corpus gap, then the `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Then ask the author to read the piece themselves from top to bottom and to tell you any line that reads wrong to them. Each one goes straight to the teach skill.

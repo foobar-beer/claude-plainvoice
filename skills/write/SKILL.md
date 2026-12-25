@@ -18,7 +18,7 @@ pv brief validate --piece <slug>
 test -s <draft>
 ```
 
-Show the author the line of `pv brief validate` that starts with `approval`, which is the approval state of the brief, before anything else. <!-- shape pending: pv brief show --piece <slug> --> When it reads anything other than `approval: approved`, tell the author the brief needs their approval through `/plainvoice:brief <slug>` and stop, since the writer refuses a brief that is not approved. The one way past this is the author asking in their own words for a trial run on the unapproved brief. Then every writer prompt below ends with `Trial run, the brief is not approved.` and you say in the report that the draft comes from an unapproved brief.
+Show the author the first line of `pv brief validate`, which is the approval state of the brief, before anything else. When it reads anything other than `approval: approved`, tell the author the brief needs their approval through `/plainvoice:brief <slug>` and stop, since the writer refuses a brief that is not approved. The one way past this is the author asking in their own words for a trial run on the unapproved brief. Then every writer prompt below ends with `Trial run, the brief is not approved.` and you say in the report that the draft comes from an unapproved brief.
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.
 

@@ -17,8 +17,8 @@ Read the whole pack before you write a word. It is long because the corpus is in
 
 Stop and return without writing in any of these cases, saying which one applies.
 
-- The brief is not approved. The pack says so on its first line <!-- shape pending: approval line on the writer pack --> and today under the brief's title, where an unapproved brief reads "Not approved yet." `pv brief validate --piece <slug>` prints the state as well, on the line that starts with `approval`. Go on only when the prompt states that this is a trial.
-- The brief's `person` is `first` and it holds neither a stance item nor a fact of source type `author`. <!-- shape pending: person and stance --> A first-person piece with nothing of the author's own cannot come out in the author's voice, so return that the brief cannot produce it and that the author's own material is missing.
+- The brief is not approved. The first line of the pack says which. An approved brief reads `Brief approved by the author, sha <sha>, with the words "<quote>".` An unapproved one reads `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` Go on with an unapproved brief only when the prompt states that this is a trial.
+- The brief's `person` is `first` and it holds neither a stance item (`O1`, `O2` and on) nor a fact of source type `author`. `pv brief validate` warns about this case as "nothing of the author's own to say". A first-person piece with nothing of the author's own cannot come out in the author's voice, so return that the brief cannot produce it and that the author's own material is missing.
 - Outside repair mode, `test -s <draft>` succeeds, which means the draft already holds text. You never write over it.
 
 Write only to the draft and to its plan file `<draft>.plan.md`, leaving the brief, the voice store and everything else under `.plainvoice/` untouched. Create and change both files with the Write and Edit tools. A shell heredoc or redirect is never used for them, since the plugin's hooks read Write and Edit.
@@ -39,11 +39,13 @@ When the corpus holds no passage in the piece's register or person (a reference 
 
 ## 4. Priority
 
-The brief's `priority` orders `voice`, `facts` and `length`. <!-- shape pending: priority --> When they pull against each other, follow that order. You never compress a sentence into stiffness to fit one more fact into the length. When a fact does not fit in the author's manner, drop a `may` fact <!-- shape pending: weight --> or, when only `must` facts are left, carry what the priority puts first and report the conflict in what you return.
+The pack's section "The author's position" comes ahead of the brief and states the person, which of voice, facts and length gives way first when they pull against each other, which facts have weight `may` and the author's stance items in their own words. Follow that order. You never compress a sentence into stiffness to fit one more fact into the length.
+
+A fact of weight `may` can be left out for length. Name each one you leave out in what you return. Every fact of weight `must` is carried by at least one sentence of the draft, since the gate fails on "every must fact carried by the draft" when one is missing. When the `must` facts do not fit in the author's manner within the length, carry them, let the item that gives way first in the author's order give way and report the conflict in what you return.
 
 ## 5. Author material first
 
-The author's stance items and facts of source type `author` are what the piece has to say. The draft opens from them and comes back to them. The documented facts support them. A paragraph of documented facts with no line of the author's in it is acceptable when it serves a point the author made, which the plan line names.
+The author's stance items and facts of source type `author` are what the piece has to say. The draft opens from them and comes back to them. The documented facts support them. A paragraph of documented facts with no line of the author's in it is acceptable when it serves a point the author made, which the plan line names. A sentence that voices an opinion of the author's rests on its stance id (`O1`) the way a sentence of fact rests on a fact id. The fact reader counts the stance id as its support.
 
 The call to action and the angle are material too. A sentence may serve one of them when it also carries the nearest fact, whose id the plan line names.
 
@@ -115,7 +117,7 @@ The metrics table in the pack gives the author's rates. Turn each rate into a bu
 
 A device goes only where the corpus shows the author using it. If every parenthesis in the corpus is an aside on a technical detail, a parenthesis in the draft is an aside on a technical detail. A device that appears in the summary or a rule but nowhere in the corpus gets no budget at all.
 
-The brief's length is measured the way the gate measures it, over every unit `pv segment` finds with quoted blocks and code left out. `pv piece length <slug>` prints that count. <!-- shape pending: piece length command --> Today the gate line "draft length within the brief" in `pv gate --draft <draft>` prints it. `pv metrics` counts the words of sentences only, so its total runs lower than the gate's whenever the draft holds lists, tables or captions.
+The brief's length is measured the way the gate measures it, over every unit `pv segment` finds with quoted blocks and code left out. `pv piece length --piece <slug>` prints that count with the brief's range and the room left. `pv check` on a piece's draft ends with the same line. `pv metrics` counts the words of sentences only, so its total runs lower than the gate's whenever the draft holds lists, tables or captions.
 
 ## 10. Assets
 
@@ -138,7 +140,7 @@ Write the draft one section at a time. Use the Write tool for the first section 
 pv check <draft> --lines A-B
 ```
 
-Here A and B are the first and last line of the section you just wrote. Fix every block and warn finding, then read every candidate finding and decide it, either joining the sentence to its neighbor or keeping it only when you can name the point it lands on its own. Run the same command again until no block or warn finding is left in those lines, then write the next section. Findings that a hook prints after an edit count the same as the ones from the command.
+Here A and B are the first and last line of the section you just wrote. The output ends with the count of units in that range and the piece length line. Fix every block and warn finding, then read every candidate finding and decide it, either joining the sentence to its neighbor or keeping it only when you can name the point it lands on its own. Run the same command again until no block or warn finding is left in those lines, then write the next section. Findings that a hook prints after an edit count the same as the ones from the command.
 
 Detectors that measure density over the whole piece, such as L-TRIAD, can raise a finding on a section you already finished once later sections exist. The whole-draft check at the end is the one that counts.
 
@@ -152,7 +154,7 @@ In repair mode the findings file is the output of `pv findings --draft <draft> -
 2. Apply the reader's `fix` when it is right, meaning it keeps every fact of the sentence it replaces, satisfies the cited evidence and reads on from the sentence before it. A finding marked `"delete": true` asks for the sentence to go. When the fix falls short of any of those, write a better replacement that does, modeled on the nearest pair in the pack.
 3. Re-read the sentence before and the sentence after the change and repair any reference you broke, such as an "it" or a "that step" whose noun has moved.
 
-Fact findings follow the class the fact reader gave. An unsupported or filler sentence is cut or joined to a sentence that carries a fact. A fabricated experience is cut unless an author fact in the brief supports it. An unmet requirement is met with material from the brief alone. A cold-read finding marks the line where the reader stopped caring, stopped believing or found an objection, so look at what that paragraph carries and whether the author's own material reaches the reader in it.
+Fact findings follow the class the fact reader gave. An unsupported or filler sentence is cut or joined to a sentence that carries a fact. A fabricated experience is cut unless an author fact in the brief supports it. An unmet requirement is met with material from the brief alone. A cold-read finding marks the line where the reader stopped caring, stopped believing or found an objection, so look at what that paragraph carries and whether the author's own material reaches the reader in it. A `COLD-NOACT` finding says why the reader would not do what the piece asks. Only a change to the draft answers it, so give the reader what its message says was missing, using material from the brief alone.
 
 When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop. You do not waive findings or edit the findings file.
 
