@@ -1,0 +1,592 @@
+"""The three hooks, each run as a subprocess fed hook JSON on stdin.
+
+Every test builds its own home, cache, project and (when it needs one) voice
+under a temp directory. The hook runs with an environment that holds
+only those, so no real voice or cache on the machine can leak in. The long
+dashes are written as escapes so this file stays clean.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOKS = ROOT / "hooks"
+sys.path.insert(0, str(ROOT / "lib"))
+
+from plainvoice.voice import Store  # noqa: E402
+
+EM = "\u2014"
+EN = "\u2013"
+COMMA_AND = "," + " and"  # built in parts so this file holds no literal one
+CLEAN = ("We moved the parser into its own module last spring because the old layout kept breaking "
+         "the release build.")
+LONG = ("The new layout puts every format behind one small interface, which made the tests far easier "
+        "to read and run.")
+
+
+class HookCase(unittest.TestCase):
+    """A temp world with HOME, a cache, a project holding .git and an optional voice."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pv-hooks-"))
+        self.home = self.tmp / "home"
+        self.cache = self.tmp / "cache"
+        self.proj = self.tmp / "proj"
+        self.voice_dir = self.tmp / "voice"
+        for d in (self.home, self.cache, self.proj / ".git"):
+            d.mkdir(parents=True)
+        self.store = None
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # World building
+    def make_voice(self, name="Synthetic Author"):
+        self.store = Store(self.voice_dir)
+        self.store.init(name, summary="A synthetic voice for the hook tests.")
+        return self.store
+
+    def dial(self, key, value):
+        self.store.dial_set(key, value)
+
+    def rule(self, rid, title, regex, severity="block", scope="sentence", kind="ban"):
+        self.store.rule_add({"id": rid, "title": title, "statement": "Do not write %s." % regex,
+                             "kind": kind, "severity": severity, "scope": scope,
+                             "patterns": [{"regex": regex, "flags": "i"}]})
+
+    def write(self, rel, text):
+        p = self.proj / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def piece(self, slug, rel, text):
+        from plainvoice import piece as PC
+        p = self.write(rel, text)
+        old = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ["CLAUDE_PROJECT_DIR"] = str(self.proj)
+        try:
+            PC.new_piece(slug, str(p))
+        finally:
+            if old is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = old
+        return p
+
+    # Running a hook
+    def env(self):
+        e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.home),
+             "PLAINVOICE_CACHE": str(self.cache), "CLAUDE_PROJECT_DIR": str(self.proj),
+             "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
+        if self.store is not None:
+            e["PLAINVOICE_HOME"] = str(self.voice_dir)
+        return e
+
+    def run_hook(self, name, payload=None, raw=None):
+        data = raw if raw is not None else json.dumps(payload)
+        r = subprocess.run([sys.executable, str(HOOKS / ("%s.py" % name))], input=data.encode("utf-8"),
+                           capture_output=True, env=self.env(), cwd=str(self.proj), timeout=120)
+        return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
+
+    def payload(self, event, tool=None, tool_input=None, **extra):
+        p = {"session_id": "sess-0001", "transcript_path": str(self.home / "t.jsonl"), "cwd": str(self.proj),
+             "permission_mode": "default", "hook_event_name": event}
+        if tool:
+            p.update({"tool_name": tool, "tool_input": tool_input, "tool_use_id": "toolu_01TEST"})
+        p.update(extra)
+        return p
+
+    def pre_write(self, path, content):
+        return self.run_hook("floor_guard", self.payload("PreToolUse", "Write",
+                                                         {"file_path": str(path), "content": content}))
+
+    def pre_edit(self, path, old, new, replace_all=False):
+        return self.run_hook("floor_guard", self.payload(
+            "PreToolUse", "Edit", {"file_path": str(path), "old_string": old, "new_string": new,
+                                   "replace_all": replace_all}))
+
+    def pre_bash(self, command):
+        return self.run_hook("floor_guard", self.payload("PreToolUse", "Bash",
+                                                         {"command": command, "description": "run it"}))
+
+    # Assertions
+    def assertAllowed(self, result):
+        code, out, err = result
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "", "expected no output, got %s" % out)
+
+    def assertDenied(self, result, *needles):
+        code, out, err = result
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out, "expected a deny, got no output (stderr %s)" % err)
+        obj = json.loads(out)
+        hso = obj["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(hso["permissionDecision"], "deny")
+        reason = hso["permissionDecisionReason"]
+        for n in needles:
+            self.assertIn(n, reason)
+        return reason
+
+    def context(self, result, event):
+        code, out, err = result
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out, "expected context, got nothing (stderr %s)" % err)
+        hso = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], event)
+        return hso["additionalContext"]
+
+    def error_log(self):
+        p = self.cache / "hook-errors.log"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+class TestWiring(unittest.TestCase):
+    def test_hooks_json_wires_three_hooks(self):
+        cfg = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
+        hooks = cfg["hooks"]
+        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "SessionStart"})
+        pre = {g["matcher"]: g["hooks"][0] for g in hooks["PreToolUse"]}
+        self.assertEqual(set(pre), {"Write|Edit", "Bash"})
+        self.assertEqual(hooks["PostToolUse"][0]["matcher"], "Write|Edit")
+        for groups in hooks.values():
+            for g in groups:
+                for h in g["hooks"]:
+                    self.assertEqual(h["type"], "command")
+                    self.assertEqual(h["command"], "python3")
+                    script = h["args"][0]
+                    self.assertTrue(script.startswith("${CLAUDE_PLUGIN_ROOT}/hooks/"))
+                    self.assertTrue((ROOT / script.split("}/", 1)[1]).is_file(), script)
+
+
+class TestFloorGuardFiles(HookCase):
+    def setUp(self):
+        super().setUp()
+        self.make_voice()
+
+    def test_write_allowed(self):
+        self.assertAllowed(self.pre_write(self.proj / "docs/a.md", "# Notes\n\n%s %s\n" % (CLEAN, LONG)))
+
+    def test_write_denied_long_dash(self):
+        reason = self.assertDenied(self.pre_write(self.proj / "docs/a.md", "# Notes\n\n%s\n\nIt broke %s again.\n"
+                                                  % (CLEAN, EM)), "F-DASH", "L5", "fix:", "spaced hyphen")
+        self.assertIn("1 block finding", reason)
+
+    def test_write_denied_en_dash(self):
+        self.assertDenied(self.pre_write(self.proj / "a.txt", "Pages 4 %s 9 cover it.\n" % EN), "F-DASH", "L1")
+
+    def test_dash_in_code_is_not_prose(self):
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "%s\n\n```\nx %s y\n```\n\nUse `a%sb` here.\n"
+                                          % (CLEAN, EM, EM)))
+
+    def test_attribution_denied(self):
+        self.assertDenied(self.pre_write(self.proj / "a.md", "%s\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n"
+                                         % CLEAN), "F-ATTR")
+
+    def test_edit_allowed(self):
+        p = self.write("a.md", "%s\n\nAn old line %s with a dash.\n\nThe end of it.\n" % (CLEAN, EM))
+        # The file already holds a dash. An edit elsewhere must not be blocked by it.
+        self.assertAllowed(self.pre_edit(p, "The end of it.", "The real end of the story."))
+
+    def test_edit_denied_counts_lines_in_new_text(self):
+        p = self.write("a.md", "%s\n\nThe end of it.\n" % CLEAN)
+        reason = self.assertDenied(self.pre_edit(p, "The end of it.", "A first line.\nA second %s line." % EM),
+                                   "F-DASH", "L2", "new text")
+        self.assertNotIn("L1 ", reason)
+
+    def test_edit_into_code_fence_allowed(self):
+        p = self.write("a.md", "%s\n\n```\nprint(1)\n```\n" % CLEAN)
+        self.assertAllowed(self.pre_edit(p, "print(1)", "print('a %s b')" % EM))
+
+    def test_edit_replace_all_checks_every_copy(self):
+        p = self.write("a.md", "One TOKEN here.\n\nTwo TOKEN there.\n")
+        self.assertDenied(self.pre_edit(p, "TOKEN", "x %s y" % EM, replace_all=True), "F-DASH")
+
+    def test_edit_deletion_allowed(self):
+        p = self.write("a.md", "%s\n\nA line %s here.\n" % (CLEAN, EM))
+        self.assertAllowed(self.pre_edit(p, "A line %s here." % EM, ""))
+
+    def test_write_inside_voice_store_allowed(self):
+        self.assertAllowed(self.pre_write(self.voice_dir / "corpus" / "notes.md", "Mine %s all mine.\n" % EM))
+
+    def test_write_under_plainvoice_dir_allowed(self):
+        self.assertAllowed(self.pre_write(self.proj / ".plainvoice/pieces/x/notes.md", "A %s b.\n" % EM))
+
+    def test_non_prose_file_allowed(self):
+        self.assertAllowed(self.pre_write(self.proj / "data.json", '{"a": "x %s y"}\n' % EM))
+        self.assertAllowed(self.pre_write(self.proj / "tool.py", "# a %s b\nx = 1\n" % EM))
+
+    def test_exempt_glob_allowed(self):
+        self.dial("floor.exempt_globs", ["vendor/*", "CHANGELOG.md"])
+        self.assertAllowed(self.pre_write(self.proj / "vendor/lib/README.md", "A %s b.\n" % EM))
+        self.assertAllowed(self.pre_write(self.proj / "CHANGELOG.md", "A %s b.\n" % EM))
+        self.assertDenied(self.pre_write(self.proj / "docs/README.md", "A %s b.\n" % EM), "F-DASH")
+
+    def test_prose_ext_dial(self):
+        self.dial("floor.prose_ext", [".md"])
+        self.assertAllowed(self.pre_write(self.proj / "a.txt", "A %s b.\n" % EM))
+
+    def test_comma_and_follows_its_dial(self):
+        text = "We packed the stones%s we left before noon on the second day of the trip.\n" % COMMA_AND
+        self.assertAllowed(self.pre_write(self.proj / "a.md", text))
+        self.dial("floor.comma_before_and", "warn")
+        self.assertAllowed(self.pre_write(self.proj / "a.md", text))
+        self.dial("floor.comma_before_and", "block")
+        self.assertDenied(self.pre_write(self.proj / "a.md", text), "F-COMMA-AND")
+
+    def test_candidate_never_blocks(self):
+        # The colon reveal is a candidate by default.
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "The fix: it was the cache all along, every time.\n"))
+
+    def test_banned_phrase_blocks(self):
+        self.dial("floor.banned_phrases", ["synergy"])
+        self.assertDenied(self.pre_write(self.proj / "a.md", "We found real synergy in the plan for the build.\n"),
+                          "F-BANNED")
+
+    def test_voice_rules_block_only_at_sentence_scope(self):
+        self.rule("r-no-journey", "No journey talk", r"\bjourney\b", "block", "sentence")
+        self.rule("r-no-truly", "No truly", r"\btruly\b", "warn", "sentence")
+        self.rule("r-no-indeed", "No indeed", r"\bindeed\b", "block", "paragraph")
+        self.assertDenied(self.pre_write(self.proj / "a.md", "The rewrite was a journey for the team that spring.\n"),
+                          "V-RULE")
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "The rewrite was truly hard for the team that spring.\n"))
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "The rewrite was indeed hard for the team that spring.\n"))
+
+    def test_hit_list_is_capped_at_twelve(self):
+        text = "\n\n".join("Line %d has a dash %s here." % (i, EM) for i in range(20)) + "\n"
+        reason = self.assertDenied(self.pre_write(self.proj / "a.md", text), "20 block findings",
+                                   "8 more block findings not listed.")
+        self.assertEqual(sum(1 for ln in reason.splitlines() if " F-DASH " in ln), 12)
+
+    def test_relative_cwd_lookup_uses_hook_cwd(self):
+        # The project root comes from CLAUDE_PROJECT_DIR, the glob from the project-relative path.
+        self.dial("floor.exempt_globs", ["notes/*.md"])
+        self.assertAllowed(self.pre_write(self.proj / "notes/x.md", "A %s b.\n" % EM))
+
+
+class TestFloorGuardNoVoice(HookCase):
+    def test_no_voice_allows_everything(self):
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "A %s b.\n" % EM))
+        self.assertAllowed(self.pre_bash('git commit -m "a %s b"' % EM))
+        self.assertEqual(self.error_log(), "")
+
+    def test_project_voice_resolves_without_home_variable(self):
+        # A voice at <project>/.plainvoice/voice/ resolves through CLAUDE_PROJECT_DIR.
+        Store(self.proj / ".plainvoice" / "voice").init("Project Voice")
+        self.assertDenied(self.pre_write(self.proj / "a.md", "A %s b.\n" % EM), "F-DASH")
+
+
+class TestCodeComments(HookCase):
+    def setUp(self):
+        super().setUp()
+        self.make_voice()
+        self.dial("floor.code_comments", True)
+
+    def test_off_by_default(self):
+        self.dial("floor.code_comments", False)
+        self.assertAllowed(self.pre_write(self.proj / "t.py", "# a %s b\nx = 1\n" % EM))
+
+    def test_python_comment_denied(self):
+        self.assertDenied(self.pre_write(self.proj / "t.py", "x = 1\n# keep it %s fast\n" % EM),
+                          "comment L2 F-DASH", "comments and docstrings")
+
+    def test_python_docstring_denied(self):
+        src = 'def f():\n    """Return one %s always."""\n    return 1\n' % EM
+        self.assertDenied(self.pre_write(self.proj / "t.py", src), "F-DASH", "L2")
+        src = 'r"""Module text %s here."""\n\nx = 1\n' % EM
+        self.assertDenied(self.pre_write(self.proj / "t.py", src), "F-DASH", "L1")
+
+    def test_string_literal_is_not_a_comment(self):
+        self.assertAllowed(self.pre_write(self.proj / "t.py", 'x = "a # b %s c"\ny = """free %s text"""\n'
+                                          % (EM, EM)))
+        self.assertAllowed(self.pre_write(self.proj / "t.js", 'const u = "http://x %s y";\n' % EM))
+
+    def test_js_and_block_comments_denied(self):
+        self.assertDenied(self.pre_write(self.proj / "t.js", "let a = 1; // one %s two\n" % EM), "F-DASH")
+        self.assertDenied(self.pre_write(self.proj / "t.ts", "/**\n * Docs %s here.\n */\nlet a = 1;\n" % EM),
+                          "F-DASH", "L2")
+
+    def test_shell_hash_inside_word_is_not_a_comment(self):
+        self.assertAllowed(self.pre_write(self.proj / "t.sh", 'echo ${#x} "%s"\n' % EM))
+        self.assertDenied(self.pre_write(self.proj / "t.sh", "echo hi # say %s hi\n" % EM), "F-DASH")
+
+    def test_attribution_and_comma_in_comments(self):
+        self.assertDenied(self.pre_write(self.proj / "t.go", "// Generated with Claude\npackage x\n"), "F-ATTR")
+        src = "# fast%s small\nx = 1\n" % COMMA_AND
+        self.assertAllowed(self.pre_write(self.proj / "t.py", src))
+        self.dial("floor.comma_before_and", "block")
+        self.assertDenied(self.pre_write(self.proj / "t.py", src), "F-COMMA-AND")
+
+    def test_edit_checks_only_new_comment_text(self):
+        p = self.write("t.py", "# old %s comment\nx = 1\ny = 2\n" % EM)
+        self.assertAllowed(self.pre_edit(p, "y = 2", "y = 3  # plain note"))
+        self.assertDenied(self.pre_edit(p, "y = 2", "y = 3  # new %s note" % EM), "F-DASH", "L1")
+
+    def test_edit_on_same_comment_line_keeps_old_text_out(self):
+        p = self.write("t.py", "x = 1  # old %s part, then more\n" % EM)
+        self.assertAllowed(self.pre_edit(p, "then more", "then some more"))
+
+
+class TestCommitMessages(HookCase):
+    def setUp(self):
+        super().setUp()
+        self.make_voice()
+        self.dial("floor.commit_messages", True)
+
+    def both(self, command, *needles):
+        """Denied with the dial on, allowed with it off."""
+        self.assertDenied(self.pre_bash(command), *needles)
+        self.dial("floor.commit_messages", False)
+        self.assertAllowed(self.pre_bash(command))
+        self.dial("floor.commit_messages", True)
+
+    def test_dash_message(self):
+        self.both('git commit -m "Fix the cache %s for real"' % EM, "commit message L1 F-DASH")
+
+    def test_short_cluster_and_attached(self):
+        self.both('git add -A && git commit -am "Fix %s now"' % EM, "F-DASH")
+        self.both("git commit -m'Fix %s now'" % EM, "F-DASH")
+
+    def test_long_option_forms(self):
+        self.both('git commit --message="Fix %s now"' % EM, "F-DASH")
+        self.both('git commit --message "Fix %s now"' % EM, "F-DASH")
+
+    def test_several_m_options(self):
+        self.both('git commit -m "Title is fine" -m "Body %s not fine"' % EM, "F-DASH")
+
+    def test_global_options_before_commit(self):
+        self.both('git -C sub -c user.name=x commit -m "Fix %s now"' % EM, "F-DASH")
+
+    def test_message_file(self):
+        self.write("msg.txt", "Title\n\nBody %s here.\n" % EM)
+        self.both("git commit -F msg.txt", "commit message file L3 F-DASH")
+        self.both("git commit --file=msg.txt", "F-DASH")
+
+    def test_heredoc_in_substitution(self):
+        cmd = "git commit -m \"$(cat <<'EOF'\nAdd the guard\n\nIt reads the message %s only.\nEOF\n)\"" % EM
+        self.both(cmd, "F-DASH", "L3")
+
+    def test_heredoc_on_stdin(self):
+        self.both("git commit -F - <<EOF\nAdd it\n\nNow %s fast.\nEOF" % EM, "F-DASH")
+
+    def test_heredoc_into_file_then_commit(self):
+        self.both("cat > m.txt <<'EOF'\nAdd it %s fast.\nEOF\ngit commit -F m.txt" % EM, "F-DASH")
+
+    def test_attribution_trailer(self):
+        cmd = ("git commit -m \"$(cat <<'EOF'\nAdd the guard\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n"
+               "EOF\n)\"")
+        self.both(cmd, "F-ATTR")
+        self.both('git commit -m "Add it" --trailer "Co-authored-by: Claude <noreply@anthropic.com>"', "F-ATTR")
+
+    def test_gh_pr_create_and_edit(self):
+        self.both('gh pr create --title "Add %s guard" --body "Plain body."' % EM, "PR title L1 F-DASH")
+        self.both('gh pr create -t "Add guard" -b "Body %s here."' % EM, "PR body L1 F-DASH")
+        self.both('gh pr edit 12 --body "Body %s here."' % EM, "PR body")
+        self.write("body.md", "Body %s from a file.\n" % EM)
+        self.both("gh pr create --title T --body-file body.md", "PR body")
+
+    def test_gh_issue_create_and_comment(self):
+        self.both('gh issue create --title "Bug %s here" --body "x"' % EM, "issue title")
+        self.both('gh issue comment 7 --body "Seen it %s twice."' % EM, "issue comment body")
+        self.both("gh issue comment 7 --body-file - <<EOF\nSeen %s twice.\nEOF" % EM, "issue comment body")
+
+    def test_gh_release_create(self):
+        self.both('gh release create v1.2 --title "One %s two" --notes "Plain."' % EM, "release title")
+        self.both('gh release create v1.2 -n "Notes %s here."' % EM, "release body")
+
+    def test_text_elsewhere_in_command_never_blocks(self):
+        self.assertAllowed(self.pre_bash('echo "a %s b" > x.md && git commit -m "Clean message"' % EM))
+        self.assertAllowed(self.pre_bash('grep -rn "%s" docs/ ; git status' % EM))
+        self.assertAllowed(self.pre_bash('git commit -m "Clean" -- "path %s.md"' % EM))
+        self.assertAllowed(self.pre_bash('gh pr list --search "%s"' % EM))
+        self.assertAllowed(self.pre_bash('gh pr create --label "a %s b" --title "Clean" --body "Clean."' % EM))
+
+    def test_clean_messages_allowed(self):
+        self.assertAllowed(self.pre_bash('git commit -m "Add the floor guard for commit messages"'))
+        self.assertAllowed(self.pre_bash("ls -la"))
+
+    def test_bash_ignores_voice_rules(self):
+        self.rule("r-no-journey", "No journey talk", r"\bjourney\b", "block", "sentence")
+        self.assertAllowed(self.pre_bash('git commit -m "Describe the journey of the parser"'))
+
+
+class TestFailOpen(HookCase):
+    def test_malformed_stdin_each_hook(self):
+        self.make_voice()
+        for name in ("floor_guard", "draft_check", "session_context"):
+            before = self.error_log().count("\n")
+            self.assertAllowed(self.run_hook(name, raw="{not json"))
+            log = self.error_log()
+            self.assertEqual(log.count("\n"), before + 1, log)
+            self.assertIn(name, log.splitlines()[-1])
+            self.assertIn("JSONDecodeError", log.splitlines()[-1])
+
+    def test_not_an_object(self):
+        self.assertAllowed(self.run_hook("floor_guard", raw="[1, 2]"))
+        self.assertIn("not a JSON object", self.error_log())
+
+    def test_broken_voice_store_fails_open(self):
+        self.make_voice()
+        (self.voice_dir / "dials.json").write_text("{broken", encoding="utf-8")
+        self.assertAllowed(self.pre_write(self.proj / "a.md", "A %s b.\n" % EM))
+        self.assertIn("floor_guard", self.error_log())
+
+
+def run3_draft():
+    return ("# Field notes\n\n%s\n\nIt broke. We fixed it. Then it broke again.\n\n%s\n" % (CLEAN, LONG))
+
+
+class TestDraftCheck(HookCase):
+    def post(self, path, tool="Edit"):
+        tin = ({"file_path": str(path), "old_string": "x", "new_string": "y", "replace_all": False}
+               if tool == "Edit" else {"file_path": str(path), "content": Path(path).read_text(encoding="utf-8")})
+        return self.run_hook("draft_check", self.payload("PostToolUse", tool, tin,
+                                                         tool_response={"filePath": str(path)}))
+
+    def test_managed_draft_reports_run3(self):
+        self.make_voice()
+        p = self.piece("field-notes", "drafts/notes.md", run3_draft())
+        for tool in ("Edit", "Write"):
+            ctx = self.context(self.post(p, tool), "PostToolUse")
+            self.assertIn("plainvoice check of drafts/notes.md (piece field-notes, voice Synthetic Author)", ctx)
+            self.assertIn("R-RUN3", ctx)
+            self.assertIn('L5 R-RUN3 [r-short-run]: "It broke. We fixed it. Then it broke again."', ctx)
+            self.assertIn("fix:", ctx)
+            self.assertIn("candidate", ctx)
+            self.assertTrue(ctx.rstrip().endswith("A repair joins or rewrites the sentences and keeps every fact."))
+
+    def test_unmanaged_file_is_silent(self):
+        self.make_voice()
+        self.piece("field-notes", "drafts/notes.md", run3_draft())
+        other = self.write("drafts/other.md", run3_draft())
+        self.assertAllowed(self.post(other))
+
+    def test_clean_draft_reports_candidates_in_one_line(self):
+        self.make_voice()
+        p = self.piece("clean", "clean.md", "%s %s\n\n%s\n" % (CLEAN, LONG, CLEAN))
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertEqual(len(ctx.splitlines()), 1, ctx)
+        self.assertIn("No block or warn findings.", ctx)
+        self.assertRegex(ctx, r"\d+ candidates?")
+
+    def test_no_voice_runs_shipped_defaults(self):
+        p = self.piece("field-notes", "drafts/notes.md", run3_draft())
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertIn("no voice, shipped defaults", ctx)
+        self.assertIn("R-RUN3", ctx)
+
+    def test_context_is_capped_under_9000(self):
+        self.make_voice()
+        lines = ["Line %d has a dash %s in the middle of a sentence that runs long enough to matter here." % (i, EM)
+                 for i in range(400)]
+        p = self.piece("long", "long.md", "\n\n".join(lines) + "\n")
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertLess(len(ctx), 9000)
+        self.assertRegex(ctx, r"\d+ more not shown here \(\d+ block, \d+ warn\); run pv check long.md")
+        self.assertIn("Repair every block finding before you write more.", ctx)
+        import re
+        shown = sum(1 for ln in ctx.splitlines() if re.match(r"L\d+ F-DASH\b", ln))
+        more = int(re.search(r"(\d+) more not shown", ctx).group(1))
+        self.assertGreater(shown, 20)
+        # Every block finding is either listed or counted, none twice.
+        self.assertEqual(shown + more, 400)
+
+    def test_other_tools_are_ignored(self):
+        self.make_voice()
+        self.assertAllowed(self.run_hook("draft_check", self.payload("PostToolUse", "Bash", {"command": "ls"})))
+
+
+class TestSessionContext(HookCase):
+    def start(self):
+        return self.run_hook("session_context", self.payload("SessionStart", source="startup", model="test-model"))
+
+    def test_no_voice_is_silent(self):
+        self.assertAllowed(self.start())
+
+    def test_voice_context(self):
+        self.make_voice()
+        self.dial("floor.comma_before_and", "block")
+        self.dial("floor.code_comments", True)
+        ctx = self.context(self.start(), "SessionStart")
+        self.assertLess(len(ctx), 1500)
+        self.assertIn('plainvoice voice "Synthetic Author"', ctx)
+        self.assertIn(str(self.voice_dir), ctx)
+        self.assertIn("No long dash in prose", ctx)
+        self.assertIn("long dash, AI attribution, comma before and", ctx)
+        self.assertIn("code comments", ctx)
+        self.assertIn("plainvoice:teach", ctx)
+        self.assertIn("rejects, rewrites or complains", ctx)
+        self.assertNotIn("Pieces:", ctx)
+
+    def test_pieces_with_gate_state(self):
+        self.make_voice()
+        self.piece("field-notes", "drafts/notes.md", run3_draft())
+        ctx = self.context(self.start(), "SessionStart")
+        self.assertIn("Pieces: field-notes (drafts/notes.md, gate no audit).", ctx)
+
+    def test_many_rules_are_cut_with_a_count(self):
+        self.make_voice()
+        for i in range(60):
+            self.rule("r-synthetic-%02d" % i, "Synthetic rule number %02d about one habit of this author" % i,
+                      r"\bzz%02d\b" % i, "warn")
+        for i in range(10):
+            self.piece("piece-%d" % i, "p%d.md" % i, CLEAN + "\n")
+        ctx = self.context(self.start(), "SessionStart")
+        self.assertLess(len(ctx), 1500)
+        self.assertRegex(ctx, r"Rules \(64\): .*; and \d+ more \(pv rule list\)\.")
+        self.assertIn("plainvoice:teach", ctx)
+
+
+class TestSpeed(HookCase):
+    """Wall time of each hook on a 2000-word draft. Printed, with a generous ceiling as the assertion."""
+
+    def test_timings(self):
+        self.make_voice()
+        import random
+        rnd = random.Random(7)
+        words = ("parser module layout release build format interface tests team spring week stone knife edge "
+                 "burr grit water minutes kitchen cook morning file branch commit review reader draft").split()
+        paras, n = [], 0
+        while n < 2000:
+            sents = []
+            for _ in range(4):
+                k = rnd.randint(9, 26)
+                s = " ".join(rnd.choice(words) for _ in range(k))
+                sents.append(s[0].upper() + s[1:] + ".")
+                n += k
+            paras.append(" ".join(sents))
+        text = "# Long draft\n\n" + "\n\n".join(paras) + "\n"
+        p = self.piece("long", "long.md", text)
+        runs = {
+            "floor_guard Write": lambda: self.pre_write(p, text),
+            "floor_guard Edit": lambda: self.pre_edit(p, text[200:260], "a new phrase here"),
+            "floor_guard Bash": lambda: self.pre_bash("ls -la"),
+            "draft_check": lambda: self.run_hook("draft_check", self.payload(
+                "PostToolUse", "Write", {"file_path": str(p), "content": text})),
+            "session_context": lambda: self.run_hook("session_context", self.payload("SessionStart",
+                                                                                     source="startup")),
+        }
+        report = []
+        for name, fn in runs.items():
+            best = None
+            for _ in range(3):
+                t0 = time.perf_counter()
+                code, _, err = fn()
+                dt = time.perf_counter() - t0
+                self.assertEqual(code, 0, err)
+                best = dt if best is None else min(best, dt)
+            report.append("%s %.3fs" % (name, best))
+            self.assertLess(best, 5.0, name)
+        sys.stderr.write("\nhook timings on a %d-word draft (best of 3): %s\n" % (n, "; ".join(report)))
+
+
+if __name__ == "__main__":
+    unittest.main()

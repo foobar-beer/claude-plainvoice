@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""SessionStart context: which voice is active and what it binds.
+
+When a plainvoice 2 voice resolves, the model gets a short note at the start
+of the session: the voice, its rules, the floor dials that block, the open
+pieces with their gate state and the standing order to run the teach skill
+on every correction. No voice, no output.
+"""
+
+import pvhook
+
+EVENT = "SessionStart"
+CAP = 1500
+MAX_PIECES = 6
+TEACH = ("Whenever the author rejects, rewrites or complains about a line of prose, run the plainvoice:teach "
+         "skill in that same turn, before anything else.")
+
+
+def floor_summary(store):
+    """The floor dials that block, as short labels."""
+    from floor_guard import blocking_floor
+    dials = store.dials()
+    floor = dials.get("floor", {})
+    names = {"F-DASH": "long dash", "F-ATTR": "AI attribution", "F-COMMA-AND": "comma before and",
+             "F-AND-NEG": "and with a negation", "F-COLON-DASH": "colon as a dash",
+             "F-BANNED": "%d banned phrase%s" % (len(floor.get("banned_phrases") or []),
+                                                 "" if len(floor.get("banned_phrases") or []) == 1 else "s"),
+             "F-SPELL": "spelling", "F-NUM": "numerals"}
+    out = [names[c] for c in blocking_floor(dials, store.rules())]
+    reach = [w for w, on in (("code comments", floor.get("code_comments")),
+                             ("commit and gh messages", floor.get("commit_messages"))) if on]
+    line = "Floor that blocks writes: %s." % ", ".join(out)
+    if reach:
+        line += " The guard also reads %s." % " and ".join(reach)
+    return line
+
+
+def pieces_summary(store, cwd):
+    from plainvoice.piece import all_pieces, gate_state
+    from plainvoice.voice import project_root
+    root = project_root(cwd=cwd)
+    if root is None:
+        return None
+    pieces = all_pieces(root)
+    if not pieces:
+        return None
+    parts = []
+    for p in pieces[:MAX_PIECES]:
+        try:
+            state = gate_state(p, store)
+            parts.append("%s (%s, gate %s)" % (p.slug, p.draft_rel, state))
+        except Exception:
+            parts.append("%s (gate unreadable)" % p.slug)
+    line = "Pieces: %s" % "; ".join(parts)
+    if len(pieces) > MAX_PIECES:
+        line += "; and %d more (pv piece list)" % (len(pieces) - MAX_PIECES)
+    return line + "."
+
+
+def rules_line(rules, budget):
+    """Rule titles within budget characters, cut with a count of the rest."""
+    titles = [str(r.get("title") or r.get("id")) for r in rules if isinstance(r, dict)]
+    if not titles:
+        return "Rules: none yet."
+    head = "Rules (%d): " % len(titles)
+    shown = []
+    for k, t in enumerate(titles):
+        rest = len(titles) - k - 1
+        more = "; and %d more (pv rule list)." % rest if rest else "."
+        cand = head + "; ".join(shown + [t]) + more
+        if len(cand) > budget:
+            break
+        shown.append(t)
+    if not shown:
+        return ("%sall %d listed by pv rule list." % (head, len(titles)))[:budget]
+    rest = len(titles) - len(shown)
+    return head + "; ".join(shown) + ("; and %d more (pv rule list)." % rest if rest else ".")
+
+
+def build(store, cwd):
+    v = store.voice()
+    first = 'plainvoice voice "%s" is active, stored at %s.' % (v.get("name") or "unnamed", store.path)
+    floor = floor_summary(store)
+    pieces = pieces_summary(store, cwd)
+    fixed = [first, floor] + ([pieces] if pieces else []) + [TEACH]
+    room = CAP - 1 - sum(len(x) + 1 for x in fixed)
+    if pieces and room < 80:
+        # Pieces give way first, rules keep a short line.
+        fixed.remove(pieces)
+        room = CAP - 1 - sum(len(x) + 1 for x in fixed)
+    lines = fixed[:2] + [rules_line(store.rules(), max(room, 40))] + fixed[2:]
+    text = "\n".join(lines)
+    return text if len(text) < CAP else text[:CAP - 4].rstrip() + "..."
+
+
+def main():
+    data = pvhook.read_input()
+    cwd = pvhook.enter_cwd(data)
+    store = pvhook.resolve_voice(cwd)
+    if store is None:
+        return
+    pvhook.emit_context(EVENT, build(store, cwd))
+
+
+if __name__ == "__main__":
+    pvhook.run("session_context", main)
