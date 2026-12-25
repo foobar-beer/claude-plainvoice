@@ -138,7 +138,7 @@ REJECTIONS = [
     ("finding_evidence_empty_facts", "facts", lambda k, a: dict(a, findings=[{
         "id": "fx001", "code": "FACT-OVERSTATED", "severity": "block", "line": 1, "excerpt": "# Sharpening",
         "message": "m", "evidence": [], "fix": None, "status": "open"}]),
-     "evidence is empty; every facts finding cites at least one fact, requirement or asset id"),
+     "evidence is empty; every facts finding cites at least one fact, stance, requirement or asset id"),
     ("finding_evidence_empty_external", "external", lambda k, a: _f(a, evidence=[]),
      "evidence is empty; every external finding cites"),
     ("evidence_unknown_rule", "voice", lambda k, a: _f(a, evidence=["r-made-up"]),
@@ -156,11 +156,11 @@ REJECTIONS = [
     ("evidence_brief_unknown", "facts", lambda k, a: dict(a, findings=[{
         "id": "fx001", "code": "FACT-OVERSTATED", "severity": "warn", "line": 1, "excerpt": "# Sharpening",
         "message": "m", "evidence": ["F9"], "fix": None, "status": "open"}]),
-     "evidence F9 is not a fact, requirement or asset id of the brief"),
+     "evidence F9 is not a fact, stance, requirement or asset id of the brief"),
     ("evidence_brief_unknown_requirements", "requirements", lambda k, a: dict(a, findings=[{
         "id": "q001", "code": "REQ-AVOID", "severity": "block", "line": 1, "excerpt": "# Sharpening",
         "message": "m", "evidence": ["Q7"], "fix": None, "status": "open"}]),
-     "evidence Q7 is not a fact, requirement or asset id of the brief"),
+     "evidence Q7 is not a fact, stance, requirement or asset id of the brief"),
     ("fix_missing_voice", "voice", lambda k, a: _f(a, fix=None), "fix must hold the full replacement text"),
     ("fix_empty_without_delete", "voice", lambda k, a: _f(a, fix=""),
      'or the finding carries "delete": true with fix "" when the sentence should go'),
@@ -233,10 +233,10 @@ REJECTIONS = [
     ("map_unit_twice", "facts", lambda k, a: dict(a, map=a["map"] + [a["map"][0]]), "is mapped twice"),
     ("map_text_sha", "facts", lambda k, a: _map(a, 0, text_sha="ab" * 32), "text_sha abababababab does not match"),
     ("map_class", "facts", lambda k, a: _map(a, 0, **{"class": "true"}), "class 'true' must be one of supported"),
-    ("map_facts_type", "facts", lambda k, a: _map(a, 0, facts="F1"), "facts must be a list of fact ids"),
-    ("map_fact_unknown", "facts", lambda k, a: _map(a, 0, facts=["F8"]), "names fact F8, which is not in the brief"),
+    ("map_facts_type", "facts", lambda k, a: _map(a, 0, facts="F1"), "facts must be a list of fact or stance ids"),
+    ("map_fact_unknown", "facts", lambda k, a: _map(a, 0, facts=["F8"]), "names F8, which is neither a fact nor a stance item of the brief"),
     ("map_supported_empty", "facts", lambda k, a: _map(a, 0, facts=[]),
-     "is supported, so facts must name the fact ids"),
+     "is supported, so facts must name the fact or stance ids"),
     ("map_connective_why", "facts", lambda k, a: _map(a, 0, **{"class": "connective"}),
      "is connective, so why must say why"),
     ("map_bad_class_without_finding", "facts", lambda k, a: _fact_finding(k, a, "filler", "FACT-FILLER"),
@@ -740,7 +740,8 @@ class Gate(unittest.TestCase):
         self.assertOnlyFails("facts artifact for the current draft",
                              also=("zero open block findings across the readers", "fact map covers every unit",
                                    "connective share within dials", "connective run within dials",
-                                   "zero unsupported, filler or fabricated units", "no unit uses an unverified fact"))
+                                   "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
+                                   "every must fact carried by the draft"))
 
     def test_requirements_artifact(self):
         self._drop("requirements")
@@ -787,7 +788,8 @@ class Gate(unittest.TestCase):
 
     FACTS_LINES = ("zero open block findings across the readers", "fact map covers every unit",
                    "connective share within dials", "connective run within dials",
-                   "zero unsupported, filler or fabricated units", "no unit uses an unverified fact")
+                   "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
+                   "every must fact carried by the draft")
 
     def test_fact_map_covers_every_unit(self):
         # Ingest refuses a map that skips a unit. The gate validates the stored file again.
@@ -1539,7 +1541,7 @@ class GateHonesty(unittest.TestCase):
         b = k.piece.brief()
         b["facts"].append({"id": "F5", "claim": "Whetstones come in many grits.",
                            "source": {"type": "web", "ref": "https://example.com/grits", "quote": "many grits"},
-                           "verified": True, "how": "Read the page."})
+                           "verified": True, "how": "Read the page.", "weight": "may"})
         b["approval"] = None
         k.write_brief(b)
         PC.approve_brief(k.piece, "Yes, add that fact.")
@@ -1559,7 +1561,7 @@ class GateHonesty(unittest.TestCase):
         art["findings"][0].update(fix="", delete=True)
         PC.ingest("voice", art, str(k.draft))
         u = next(u for u in k.d().map_units() if u.line <= k.line_of("I soak the stone") <= u.end_line)
-        self.assertIn('voice:v001 deletes "I soak the stone in water" on line %d while unit %d carries F1, so '
+        self.assertIn('voice:v001 deletes "I soak the stone in water" on line %d while unit %d carries F2, so '
                       "deleting it drops the fact" % (k.line_of("I soak the stone"), u.n), self.res().info)
 
 

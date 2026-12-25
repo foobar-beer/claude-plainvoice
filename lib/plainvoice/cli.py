@@ -21,11 +21,15 @@ from pathlib import Path
 
 from . import check as C
 from . import evalx, metrics as M
+from .safetext import printable
 from .segment import segment
 from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, resolve_path
 
 EXTENSIONS = ("piece", "pack", "external")
 REGISTRARS = []
+
+
+ERR_LIMIT = 4000
 
 
 def command(fn):
@@ -38,7 +42,8 @@ def out(text=""):
 
 
 def err(text):
-    sys.stderr.write(text + "\n")
+    """One line on stderr. Errors interpolate brief values, paths and argv, so the line goes through printable."""
+    sys.stderr.write(printable(text, ERR_LIMIT) + "\n")
 
 
 def _read(path):
@@ -551,7 +556,23 @@ def cmd_check(args):
         out(C.dumps(payload))
     else:
         out(res.render(voice_note=note))
+        if lines:
+            inside = [u for u in res.doc.units if u.end_line >= lines[0] and u.line <= lines[1]]
+            out("%d units in lines %d to %d" % (len(inside), lines[0], lines[1]))
+        length = _piece_length_line(args.draft)
+        if length:
+            out(length)
     return res.exit_code
+
+
+def _piece_length_line(draft):
+    """The gate's word count line when the draft belongs to a piece, or None."""
+    try:
+        from . import piece as PC
+        p = PC.piece_for_draft(draft)
+    except (PvError, OSError, ValueError):
+        return None
+    return PC.length_report(p)["line"]
 
 
 # eval ------------------------------------------------------------------

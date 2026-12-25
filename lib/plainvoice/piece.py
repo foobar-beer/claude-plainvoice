@@ -28,6 +28,7 @@ from pathlib import Path
 
 from . import check as C
 from . import detect
+from .safetext import UNPRINTABLE, control_chars, printable
 from .segment import find_span, normalize_ws, segment
 from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
@@ -59,7 +60,7 @@ FACT_CLASS_DEFS = (
     ("filler", "the unit restates the one before it, announces what comes next, summarizes or decorates "
                "without a claim"),
     ("fabricated-experience", "a first-person experience, opinion or anecdote with no fact of source type "
-                              "`author` behind it"),
+                              "`author` and no stance item behind it"),
 )
 WORD_COUNT_NOTE = "every unit pv segment finds, quoted blocks and code left out"
 BAD_CLASS_CODE = {"unsupported": "FACT-UNSUPPORTED", "filler": "FACT-FILLER",
@@ -74,8 +75,18 @@ ASSET_STATUSES = ("planned", "ready")
 FILE_ASSETS = ("screenshot",)
 AUDIENCE_TEXT = ("who", "knows", "uses_today", "wants", "acts_when")
 AUDIENCE_LISTS = ("insulted_by", "not_for")
-BRIEF_KEYS = ("schema", "working_title", "publication", "register", "length", "audience", "goal",
-              "call_to_action", "angle", "requirements", "facts", "assets", "outline", "avoid", "approval")
+BRIEF_KEYS = ("schema", "working_title", "publication", "register", "length", "person", "priority", "audience",
+              "goal", "call_to_action", "angle", "requirements", "stance", "facts", "assets", "outline", "avoid",
+              "approval")
+# Who an item of the brief comes from. author is the author's own words. derived is an agent's wording of
+# something the author said, with that saying quoted in from. Approving the brief makes a derived item the
+# author's.
+ORIGINS = ("author", "derived")
+PERSONS = ("first", "second", "impersonal")
+PRIORITY_ITEMS = ("voice", "facts", "length")
+DEFAULT_PRIORITY = ["voice", "facts", "length"]
+FACT_WEIGHTS = ("must", "may")
+MIN_WORDS_PER_MUST_FACT = 25
 
 CLOSING_PASS = "Instruments passed. This is not a verdict on the voice. The author's read decides."
 EXTERNAL_SOURCE = "pv external run"
@@ -103,35 +114,9 @@ def is_protected_path(path):
     return False
 
 
-# Characters that must never reach a terminal from author, reader or external text: C0 controls,
-# DEL, C1 controls (ESC opens a terminal escape), the Unicode line and paragraph separators and the
-# bidi controls that reorder what the reader sees.
-UNPRINTABLE = frozenset(list(range(0x00, 0x20)) + [0x7F] + list(range(0x80, 0xA0)) +
-                        [0x2028, 0x2029, 0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) +
-                        list(range(0x2066, 0x206A)))
 QUOTE_LIMIT, MODEL_LIMIT, DETAIL_LIMIT, MAX_QUOTE_CHARS = 240, 80, 200, 500
-
-
-def printable(text, limit=None):
-    """Text safe to print on one line of a terminal.
-
-    Every control character, line or paragraph separator and bidi control
-    becomes a space, runs of whitespace collapse to one and the result is cut
-    at limit characters with " ..." when it is longer. JSON output keeps the
-    stored value instead, since JSON escapes it.
-    """
-    if text is None:
-        return ""
-    t = "".join(" " if ord(ch) in UNPRINTABLE else ch for ch in str(text))
-    t = " ".join(t.split())
-    if limit and len(t) > limit:
-        t = t[:max(1, limit - 4)].rstrip() + " ..."
-    return t
-
-
-def control_chars(text, allow=""):
-    """The unprintable characters in text other than those in allow, as U+XXXX names."""
-    return sorted({"U+%04X" % ord(ch) for ch in text if ord(ch) in UNPRINTABLE and ch not in allow})
+# A path or ref longer than this is refused by validation before any file system call sees it.
+MAX_PATH_CHARS = 1024
 
 
 def check_quote(quote, what):
@@ -529,12 +514,18 @@ def _resolve_ref(root, ref):
 
 def asset_path_problem(root, path):
     """Why an asset path is not a relative path inside the project, or None."""
+    if len(path) > MAX_PATH_CHARS:
+        return "is %d characters long, more than the %d a path may have" % (len(path), MAX_PATH_CHARS)
+    if "\x00" in path:
+        return "holds a NUL character"
     if path.startswith("~") or Path(path).is_absolute():
         return "must be relative to the project, not absolute"
     try:
         (Path(root) / path).resolve().relative_to(Path(root).resolve())
     except ValueError:
         return "leaves the project"
+    except OSError as e:
+        return "cannot be resolved (%s)" % (e.strerror or e)
     return None
 
 
@@ -543,13 +534,16 @@ def asset_file_ok(root, path):
     why = asset_path_problem(root, path)
     if why:
         return False, why
-    p = (Path(root) / path).resolve()
-    if not p.exists():
-        return False, "does not exist"
-    if not p.is_file():
-        return False, "is not a regular file"
-    if p.stat().st_size == 0:
-        return False, "is empty"
+    try:
+        p = (Path(root) / path).resolve()
+        if not p.exists():
+            return False, "does not exist"
+        if not p.is_file():
+            return False, "is not a regular file"
+        if p.stat().st_size == 0:
+            return False, "is empty"
+    except OSError as e:
+        return False, "cannot be read (%s)" % (e.strerror or e)
     return True, None
 
 
@@ -590,6 +584,18 @@ def validate_brief(brief, root, store=None):
             v = aud.get(k)
             if not isinstance(v, list) or not all(_nonempty(x) for x in v):
                 E("audience.%s must be a list of non-empty strings" % k)
+        if "origin" in aud or "from" in aud:
+            _check_origin(aud, "audience", E)
+
+    person = brief.get("person")
+    if person is None:
+        W("person is not set, so the writer does not know whether \"I\" is wanted (first, second or impersonal)")
+    elif person not in PERSONS:
+        E("person must be one of %s" % ", ".join(PERSONS))
+    pr = brief.get("priority")
+    if pr is not None and (not isinstance(pr, list) or sorted(pr) != sorted(PRIORITY_ITEMS)):
+        E("priority must list %s once each, in the order they give way last to first "
+          "(the default is %s)" % (", ".join(PRIORITY_ITEMS), ", ".join(DEFAULT_PRIORITY)))
 
     def id_list(key, prefix):
         items = brief.get(key)
@@ -622,8 +628,21 @@ def validate_brief(brief, root, store=None):
             E(w + " text must be the author's words")
         if r.get("kind") not in REQ_KINDS:
             E("%s kind must be one of %s" % (w, ", ".join(REQ_KINDS)))
-        if r.get("origin") != "author":
-            E(w + " origin must be author")
+        _check_origin(r, w, E)
+
+    stance = []
+    if "stance" in brief:
+        stance = id_list("stance", "O")
+        for o in stance:
+            w = "stance %s" % o["id"]
+            if not _nonempty(o.get("claim")):
+                E(w + " claim must state the author's opinion or claim")
+            if not _nonempty(o.get("quote")):
+                E(w + " quote must hold the author's own words the claim comes from")
+            elif quote_words(o["quote"]) < MIN_QUOTE_WORDS:
+                E("%s quote must hold at least %d different words of the author's own" % (w, MIN_QUOTE_WORDS))
+            if "ref" in o and not (_nonempty(o["ref"]) and len(o["ref"]) <= MAX_PATH_CHARS):
+                E(w + " ref must name where the author said it, in at most %d characters" % MAX_PATH_CHARS)
 
     facts = id_list("facts", "F")
     if isinstance(brief.get("facts"), list) and not brief["facts"]:
@@ -643,6 +662,12 @@ def validate_brief(brief, root, store=None):
             E("%s source.type must be one of %s" % (w, ", ".join(SOURCE_TYPES)))
         if not _nonempty(src.get("ref")):
             E(w + " source.ref must name the file, command, URL or 'conversation'")
+        elif len(src["ref"]) > MAX_PATH_CHARS:
+            E("%s source.ref is %d characters long, more than the %d a ref may have"
+              % (w, len(src["ref"]), MAX_PATH_CHARS))
+            continue
+        if f.get("weight", "must") not in FACT_WEIGHTS:
+            E("%s weight must be must or may (a may fact can be left out for length)" % w)
         if not isinstance(src.get("quote", ""), str):
             E(w + " source.quote must be a string")
         if st == "author" and not _nonempty(src.get("quote")):
@@ -654,13 +679,20 @@ def validate_brief(brief, root, store=None):
                 E(w + " is verified, so how must say how it was checked")
             if st == "doc" and _nonempty(src.get("ref")) and _nonempty(src.get("quote")):
                 path = _resolve_ref(root, src["ref"])
-                if not path.is_file():
+                try:
+                    found = path.is_file()
+                except OSError as e:
+                    E("%s source.ref %s cannot be read (%s)" % (w, src["ref"], e.strerror or e))
+                    continue
+                if not found:
                     E("%s source.ref %s does not exist (resolved as %s)" % (w, src["ref"], path))
                 else:
                     try:
                         body = path.read_text(encoding="utf-8")
                     except UnicodeDecodeError:
                         W("%s source.ref %s is not UTF-8 text, so pv cannot confirm the quote" % (w, src["ref"]))
+                    except OSError as e:
+                        E("%s source.ref %s cannot be read (%s)" % (w, src["ref"], e.strerror or e))
                     else:
                         if normalize_ws(src["quote"]) not in normalize_ws(body):
                             E("%s source.quote is not in %s. Copy the line from the file exactly"
@@ -735,13 +767,61 @@ def validate_brief(brief, root, store=None):
                   "approve writes it; never write it by hand")
             elif quote_words(ap.get("quote")) < MIN_QUOTE_WORDS:
                 E("approval quote must hold at least %d different words of the author's own" % MIN_QUOTE_WORDS)
+
+    own = [f for f in facts if isinstance(f.get("source"), dict) and f["source"].get("type") == "author"]
+    if person == "first" and not own and not stance:
+        W("nothing of the author's own to say, the draft will read as a paraphrase of its sources (person is "
+          "first, with no fact of source type author and no stance item)")
+    must = [f for f in facts if f.get("weight", "must") == "must"]
+    if must and isinstance(ln, dict) and isinstance(ln.get("max"), int) and not isinstance(ln.get("max"), bool) \
+            and ln["max"] > 0 and ln["max"] / len(must) < MIN_WORDS_PER_MUST_FACT:
+        W("%d must facts in at most %d words leaves %d words per fact; mark some may or raise the length"
+          % (len(must), ln["max"], ln["max"] // len(must)))
     return errors, warnings
+
+
+def _check_origin(item, where, E):
+    origin = item.get("origin")
+    if origin not in ORIGINS:
+        E("%s origin must be author (the author's own words) or derived (an agent's wording, with from quoting "
+          "what the author said)" % where)
+    elif origin == "derived" and not _nonempty(item.get("from")):
+        E("%s is derived, so from must quote what the author said that it was written from" % where)
+    elif origin == "author" and "from" in item:
+        E("%s is the author's own words, so it carries no from" % where)
+
+
+def priority(brief):
+    pr = (brief or {}).get("priority")
+    return list(pr) if isinstance(pr, list) and sorted(pr) == sorted(PRIORITY_ITEMS) else list(DEFAULT_PRIORITY)
+
+
+def origin_counts(brief):
+    """(own, derived): items of the brief that carry an origin, counted by it. Stance items are the author's own."""
+    b = brief if isinstance(brief, dict) else {}
+    items = [r for r in b.get("requirements") or [] if isinstance(r, dict)]
+    aud = b.get("audience")
+    if isinstance(aud, dict):
+        items.append(dict(aud, origin=aud.get("origin", "author")))
+    derived = sum(1 for it in items if it.get("origin") == "derived")
+    own = len(items) - derived + sum(1 for o in b.get("stance") or [] if isinstance(o, dict))
+    return own, derived
+
+
+def support_sheet(brief):
+    """What a unit may rest on, by id: every fact and every stance item of the brief."""
+    out = {}
+    for key in ("facts", "stance"):
+        for it in (brief or {}).get(key) or []:
+            if isinstance(it, dict) and isinstance(it.get("id"), str):
+                out[it["id"]] = it
+    return out
 
 
 def brief_ids(brief):
     out = set()
     if isinstance(brief, dict):
-        for key in ("requirements", "facts", "assets"):
+        for key in ("requirements", "stance", "facts", "assets"):
             for it in brief.get(key) or []:
                 if isinstance(it, dict) and isinstance(it.get("id"), str):
                     out.add(it["id"])
@@ -791,8 +871,8 @@ def approve_brief(piece, quote, store=None):
     check_quote(quote, "approval")
     errors, _ = validate_brief(brief, piece.root, store)
     if errors:
-        raise PvError("the brief has %s; fix them before approval:\n  %s"
-                      % (_plural(len(errors), "error"), "\n  ".join(errors)))
+        raise PvError("the brief has %s; fix them before approval: %s"
+                      % (_plural(len(errors), "error"), "; ".join(errors)))
     sha = brief_sha(brief)
     brief = dict(brief)
     stamp = now()
@@ -806,96 +886,133 @@ def _md_list(items):
     return "\n".join("- %s" % x for x in items) if items else "- (none)"
 
 
+def _origin_mark(item, approved):
+    """How render_brief marks an item an agent wrote from the author's words."""
+    if item.get("origin") != "derived":
+        return ""
+    return ' [derived from "%s"%s]' % (_p(item.get("from")), ", approved by the author" if approved else "")
+
+
+def _p(value):
+    """A brief value for one line of rendered text. Brief text is the author's, but it is printed, so it is made
+    printable like any other text that reaches a terminal."""
+    return printable("" if value is None else value)
+
+
 def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
-    """The brief as markdown. parts limits the sections for reader packs."""
+    """The brief as markdown, every value on its own line made printable. parts limits the sections for packs."""
     b = brief if isinstance(brief, dict) else {}
-    parts = parts or ("frame", "audience", "purpose", "requirements", "facts", "assets", "outline", "avoid")
+    parts = parts or ("frame", "audience", "purpose", "requirements", "stance", "facts", "assets", "outline",
+                      "avoid")
     out = []
-    title = b.get("working_title") or "(no working title)"
+    title = _p(b.get("working_title")) or "(no working title)"
     out.append("# %s" % title)
     if slug:
         out.append("")
-        out.append("Piece %s, brief sha %s." % (slug, brief_sha(b)[:12]))
+        out.append("Piece %s, brief sha %s." % (_p(slug), brief_sha(b)[:12]))
+    state, ap = approval_state(b, piece)
+    approved = state == "approved"
     if with_approval:
-        state, ap = approval_state(b, piece)
         out.append("")
-        if state == "approved":
-            out.append('Approved by the author at %s. The author said "%s"' % (ap.get("at"), ap.get("quote")))
+        if approved:
+            out.append('Approved by the author at %s. The author said "%s"' % (_p(ap.get("at")),
+                                                                            printable(ap.get("quote"), QUOTE_LIMIT)))
         elif state == "stale":
             out.append("Not approved. The brief changed after the approval of %s, which no longer counts."
-                       % (ap.get("at") if isinstance(ap, dict) else "an earlier version"))
+                       % (_p(ap.get("at")) if isinstance(ap, dict) else "an earlier version"))
         elif state == "unrecorded":
             out.append("Not approved. The approval in brief.json was not recorded by pv brief approve.")
         else:
             out.append("Not approved yet.")
+        own, derived = origin_counts(b)
+        if derived:
+            out.append("%s in the author's own words and %s an agent derived from what the author said%s." % (
+                _plural(own, "item"), _plural(derived, "item"),
+                ", which the approval made the author's" if approved else "; approving the brief makes them the "
+                                                                           "author's"))
     if "frame" in parts:
         ln = b.get("length") or {}
         out += ["", "## Frame", "",
-                "- Publication: %s" % b.get("publication", ""),
-                "- Register: %s" % b.get("register", ""),
-                "- Length: %s to %s words" % (ln.get("min", "?"), ln.get("max", "?"))]
+                "- Publication: %s" % _p(b.get("publication")),
+                "- Register: %s" % _p(b.get("register")),
+                "- Length: %s to %s words" % (_p(ln.get("min", "?")), _p(ln.get("max", "?"))),
+                "- Person: %s" % (_p(b.get("person")) or "not set"),
+                "- Priority when they conflict (gives way last to first): %s" % ", ".join(
+                    _p(x) for x in priority(b))]
     if "publication" in parts:
-        out += ["", "## Publication", "", str(b.get("publication", ""))]
+        out += ["", "## Publication", "", _p(b.get("publication"))]
     aud = b.get("audience") or {}
+    if not isinstance(aud, dict):
+        aud = {}
     if "audience" in parts:
-        out += ["", "## Audience", "",
-                "- Who: %s" % aud.get("who", ""),
-                "- Knows: %s" % aud.get("knows", ""),
-                "- Uses today: %s" % aud.get("uses_today", ""),
-                "- Wants: %s" % aud.get("wants", ""),
-                "- Acts when: %s" % aud.get("acts_when", "")]
+        out += ["", "## Audience%s" % _origin_mark(aud, approved), "",
+                "- Who: %s" % _p(aud.get("who")),
+                "- Knows: %s" % _p(aud.get("knows")),
+                "- Uses today: %s" % _p(aud.get("uses_today")),
+                "- Wants: %s" % _p(aud.get("wants")),
+                "- Acts when: %s" % _p(aud.get("acts_when"))]
         out.append("- Insulted by:")
-        out += ["  - %s" % x for x in (aud.get("insulted_by") or ["(none)"])]
+        out += ["  - %s" % _p(x) for x in (aud.get("insulted_by") or ["(none)"])]
         out.append("- Not for:")
-        out += ["  - %s" % x for x in (aud.get("not_for") or ["(none)"])]
+        out += ["  - %s" % _p(x) for x in (aud.get("not_for") or ["(none)"])]
     if "insulted_by" in parts:
-        out += ["", "## What insults the audience (audience.insulted_by)", "", _md_list(aud.get("insulted_by"))]
+        out += ["", "## What insults the audience (audience.insulted_by)", "",
+                _md_list([_p(x) for x in aud.get("insulted_by") or []])]
     if "purpose" in parts:
-        out += ["", "## Goal", "", str(b.get("goal", "")), "", "## Call to action", "",
-                str(b.get("call_to_action", "")), "", "## Angle", "", str(b.get("angle", ""))]
+        out += ["", "## Goal", "", _p(b.get("goal")), "", "## Call to action", "",
+                _p(b.get("call_to_action")), "", "## Angle", "", _p(b.get("angle"))]
     if "call_to_action" in parts:
-        out += ["", "## Call to action", "", str(b.get("call_to_action", ""))]
+        out += ["", "## Call to action", "", _p(b.get("call_to_action"))]
     if "requirements" in parts:
         out += ["", "## Requirements", ""]
-        reqs = b.get("requirements") or []
-        out.append(_md_list("%s (%s) %s" % (r.get("id"), r.get("kind"), r.get("text")) for r in reqs
-                            if isinstance(r, dict)) if reqs else "- (none)")
+        reqs = [r for r in b.get("requirements") or [] if isinstance(r, dict)]
+        out.append(_md_list(["%s (%s) %s%s" % (_p(r.get("id")), _p(r.get("kind")), _p(r.get("text")),
+                                               _origin_mark(r, approved)) for r in reqs]))
+    if "stance" in parts:
+        stance = [o for o in b.get("stance") or [] if isinstance(o, dict)]
+        if stance:
+            out += ["", "## Stance (the author's opinions and claims)", ""]
+            for o in stance:
+                out.append("- %s %s" % (_p(o.get("id")), _p(o.get("claim"))))
+                out.append('  - the author said: "%s"%s' % (_p(o.get("quote")),
+                                                           " (%s)" % _p(o["ref"]) if o.get("ref") else ""))
     if "facts" in parts:
         out += ["", "## Facts", ""]
         facts = [f for f in b.get("facts") or [] if isinstance(f, dict)]
         if not facts:
             out.append("- (none)")
         for f in facts:
-            src = f.get("source") or {}
-            out.append("- %s %s" % (f.get("id"), f.get("claim")))
-            out.append("  - source: %s, %s" % (src.get("type"), src.get("ref")))
+            src = f.get("source") if isinstance(f.get("source"), dict) else {}
+            out.append("- %s %s%s" % (_p(f.get("id")), _p(f.get("claim")),
+                                      " (may be left out for length)" if f.get("weight") == "may" else ""))
+            out.append("  - source: %s, %s" % (_p(src.get("type")), _p(src.get("ref"))))
             if src.get("quote"):
-                out.append('  - quote: "%s"' % src.get("quote"))
+                out.append('  - quote: "%s"' % _p(src.get("quote")))
             out.append("  - verified: %s" % ("yes" if f.get("verified") is True else "NO"))
             if f.get("how"):
-                out.append("  - how: %s" % f["how"])
+                out.append("  - how: %s" % _p(f["how"]))
     if "assets" in parts:
         out += ["", "## Assets", ""]
         assets = [a for a in b.get("assets") or [] if isinstance(a, dict)]
         if not assets:
             out.append("- (none)")
         for a in assets:
-            out.append("- %s %s, %s" % (a.get("id"), a.get("kind"), a.get("status")))
+            out.append("- %s %s, %s" % (_p(a.get("id")), _p(a.get("kind")), _p(a.get("status"))))
             for k in ("purpose", "shows", "near", "capture", "path"):
                 if a.get(k):
-                    out.append("  - %s: %s" % (k, a[k]))
+                    out.append("  - %s: %s" % (k, _p(a[k])))
     if "outline" in parts:
         out += ["", "## Outline", ""]
-        secs = [s for s in b.get("outline") or [] if isinstance(s, dict)]
+        secs = [x for x in b.get("outline") or [] if isinstance(x, dict)]
         if not secs:
             out.append("- (none)")
-        for s in secs:
-            out.append("- %s %s" % (s.get("id"), s.get("heading")))
-            out.append("  - purpose: %s" % s.get("purpose"))
-            out.append("  - facts: %s" % (", ".join(s.get("facts") or []) or "(none)"))
-            out.append("  - assets: %s" % (", ".join(s.get("assets") or []) or "(none)"))
+        for x in secs:
+            out.append("- %s %s" % (_p(x.get("id")), _p(x.get("heading"))))
+            out.append("  - purpose: %s" % _p(x.get("purpose")))
+            out.append("  - facts: %s" % (", ".join(_p(i) for i in x.get("facts") or []) or "(none)"))
+            out.append("  - assets: %s" % (", ".join(_p(i) for i in x.get("assets") or []) or "(none)"))
     if "avoid" in parts:
-        out += ["", "## Avoid", "", _md_list(b.get("avoid") or [])]
+        out += ["", "## Avoid", "", _md_list([_p(x) for x in b.get("avoid") or []])]
     return "\n".join(out)
 
 
@@ -1021,7 +1138,7 @@ def _fwhere(n, f):
 def _brief_problem(eid, ids):
     if eid in ids:
         return None
-    return "is not a fact, requirement or asset id of the brief (the brief defines %s)" % (_ids(sorted(ids)) or
+    return "is not a fact, stance, requirement or asset id of the brief (the brief defines %s)" % (_ids(sorted(ids)) or
                                                                                           "none")
 
 
@@ -1093,7 +1210,7 @@ def _validate_findings(inst, art, ctx, P):
         else:
             if inst in EVIDENCE_REQUIRED and not ev:
                 P("%s evidence is empty; every %s finding cites at least one %s" % (
-                    w, inst, "fact, requirement or asset id of the brief" if inst == "facts"
+                    w, inst, "fact, stance, requirement or asset id of the brief" if inst == "facts"
                     else "rule, pair, flag or corpus line"))
                 ok = False
             for eid in ev:
@@ -1299,7 +1416,7 @@ def _validate_facts(art, ctx, P):
         return {}
     units = {u.n: u for u in ctx.draft.map_units()}
     all_units = {u.n: u for u in ctx.draft.doc.units}
-    facts = {f.get("id"): f for f in (ctx.brief or {}).get("facts") or [] if isinstance(f, dict)}
+    facts = support_sheet(ctx.brief)
     seen = set()
     for n, e in enumerate(m):
         w = "map[%d]" % n
@@ -1328,13 +1445,13 @@ def _validate_facts(art, ctx, P):
             P("%s class %r must be one of %s" % (w, cls, ", ".join(FACT_CLASSES)))
         fl = e.get("facts")
         if not isinstance(fl, list) or not all(isinstance(x, str) for x in fl):
-            P(w + " facts must be a list of fact ids")
+            P(w + " facts must be a list of fact or stance ids")
             fl = []
         for fid in fl:
             if fid not in facts:
-                P("%s names fact %s, which is not in the brief's fact sheet" % (w, fid))
+                P("%s names %s, which is neither a fact nor a stance item of the brief" % (w, fid))
         if cls == "supported" and not fl:
-            P(w + " is supported, so facts must name the fact ids that support it")
+            P(w + " is supported, so facts must name the fact or stance ids that support it")
         if cls == "connective" and not _nonempty(e.get("why")):
             P(w + " is connective, so why must say why the bridge cannot be joined to a neighbor")
         if cls in BAD_CLASS_CODE:
@@ -1413,13 +1530,22 @@ def _table_block(draft, n):
 
 def _image_target(piece, draft, n, target):
     target = urllib.parse.unquote((target or "").strip().strip("<>").strip())
+    if len(target) > MAX_PATH_CHARS:
+        return False, "the image on line %d names a target of %d characters, more than the %d a path may have" % (
+            n, len(target), MAX_PATH_CHARS)
     if not target:
         return False, "the image on line %d names no file" % n
     if re.match(r"[a-z][a-z0-9+.-]*:", target, re.I):
         return False, "the image on line %d points at %s, not at a file in the project" % (n, target)
     if target.startswith("~") or Path(target).is_absolute():
         return False, "the image on line %d points at %s, which must be relative to the draft" % (n, target)
-    rel = os.path.relpath((draft.path.parent / target).resolve(), Path(piece.root).resolve())
+    if "\x00" in target:
+        return False, "the image on line %d names a target holding a NUL character" % n
+    try:
+        rel = os.path.relpath((draft.path.parent / target).resolve(), Path(piece.root).resolve())
+    except (OSError, ValueError) as e:
+        return False, "the image on line %d points at %s, which cannot be resolved (%s)" % (
+            n, target, getattr(e, "strerror", None) or e)
     if rel == ".." or rel.startswith(".." + os.sep):
         return False, "the image on line %d points at %s, which leaves the project" % (n, target)
     ok, why = asset_file_ok(piece.root, rel)
@@ -1459,7 +1585,12 @@ def asset_status(piece, draft, asset):
         if "fence" in shapes and fence:
             ok, why = _fence_block(draft, n, fence.group(1))
         elif "image" in shapes and img:
-            ok, why = _image_target(piece, draft, n, img.group(1) if img.group(1) is not None else img.group(2))
+            # Every image on the line is checked, so a good first image cannot vouch for a broken second one.
+            ok, why = True, None
+            for m in IMAGE_RE.finditer(s):
+                ok, why = _image_target(piece, draft, n, m.group(1) if m.group(1) is not None else m.group(2))
+                if not ok:
+                    break
         elif shapes == "table" and s.startswith("|"):
             ok, why = _table_block(draft, n)
         elif shapes == "list" and item:
@@ -1611,13 +1742,13 @@ def _validate_external(art, ctx, P):
 
 
 # Control characters a string field may hold. A fix may span lines and hold a tab. An excerpt must
-# be a literal substring of the draft, so it may hold the line endings and tabs the draft holds.
-FIELD_ALLOW = {"fix": "\n\t", "excerpt": "\n\r\t"}
+# be a literal substring of the draft, so it may hold any character the draft itself holds.
+FIELD_ALLOW = {"fix": "\n\t"}
 
 
-def _control_problems(obj, P, where="", key=None):
+def _control_problems(obj, P, where="", key=None, draft_chars=""):
     if isinstance(obj, str):
-        bad = control_chars(obj, FIELD_ALLOW.get(key, ""))
+        bad = control_chars(obj, draft_chars if key == "excerpt" else FIELD_ALLOW.get(key, ""))
         if bad:
             P("%s holds a control character (%s). Readers write plain text and only fix may hold a newline "
               "or a tab" % (where or "the artifact", ", ".join(bad[:4])))
@@ -1626,10 +1757,10 @@ def _control_problems(obj, P, where="", key=None):
             if not isinstance(k, str) or control_chars(k):
                 P("%s has a key holding a control character" % (where or "the artifact"))
                 continue
-            _control_problems(v, P, "%s.%s" % (where, k) if where else k, k)
+            _control_problems(v, P, "%s.%s" % (where, k) if where else k, k, draft_chars)
     elif isinstance(obj, list):
         for n, v in enumerate(obj):
-            _control_problems(v, P, "%s[%d]" % (where, n), key)
+            _control_problems(v, P, "%s[%d]" % (where, n), key, draft_chars)
 
 
 def validate_artifact(inst, art, ctx):
@@ -1642,7 +1773,8 @@ def validate_artifact(inst, art, ctx):
         return P.items, {}
     if not _common(inst, art, ctx, P):
         return P.items, {}
-    _control_problems({k: v for k, v in art.items() if k != "pv"}, P)
+    draft_chars = "".join({ch for ch in ctx.draft.text if ord(ch) in UNPRINTABLE}) if ctx.draft.exists else ""
+    _control_problems({k: v for k, v in art.items() if k != "pv"}, P, draft_chars=draft_chars)
     if inst in ("facts", "requirements") and not ctx.brief:
         P("piece %s has no brief, so %s ids cannot be checked" % (ctx.piece.slug, inst))
         return P.items, {}
@@ -2262,7 +2394,7 @@ def evaluate(piece, store=None):
                 "zero open block findings across the readers", "every check candidate dispositioned",
                 "fact map covers every unit", "connective share within dials", "connective run within dials",
                 "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
-                "every requirement met", "every asset file exists", "every asset referenced in the draft",
+                "every must fact carried by the draft", "every requirement met", "every asset file exists", "every asset referenced in the draft",
                 "cold reader would act"):
             add(name, False, "no draft")
         if dials["external"].get("enabled"):
@@ -2338,7 +2470,8 @@ def evaluate(piece, store=None):
     fd = dials.get("facts", {})
     if facts is None:
         for name in ("fact map covers every unit", "connective share within dials", "connective run within dials",
-                     "zero unsupported, filler or fabricated units", "no unit uses an unverified fact"):
+                     "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
+                     "every must fact carried by the draft"):
             add(name, False, "no confirmed facts artifact")
     else:
         units = draft.map_units()
@@ -2374,16 +2507,28 @@ def evaluate(piece, store=None):
                     bad.append("unit %d %s" % (u.n, cls))
         add("zero unsupported, filler or fabricated units", not bad,
             (_ids(bad, 6) if bad else "none") + (", %d excused by waiver" % excused if excused else ""))
-        fsheet = {f.get("id"): f for f in (brief or {}).get("facts") or [] if isinstance(f, dict)}
-        uses = []
+        fsheet = support_sheet(brief)
+        stance_ids = {o.get("id") for o in (brief or {}).get("stance") or [] if isinstance(o, dict)}
+        uses, carried = [], set()
         for u in units:
-            for fid in (by_unit.get(u.n) or {}).get("facts") or []:
+            e = by_unit.get(u.n) or {}
+            for fid in e.get("facts") or []:
                 f = fsheet.get(fid)
                 if f is None:
                     uses.append("unit %d names %s, which the brief no longer holds" % (u.n, fid))
-                elif f.get("verified") is not True:
+                elif fid not in stance_ids and f.get("verified") is not True:
                     uses.append("unit %d uses unverified %s" % (u.n, fid))
+                if e.get("class") == "supported":
+                    carried.add(fid)
         add("no unit uses an unverified fact", not uses, _ids(uses, 4) if uses else "none")
+        sheet = [f for f in (brief or {}).get("facts") or [] if isinstance(f, dict) and isinstance(f.get("id"), str)]
+        must_out = [f["id"] for f in sheet if f.get("weight", "must") == "must" and f["id"] not in carried]
+        may_out = [f["id"] for f in sheet if f.get("weight") == "may" and f["id"] not in carried]
+        n_must = sum(1 for f in sheet if f.get("weight", "must") == "must")
+        add("every must fact carried by the draft", not must_out,
+            ("%s not carried by any supported unit" % _ids(must_out, 8) if must_out else
+             "%s carried" % _plural(n_must, "must fact")) +
+            (", may fact %s left out" % _ids(may_out, 8) if may_out else ""))
 
     req = arts.get("requirements")
     if req is None or brief is None:
@@ -2662,10 +2807,13 @@ def artifact_rules(inst, ctx):
         r.append("`status` is `ok` and `detail` may be empty. pv sets these itself when the reply cannot be used.")
     if inst == "facts":
         units = d.map_units()
-        r += ["Every finding cites at least one fact, requirement or asset id of the brief in `evidence`.",
+        r += ["Every finding cites at least one fact, stance, requirement or asset id of the brief in `evidence`.",
               "`map` holds exactly one entry for each unit of kind sentence, list-item, table-cell and caption "
               "(%s), with the `text_sha` copied from the unit list." % _plural(len(units), "unit"),
-              "`class` is one of five. A `supported` unit names its fact ids."]
+              "`class` is one of five. A `supported` unit names its fact ids (F) or stance ids (O), since an "
+              "opinion of the author's stance supports a unit the way a fact does.",
+              "A fact of weight `may` can be left out of the draft for length. Raise no finding for its absence. "
+              "Every fact of weight `must` is carried by at least one `supported` unit, or the gate fails."]
         r += ["`%s` means %s." % (c, d) for c, d in FACT_CLASS_DEFS]
         r += ["A unit classed `unsupported`, `filler` or `fabricated-experience` has a `block` finding with code "
               "`FACT-UNSUPPORTED`, `FACT-FILLER` or `FACT-FABRICATED` on its line.",
@@ -2713,10 +2861,51 @@ def _piece_arg(args):
 
 def cmd_piece_new(args):
     p = new_piece(args.slug, args.draft)
-    _out("created piece %s at %s" % (p.slug, p.dir))
-    _out("draft %s" % p.draft_rel)
+    _out("created piece %s at %s" % (p.slug, printable(p.dir)))
+    _out("draft %s" % printable(p.draft_rel))
     _out("brief %s (write it in the brief format, then run pv brief validate --piece %s)"
-         % (p.brief_file, p.slug))
+         % (printable(p.brief_file), p.slug))
+    return 0
+
+
+def length_report(piece):
+    """The gate's word count for the draft of a piece, the brief's range and the margin, with one line for it."""
+    draft = Draft(piece.draft_path)
+    try:
+        brief = piece.brief()
+    except PvError:
+        brief = None
+    rng = _word_range(brief)
+    rep = {"piece": piece.slug, "draft": piece.draft_rel, "words": None, "min": rng[0] if rng else None,
+           "max": rng[1] if rng else None, "within": None, "counts": WORD_COUNT_NOTE}
+    if not draft.exists:
+        rep["line"] = "piece length unknown, the draft %s is missing" % printable(piece.draft_rel)
+        return rep
+    words = draft.doc.word_count()
+    rep["words"] = words
+    head = "piece length %s as the gate counts them" % _plural(words, "word")
+    if rng is None:
+        rep["line"] = head + ", the brief sets no length"
+        return rep
+    lo, hi = rng
+    rep["within"] = lo <= words <= hi
+    if words > hi:
+        margin = "%s over the maximum" % _plural(words - hi, "word")
+    elif words < lo:
+        margin = "%s short of the minimum" % _plural(lo - words, "word")
+    else:
+        margin = "%s of room under the maximum and %d above the minimum" % (_plural(hi - words, "word"), words - lo)
+    rep["line"] = "%s, the brief asks %d to %d, so %s" % (head, lo, hi, margin)
+    return rep
+
+
+def cmd_piece_length(args):
+    rep = length_report(get_piece(args.piece))
+    if args.json:
+        _out(safe_json(rep))
+        return 0
+    _out(rep["line"])
+    _out("pv counts %s" % WORD_COUNT_NOTE)
     return 0
 
 
@@ -2770,8 +2959,8 @@ def cmd_brief_validate(args):
     p = _piece_arg(args)
     brief = p.brief()
     if brief is None:
-        _out("error: no brief at %s" % p.brief_file)
-        _out("%s: invalid (1 error, 0 warnings)" % p.brief_file)
+        _out("error: no brief at %s" % printable(p.brief_file))
+        _out("%s: invalid (1 error, 0 warnings)" % printable(p.brief_file))
         return 1
     store = resolve_store()
     errors, warnings = validate_brief(brief, p.root, store)
@@ -2779,9 +2968,9 @@ def cmd_brief_validate(args):
     if not errors:
         cleared = clear_stale_approval(p, brief)
     for e in errors:
-        _out("error: " + e)
+        _out("error: " + printable(e))
     for w in warnings:
-        _out("warning: " + w)
+        _out("warning: " + printable(w))
     state, ap = approval_state(p.brief(), p)
     if cleared:
         _out("approval cleared, the brief changed after it was approved; the author approves it again")
@@ -2793,7 +2982,7 @@ def cmd_brief_validate(args):
         _out("approval: does not count, pv brief approve did not record it")
     else:
         _out("approval: none")
-    _out("%s: %s (%s, %s)" % (p.brief_file, "invalid" if errors else "valid", _plural(len(errors), "error"),
+    _out("%s: %s (%s, %s)" % (printable(p.brief_file), "invalid" if errors else "valid", _plural(len(errors), "error"),
                               _plural(len(warnings), "warning")))
     return 1 if errors else 0
 
@@ -2811,6 +3000,14 @@ def cmd_brief_approve(args):
     _out('AUTHOR DECISION approve the brief of piece %s, "%s", sha %s' % (p.slug, printable(title, 80),
                                                                           ap["brief_sha"][:12]))
     _out('approved the brief with the words "%s"' % printable(ap["quote"], QUOTE_LIMIT))
+    own, derived = origin_counts(p.brief())
+    if derived == 1:
+        tail = "1 derived item, which is now the author's"
+    elif derived:
+        tail = "%d derived items, which are now the author's" % derived
+    else:
+        tail = "0 derived items"
+    _out("the author approves %s in their own words and %s" % (_plural(own, "item"), tail))
     _out("any later change to the brief clears this approval")
     return 0
 
@@ -2994,12 +3191,17 @@ def register_cli(sub):
     a = ps.add_parser("path", help="print the absolute piece directory")
     a.add_argument("slug")
     a.set_defaults(func=cmd_piece_path)
+    a = ps.add_parser("length", help="the draft's word count as the gate counts it, against the brief")
+    a.add_argument("--piece", required=True, metavar="SLUG")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_piece_length)
 
     p = sub.add_parser("brief", help="the brief of a piece")
     bs = p.add_subparsers(dest="brief_cmd", metavar="<subcommand>")
     bs.required = True
     for name, fn, hlp in (("validate", cmd_brief_validate, "validate brief.json"),
                           ("render", cmd_brief_render, "print the brief as markdown"),
+                          ("show", cmd_brief_render, "print the brief as markdown (the same as render)"),
                           ("approve", cmd_brief_approve, "record the author's approval"),
                           ("path", cmd_brief_path, "print the absolute brief.json path")):
         a = bs.add_parser(name, help=hlp)

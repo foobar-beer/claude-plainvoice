@@ -19,7 +19,7 @@ FIRST_PERSON = re.compile(r"(?<![\w'-])(?:I|I'm|I've|I'd|I'll|my|My|me|Me|we|We|
 # Order and labels for printing.
 FIELDS = [
     ("n_sentences", "sentences"),
-    ("n_words", "words"),
+    ("n_words", "words in sentences"),
     ("len_p10", "length p10"),
     ("len_p25", "length p25"),
     ("len_p50", "length p50"),

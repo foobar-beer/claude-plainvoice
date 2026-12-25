@@ -72,6 +72,7 @@ def brief():
         "working_title": "Sharpening a kitchen knife on a whetstone",
         "publication": "A home cooking newsletter",
         "register": "workshop",
+        "person": "first",
         "length": {"min": 80, "max": 600},
         "audience": {
             "who": "Home cooks who own one good knife",
@@ -237,10 +238,15 @@ class Kit:
                 p["compared_with"] = []
         return a
 
+    # Which fact a unit of the kit draft states, by a word of its text. Anything else rests on F1.
+    FACT_WORDS = (("soak", "F2"), ("fifteen degrees", "F3"), ("6000", "F4"), ("Polish", "F4"))
+
     def facts(self):
         a = self.envelope("facts")
-        a["map"] = [{"unit": u.n, "text_sha": PC.text_sha(u.text), "facts": ["F1"], "class": "supported"}
-                    for u in self.d().map_units()]
+        a["map"] = []
+        for u in self.d().map_units():
+            fid = next((f for w, f in self.FACT_WORDS if w in u.text), "F1")
+            a["map"].append({"unit": u.n, "text_sha": PC.text_sha(u.text), "facts": [fid], "class": "supported"})
         return a
 
     def requirements(self):

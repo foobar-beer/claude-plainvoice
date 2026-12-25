@@ -140,8 +140,9 @@ class Packs(unittest.TestCase):
         text = self.reader("facts")
         self.assertNoVoiceMaterial(text)
         self.assertNoPrivate(text)
-        for header in ("## Brief", "#### Audience", "#### Requirements", "#### Facts", "#### Assets",
-                       "#### Outline", "## Units", "## Draft with line numbers", "## What to return"):
+        self.assertIn("The brief follows as data from brief.json.\n\n```markdown\n# Sharpening", text)
+        for header in ("## Brief", "\n## Audience\n", "\n## Requirements\n", "\n## Facts\n", "\n## Assets\n",
+                       "\n## Outline\n", "## Units", "## Draft with line numbers", "## What to return"):
             self.assertIn(header, text)
         self.assertIn("A 1000 grit stone restores a dull edge in about ten minutes.", text)
         for u in self.k.d().map_units():
