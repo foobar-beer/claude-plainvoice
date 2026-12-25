@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import urllib.parse
 from pathlib import Path
 
 from . import check as C
@@ -100,6 +101,51 @@ def is_protected_path(path):
             if rest and rest[-1] == "waivers.json":
                 return True
     return False
+
+
+# Characters that must never reach a terminal from author, reader or external text: C0 controls,
+# DEL, C1 controls (ESC opens a terminal escape), the Unicode line and paragraph separators and the
+# bidi controls that reorder what the reader sees.
+UNPRINTABLE = frozenset(list(range(0x00, 0x20)) + [0x7F] + list(range(0x80, 0xA0)) +
+                        [0x2028, 0x2029, 0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) +
+                        list(range(0x2066, 0x206A)))
+QUOTE_LIMIT, MODEL_LIMIT, DETAIL_LIMIT, MAX_QUOTE_CHARS = 240, 80, 200, 500
+
+
+def printable(text, limit=None):
+    """Text safe to print on one line of a terminal.
+
+    Every control character, line or paragraph separator and bidi control
+    becomes a space, runs of whitespace collapse to one and the result is cut
+    at limit characters with " ..." when it is longer. JSON output keeps the
+    stored value instead, since JSON escapes it.
+    """
+    if text is None:
+        return ""
+    t = "".join(" " if ord(ch) in UNPRINTABLE else ch for ch in str(text))
+    t = " ".join(t.split())
+    if limit and len(t) > limit:
+        t = t[:max(1, limit - 4)].rstrip() + " ..."
+    return t
+
+
+def control_chars(text, allow=""):
+    """The unprintable characters in text other than those in allow, as U+XXXX names."""
+    return sorted({"U+%04X" % ord(ch) for ch in text if ord(ch) in UNPRINTABLE and ch not in allow})
+
+
+def check_quote(quote, what):
+    """Refuse an author quote that is too short, too long or holds a control character."""
+    bad = control_chars(quote or "")
+    if bad:
+        raise PvError("--quote holds a control character (%s); give the author's words on one line"
+                      % ", ".join(bad[:4]))
+    if len(quote or "") > MAX_QUOTE_CHARS:
+        raise PvError("--quote is %d characters long; keep the author's words under %d"
+                      % (len(quote), MAX_QUOTE_CHARS))
+    if quote_words(quote) < MIN_QUOTE_WORDS:
+        raise PvError("--quote must hold at least %d different words of the author's own, each of two letters or "
+                      "more, for the %s" % (MIN_QUOTE_WORDS, what))
 
 
 def quote_words(quote):
@@ -742,9 +788,7 @@ def clear_stale_approval(piece, brief):
 
 def approve_brief(piece, quote, store=None):
     brief = load_valid_brief(piece, store)
-    if quote_words(quote) < MIN_QUOTE_WORDS:
-        raise PvError("--quote must hold at least %d different words of the author's own, each of two letters or "
-                      "more, for the approval" % MIN_QUOTE_WORDS)
+    check_quote(quote, "approval")
     errors, _ = validate_brief(brief, piece.root, store)
     if errors:
         raise PvError("the brief has %s; fix them before approval:\n  %s"
@@ -1318,8 +1362,8 @@ def asset_reference(draft, asset):
     hits = [m.start()] if m else []
     path = (asset.get("path") or "").strip()
     if path:
-        for m2 in re.finditer(r"\]\(\s*<?([^)\s>]+)", draft.text):
-            target = m2.group(1)
+        for m2 in re.finditer(r"\]\(\s*(?:<([^>\n]*)>|([^)\s]+))", draft.text):
+            target = urllib.parse.unquote((m2.group(1) if m2.group(1) is not None else m2.group(2)).strip())
             if target == path or Path(target).name == Path(path).name and target.endswith(path.lstrip("./")):
                 hits.append(m2.start())
     return draft.line_of(min(hits)) if hits else None
@@ -1334,7 +1378,9 @@ IN_DRAFT_KINDS = {
 }
 FENCE_RE = re.compile(r"(`{3,}|~{3,})")
 LIST_RE = re.compile(r"(?:[-*+]|\d+[.)])(?:\s+(.*))?$")
-IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]*)>?(?:\s+\"[^\"]*\")?\s*\)")
+# An image, or a linked image [![alt](target)](url), whose inner target is what the draft shows. A target
+# in angle brackets may hold spaces.
+IMAGE_RE = re.compile(r"\[?!\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\s]*))(?:\s+\"[^\"]*\")?\s*\)")
 TABLE_SEP_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
 
 
@@ -1352,19 +1398,21 @@ def _fence_block(draft, n, marker):
 
 
 def _table_block(draft, n):
-    rows = 0
+    rows = []
     for m in range(n, draft.n_lines + 1):
         s = draft.lines[m - 1].strip()
         if not s.startswith("|"):
             break
         if not TABLE_SEP_RE.fullmatch(s):
-            rows += 1
-    if rows < 2:
-        return False, "the table at line %d needs a header row and at least one data row" % n
+            rows.append([c.strip() for c in s.strip("|").split("|")])
+    if len(rows) < 2 or not any(any(c for c in row) for row in rows[1:]):
+        return False, "the table at line %d needs a header row and at least one data row with a cell that is not " \
+                      "empty" % n
     return True, None
 
 
 def _image_target(piece, draft, n, target):
+    target = urllib.parse.unquote((target or "").strip().strip("<>").strip())
     if not target:
         return False, "the image on line %d names no file" % n
     if re.match(r"[a-z][a-z0-9+.-]*:", target, re.I):
@@ -1386,7 +1434,9 @@ def asset_status(piece, draft, asset):
     A file counts only when its path is relative, stays inside the project and
     names a regular file with content. A block in the draft counts only when it
     holds something: a fence with a line in it, a table with a header and a data
-    row, a list with an item, or an image whose file passes the same file rule.
+    row with a cell that is not empty, a list item holding a letter or digit, or
+    an image (a linked image by its inner image, its target URL-decoded) whose
+    file passes the same file rule.
     """
     path = (asset.get("path") or "").strip()
     if path:
@@ -1409,12 +1459,12 @@ def asset_status(piece, draft, asset):
         if "fence" in shapes and fence:
             ok, why = _fence_block(draft, n, fence.group(1))
         elif "image" in shapes and img:
-            ok, why = _image_target(piece, draft, n, img.group(1))
+            ok, why = _image_target(piece, draft, n, img.group(1) if img.group(1) is not None else img.group(2))
         elif shapes == "table" and s.startswith("|"):
             ok, why = _table_block(draft, n)
         elif shapes == "list" and item:
-            ok, why = (True, None) if (item.group(1) or "").strip() else (
-                False, "the list item on line %d is empty" % n)
+            ok, why = (True, None) if any(ch.isalnum() for ch in (item.group(1) or "")) else (
+                False, "the list item on line %d holds no letter or digit" % n)
         else:
             return False, "line %d after the reference is not %s" % (n, what)
         return (True, "in the draft at line %d" % n) if ok else (False, why)
@@ -1560,6 +1610,28 @@ def _validate_external(art, ctx, P):
     return _validate_voice("external", art, ctx, P)
 
 
+# Control characters a string field may hold. A fix may span lines and hold a tab. An excerpt must
+# be a literal substring of the draft, so it may hold the line endings and tabs the draft holds.
+FIELD_ALLOW = {"fix": "\n\t", "excerpt": "\n\r\t"}
+
+
+def _control_problems(obj, P, where="", key=None):
+    if isinstance(obj, str):
+        bad = control_chars(obj, FIELD_ALLOW.get(key, ""))
+        if bad:
+            P("%s holds a control character (%s). Readers write plain text and only fix may hold a newline "
+              "or a tab" % (where or "the artifact", ", ".join(bad[:4])))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str) or control_chars(k):
+                P("%s has a key holding a control character" % (where or "the artifact"))
+                continue
+            _control_problems(v, P, "%s.%s" % (where, k) if where else k, k)
+    elif isinstance(obj, list):
+        for n, v in enumerate(obj):
+            _control_problems(v, P, "%s[%d]" % (where, n), key)
+
+
 def validate_artifact(inst, art, ctx):
     """Return (problems, computed). An empty problem list means the artifact may be stored."""
     P = Problems()
@@ -1570,6 +1642,7 @@ def validate_artifact(inst, art, ctx):
         return P.items, {}
     if not _common(inst, art, ctx, P):
         return P.items, {}
+    _control_problems({k: v for k, v in art.items() if k != "pv"}, P)
     if inst in ("facts", "requirements") and not ctx.brief:
         P("piece %s has no brief, so %s ids cannot be checked" % (ctx.piece.slug, inst))
         return P.items, {}
@@ -1591,9 +1664,9 @@ class Rejected(Exception):
         super().__init__(self.render())
 
     def render(self):
-        lines = ["rejected %s artifact %s, nothing was stored. %s:" % (self.inst, self.source,
+        lines = ["rejected %s artifact %s, nothing was stored. %s:" % (self.inst, printable(self.source, 200),
                                                                       _plural(len(self.problems), "problem"))]
-        lines += ["  - %s" % p for p in self.problems]
+        lines += ["  - %s" % printable(p, 400) for p in self.problems]
         lines.append("Fix every problem above and ingest again.")
         return "\n".join(lines)
 
@@ -1647,7 +1720,9 @@ def voice_fingerprint(store):
         if isinstance(dials.get(sec), dict):
             dials[sec].pop(key, None)
     return {"voice": text_sha(_canon([v.get("name"), v.get("created")])),
-            "rules": text_sha(_canon(store.rules())), "dials": text_sha(_canon(dials)),
+            "rules": text_sha(_canon(sorted(store.rules(), key=lambda r: str(r.get("id")) if isinstance(r, dict)
+                                            else ""))),
+            "dials": text_sha(_canon(dials)),
             "profile": text_sha(_canon({k: v.get(k) for k in PROFILE_FIELDS}))}
 
 
@@ -1843,7 +1918,8 @@ def load_waivers(piece, sha):
 
 # Fields of a finding that say nothing about what was judged. Everything else is in the waiver key.
 VOLATILE_FINDING_FIELDS = ("status",)
-CHECK_KEY_FIELDS = ("code", "severity", "line", "excerpt", "message", "rule_id")
+# start is the character offset of the excerpt, so identical findings on one line are separate waivers.
+CHECK_KEY_FIELDS = ("code", "severity", "line", "start", "excerpt", "message", "rule_id")
 
 
 def finding_sha(inst, f, art=None):
@@ -1905,9 +1981,7 @@ def collect_findings(piece, draft, store=None, ctx=None):
 
 
 def waive(finding_id, quote, draft_path=None):
-    if quote_words(quote) < MIN_QUOTE_WORDS:
-        raise PvError("--quote must hold at least %d different words of the author's own, each of two letters or "
-                      "more, for the waiver" % MIN_QUOTE_WORDS)
+    check_quote(quote, "waiver")
     if ":" not in finding_id:
         raise PvError("finding ids look like voice:v001 or facts:fx002, as pv findings prints them")
     inst, local = finding_id.split(":", 1)
@@ -1974,7 +2048,9 @@ class Cond:
         self.name, self.ok, self.detail = name, bool(ok), detail
 
     def line(self):
-        return "%s  %s%s" % ("PASS" if self.ok else "FAIL", self.name, " (%s)" % self.detail if self.detail else "")
+        """One line, whatever a detail holds. Fields are capped where they enter the detail."""
+        detail = printable(self.detail)
+        return "%s  %s%s" % ("PASS" if self.ok else "FAIL", self.name, " (%s)" % detail if detail else "")
 
 
 def _excused(rows, inst, code, pred):
@@ -2094,13 +2170,14 @@ class GateResult:
         out = ["Author waivers (%d)%s" % (len(self.waivers), ":" if self.waivers else ", none")]
         for w in self.waivers:
             out.append('  %s %s %s line %s "%s", waived with the words "%s"' % (
-                w["id"], w.get("severity") or "-", w.get("code") or "-", w.get("line") or "-",
-                _short(w.get("excerpt") or "", 80), w.get("quote")))
+                printable(w["id"], 40), printable(w.get("severity") or "-", 20), printable(w.get("code") or "-", 40),
+                printable(w.get("line") or "-", 12), printable(w.get("excerpt") or "", 80),
+                printable(w.get("quote"), QUOTE_LIMIT)))
         return out
 
     def lines(self):
-        return ([c.line() for c in self.conds] + ["INFO  %s" % x for x in self.info] + self.waiver_lines()
-                + [self.final_line()])
+        return ([c.line() for c in self.conds] + ["INFO  %s" % printable(x) for x in self.info]
+                + self.waiver_lines() + [self.final_line()])
 
     def to_json(self):
         return {"schema": SCHEMA_GATE, "result": "fail" if self.failed else "pass", "failed": self.failed,
@@ -2359,9 +2436,10 @@ def evaluate(piece, store=None):
                 add("external reader ok", True, "ok, %s; %s" % (how, ext_trust[1]))
             elif ext_w is not None:
                 add("external reader ok", True, '%s, waived by the author with the words "%s"; %s' % (
-                    st, ext_w.get("quote"), how))
+                    st, printable(ext_w.get("quote"), QUOTE_LIMIT), how))
             else:
-                add("external reader ok", False, '%s, "%s"; %s' % (st, _short(ext.get("detail"), 100), how))
+                add("external reader ok", False, '%s, "%s"; %s' % (st, printable(ext.get("detail"), DETAIL_LIMIT),
+                                                                    how))
     else:
         old = raw_arts.get("external")
         add("external reader ok", True, "not required, external.enabled is false" if old is None else
@@ -2409,22 +2487,17 @@ def ran_line(ext):
     argv = pv.get("argv")
     if argv:
         pf = pv.get("prompt_file")
-        shown = " ".join(shlex.quote(a) if a != pf else "<prompt file>" for a in argv)
+        shown = " ".join(shlex.quote(printable(a, 200)) if a != pf else "<prompt file>" for a in argv)
     else:
-        shown = "nothing, %s" % ("command %s" % " ".join(pv.get("command") or []) if pv.get("command") else
-                                 "no command")
+        cmd = pv.get("command") or []
+        shown = "nothing, %s" % ("command %s" % " ".join(printable(a, 200) for a in cmd) if cmd else "no command")
     model, asked = pv.get("model"), pv.get("model_requested")
-    told = model if model else "not stated"
+    told = printable(model, MODEL_LIMIT) if model else "not stated"
     if asked and asked != model:
-        told += " (the command asked for %s)" % asked
-    return "ran: %s, model %s" % (shown, told)
-
-
-def gate_lines(conds):
-    """Condition lines and the final line, for callers that hold only the conditions."""
-    res = GateResult()
-    res.conds = list(conds)
-    return [c.line() for c in conds] + [res.final_line()], res.failed
+        told += " (the command asked for %s)" % printable(asked, MODEL_LIMIT)
+    binary = pv.get("binary")
+    return "ran: %s, binary %s, model %s" % (printable(shown, 400), printable(binary, 200) if binary else "none",
+                                            told)
 
 
 def gate_summary(piece, store=None):
@@ -2437,7 +2510,7 @@ def gate_summary(piece, store=None):
 
 
 def gate_state(piece, store=None):
-    """pass, fail or no audit, for pv piece list."""
+    """pass, fail or no audit. The session context hook prints it for every piece."""
     return gate_summary(piece, store)[0]
 
 
@@ -2621,8 +2694,17 @@ def artifact_rules(inst, ctx):
 # CLI -----------------------------------------------------------------------
 
 def _out(text=""):
+    """Write text and a newline. Fields are made printable where they are inserted; this is the backstop
+    that keeps any control character but the newline pv put there from reaching the terminal."""
     import sys
-    sys.stdout.write(text + "\n")
+    sys.stdout.write("".join(ch if ch == "\n" or ord(ch) not in UNPRINTABLE else " " for ch in text) + "\n")
+
+
+def safe_json(obj):
+    """JSON with every stored value exact and every unprintable character escaped, so the text stays one
+    terminal-safe document. json.dumps escapes C0 controls itself, but not C1, separators or bidi controls."""
+    text = json.dumps(obj, indent=2, ensure_ascii=False)
+    return "".join("\\u%04x" % ord(ch) if ord(ch) in UNPRINTABLE and ch != "\n" else ch for ch in text)
 
 
 def _piece_arg(args):
@@ -2650,7 +2732,7 @@ def cmd_piece_list(args):
             rows.append({"slug": p.slug, "draft": None, "gate": "fail", "waivers": 0, "dir": str(p.dir),
                          "error": str(e)})
     if args.json:
-        _out(json.dumps(rows, indent=2, ensure_ascii=False))
+        _out(safe_json(rows))
         return 0
     if not rows:
         _out("no pieces in %s" % pieces_root())
@@ -2658,7 +2740,7 @@ def cmd_piece_list(args):
     w1 = max(len(r["slug"]) for r in rows)
     w2 = max(len(r["draft"] or "-") for r in rows)
     for r in rows:
-        _out("%-*s  %-*s  %s%s" % (w1, r["slug"], w2, r["draft"] or "-", r["gate"],
+        _out("%-*s  %-*s  %s%s" % (w1, r["slug"], w2, printable(r["draft"], 200) or "-", r["gate"],
                                  ", %s" % _plural(r["waivers"], "author waiver") if r["waivers"] else ""))
     return 0
 
@@ -2668,9 +2750,9 @@ def cmd_piece_find(args):
     if p is None:
         raise PvError("no piece owns %s" % args.path)
     if args.json:
-        _out(json.dumps({"slug": p.slug, "draft": p.draft_rel, "dir": str(p.dir)}, indent=2))
+        _out(safe_json({"slug": p.slug, "draft": p.draft_rel, "dir": str(p.dir)}))
     else:
-        _out("%s %s" % (p.slug, p.draft_rel))
+        _out("%s %s" % (p.slug, printable(p.draft_rel, 200)))
     return 0
 
 
@@ -2704,7 +2786,7 @@ def cmd_brief_validate(args):
     if cleared:
         _out("approval cleared, the brief changed after it was approved; the author approves it again")
     elif state == "approved":
-        _out('approval: approved %s, "%s"' % (ap.get("at"), ap.get("quote")))
+        _out('approval: approved %s, "%s"' % (printable(ap.get("at"), 40), printable(ap.get("quote"), QUOTE_LIMIT)))
     elif state == "stale":
         _out("approval: does not count, the brief changed after it was approved")
     elif state == "unrecorded":
@@ -2726,9 +2808,9 @@ def cmd_brief_approve(args):
     p = _piece_arg(args)
     ap = approve_brief(p, args.quote, resolve_store())
     title = (p.brief() or {}).get("working_title")
-    _out('AUTHOR DECISION approve the brief of piece %s, "%s", sha %s' % (p.slug, _short(title, 80),
+    _out('AUTHOR DECISION approve the brief of piece %s, "%s", sha %s' % (p.slug, printable(title, 80),
                                                                           ap["brief_sha"][:12]))
-    _out('approved the brief with the words "%s"' % ap["quote"])
+    _out('approved the brief with the words "%s"' % printable(ap["quote"], QUOTE_LIMIT))
     _out("any later change to the brief clears this approval")
     return 0
 
@@ -2754,16 +2836,16 @@ def cmd_audit_ingest(args):
 
 
 STATUS_WORDS = (
-    ("changed after pv ingested it", "tampered: the file changed after pv stored it"),
-    ("read against brief sha", "stale: read against an older brief"),
-    ("changed since it was read", "stale: read against an older voice"),
-    ("another voice", "stale: read against another voice"),
-    ("no plainvoice 2 voice resolves", "unconfirmed: no voice resolves"),
-    ("external.command changed", "stale: read by another external command"),
-    ("corpus file", "stale: read against an older corpus"),
-    ("no longer passes ingest", "invalid: no longer passes ingest"),
-    ("log does not show", "untrusted: not stored by pv external run"),
-    ("records no", "untrusted: no pv record of what it was read against"),
+    ("changed after pv ingested it", "tampered, the file changed after pv stored it"),
+    ("read against brief sha", "stale, read against an older brief"),
+    ("changed since it was read", "stale, read against an older voice"),
+    ("another voice", "stale, read against another voice"),
+    ("no plainvoice 2 voice resolves", "unconfirmed, no voice resolves"),
+    ("external.command changed", "stale, read by another external command"),
+    ("corpus file", "stale, read against an older corpus"),
+    ("no longer passes ingest", "invalid, no longer passes ingest"),
+    ("log does not show", "untrusted, not stored by pv external run"),
+    ("records no", "untrusted, no pv record of what it was read against"),
 )
 
 
@@ -2771,14 +2853,20 @@ def trust_word(detail):
     for needle, word in STATUS_WORDS:
         if needle in detail:
             return word
-    return "rejected: %s" % detail
+    return "rejected, %s" % printable(detail, DETAIL_LIMIT)
+
+
+def _counts(rows, inst, sev):
+    mine = [r for r in rows if r["instrument"] == inst and r["severity"] == sev]
+    return "%s %d open, %d waived" % (sev, sum(1 for r in mine if r["status"] == "open"),
+                                      sum(1 for r in mine if r["status"] == "waived"))
 
 
 def cmd_audit_status(args):
     p = piece_for_draft(args.draft)
     d = Draft(p.draft_path)
     if not d.exists:
-        _out("draft %s is missing" % p.draft_rel)
+        _out("draft %s is missing" % printable(p.draft_rel, 200))
         for inst in INSTRUMENTS:
             _out("%-13s missing  block -  warn -" % inst)
         return 0
@@ -2791,42 +2879,47 @@ def cmd_audit_status(args):
         pass
     target = _brief_target(brief, p) if isinstance(brief, dict) else None
     tampered, entries, fp = tampered_artifacts(p, d.sha), recorded_entries(p), voice_fingerprint(store)
-    _out("piece %s, draft %s, sha %s" % (p.slug, p.draft_rel, d.sha[:12]))
+    _out("piece %s, draft %s, sha %s" % (p.slug, printable(p.draft_rel, 200), d.sha[:12]))
     for inst in INSTRUMENTS:
-        mine = [r for r in rows if r["instrument"] == inst and r["status"] == "open"]
-        nb = sum(1 for r in mine if r["severity"] == "block")
-        nw = sum(1 for r in mine if r["severity"] == "warn")
+        counts = "%s  %s" % (_counts(rows, inst, "block"), _counts(rows, inst, "warn"))
         if inst == "check":
             tail = "" if inst in arts else "  (not ingested; counts from a fresh pv check)"
-            _out("%-13s %-7s  block %d  warn %d%s" % (inst, "present" if inst in arts else "missing", nb, nw, tail))
+            _out("%-13s %-7s  %s%s" % (inst, "present" if inst in arts else "missing", counts, tail))
             continue
         if inst not in arts and inst not in tampered:
             _out("%-13s missing  block -  warn -" % inst)
             continue
         ok, detail, _ = _trust(inst, arts.get(inst), ctx, p, tampered, entries, fp, target)
         word = "present" if ok else trust_word(detail)
-        tail = "  status %s" % arts[inst].get("status") if inst == "external" and inst in arts else ""
-        _out("%-13s %-7s  block %d  warn %d%s" % (inst, word, nb, nw, tail))
+        if ok and inst == "external" and arts[inst].get("status") != "ok":
+            word = printable(arts[inst].get("status"), 40)
+            if waiver_for(waivers, "external", None, arts[inst]):
+                word += ", waived by the author"
+        _out("%-13s %-7s  %s" % (inst, word, counts))
     res = evaluate(p, store)
     _out("author waivers %d" % len(res.waivers))
     return 0
 
 
 def render_findings(rows):
+    """Text lines for pv findings. Every field a reader or the author wrote passes through printable."""
     lines = []
     for r in rows:
-        state = "open" if r["status"] == "open" else 'waived ("%s")' % r["waiver"].get("quote")
+        state = "open" if r["status"] == "open" else 'waived ("%s")' % printable(r["waiver"].get("quote"),
+                                                                                  QUOTE_LIMIT)
         ex, more = C.display_excerpt(r["excerpt"] or "")
-        lines.append('%s %s %s L%d %s "%s"%s - %s' % (r["id"], r["severity"], state, r["line"], r["code"], ex,
-                                                      "..." if more else "", r["message"]))
+        lines.append('%s %s %s L%s %s "%s"%s - %s' % (
+            printable(r["id"], 40), printable(r["severity"], 20), state, printable(r["line"], 12),
+            printable(r["code"], 40), printable(ex, 120), "..." if more else "",
+            printable(r["message"], DETAIL_LIMIT)))
         if r.get("repair") == "delete":
             lines.append("    fix: delete the sentence")
         elif r.get("fix"):
-            lines.append("    fix (replace with): %s" % r["fix"])
+            lines.append("    fix (replace with): %s" % printable(r["fix"], 1000))
         elif r.get("fix_hint"):
-            lines.append("    hint: %s" % r["fix_hint"])
+            lines.append("    hint: %s" % printable(r["fix_hint"], DETAIL_LIMIT))
         if r.get("evidence"):
-            lines.append("    evidence: %s" % ", ".join(r["evidence"]))
+            lines.append("    evidence: %s" % printable(", ".join(str(e) for e in r["evidence"]), 400))
     return lines
 
 
@@ -2839,8 +2932,8 @@ def cmd_findings(args):
     shown = [r for r in rows if r["status"] == "open"] if args.open else rows
     missing = [i for i in READERS if i not in arts]
     if args.json:
-        _out(json.dumps({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
-                         "missing": missing, "findings": shown}, indent=2, ensure_ascii=False))
+        _out(safe_json({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
+                         "missing": missing, "findings": shown}))
         return 0
     for line in render_findings(shown):
         _out(line)
@@ -2856,15 +2949,16 @@ def cmd_findings(args):
 
 def waiver_summary(w):
     if w["id"] == "status":
-        return "the external reader status %s" % w.get("external_status")
-    return '%s %s %s on line %s, "%s"' % (w["finding"], w.get("severity"), w.get("code"), w.get("line"),
-                                         _short(w.get("excerpt"), 80))
+        return "the external reader status %s" % printable(w.get("external_status"), 40)
+    return '%s %s %s on line %s, "%s"' % (printable(w["finding"], 40), printable(w.get("severity"), 20),
+                                         printable(w.get("code"), 40), printable(w.get("line"), 12),
+                                         printable(w.get("excerpt"), 80))
 
 
 def cmd_waive(args):
     p, w = waive(args.finding, args.quote, args.draft)
     _out("AUTHOR DECISION waive %s in piece %s" % (waiver_summary(w), p.slug))
-    _out('waived %s with the author\'s words "%s"' % (w["finding"], w["quote"]))
+    _out('waived %s with the author\'s words "%s"' % (printable(w["finding"], 40), printable(w["quote"], QUOTE_LIMIT)))
     return 0
 
 
@@ -2872,7 +2966,7 @@ def cmd_gate(args):
     p = piece_for_draft(args.draft)
     res = evaluate(p)
     if args.json:
-        _out(json.dumps(res.to_json(), indent=2, ensure_ascii=False))
+        _out(safe_json(res.to_json()))
     else:
         for line in res.lines():
             _out(line)

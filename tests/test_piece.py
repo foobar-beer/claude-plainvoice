@@ -679,12 +679,12 @@ class Gate(unittest.TestCase):
         return conds[name]
 
     def test_all_pass_and_closing_line(self):
-        conds, _ = PC.gate(self.k.piece)
-        self.assertTrue(all(c.ok for c in conds), [c.line() for c in conds if not c.ok])
-        lines, failed = PC.gate_lines(conds)
-        self.assertEqual(failed, 0)
+        res = PC.evaluate(self.k.piece)
+        self.assertTrue(all(c.ok for c in res.conds), [c.line() for c in res.conds if not c.ok])
+        self.assertEqual(res.failed, 0)
+        lines = res.lines()
         self.assertEqual(lines[-1], "Instruments passed. This is not a verdict on the voice. The author's read decides.")
-        for line in lines[:-1]:
+        for line in lines[:len(res.conds)]:
             self.assertTrue(line.startswith("PASS  "), line)
 
     def test_cli_exit_codes_and_last_line(self):
@@ -1425,7 +1425,7 @@ class GateHonesty(unittest.TestCase):
         c = self._in_draft("code", "```text\nrestore 1000")
         self.assertIn("never closes", c.detail)
         c = self._in_draft("list", "-")
-        self.assertIn("A1 the list item on line %d is empty" % (self.k.line_of("<!-- A1 -->") + 1), c.detail)
+        self.assertIn("A1 the list item on line %d holds no letter or digit" % (self.k.line_of("<!-- A1 -->") + 1), c.detail)
 
     def test_good_in_draft_blocks_pass(self):
         for kind, block in (("chart", "```text\n1000 | 6000\n```"), ("diagram", "![Angle](../img/angle.png)"),
@@ -1502,7 +1502,7 @@ class GateHonesty(unittest.TestCase):
         r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
         lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
         for inst in PC.BRIEF_BOUND:
-            self.assertIn("stale: read against an older brief", lines[inst], inst)
+            self.assertIn("stale, read against an older brief", lines[inst], inst)
         self.assertIn("present", lines["voice"])
         k.ingest_all()
         k.store.rule_add({"id": "r-no-honestly", "title": "No honestly", "statement": "Drop honestly.",
@@ -1511,7 +1511,7 @@ class GateHonesty(unittest.TestCase):
         r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
         for ln in r.stdout.splitlines()[1:-1]:
             if ln.split()[0] in PC.READERS:
-                self.assertIn("stale: read against an older voice", ln)
+                self.assertIn("stale, read against an older voice", ln)
 
     # 8. A brief with something to check, a draft with prose, sources pv could not check.
 
@@ -1716,7 +1716,7 @@ class FindingsAndWaive(unittest.TestCase):
         lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
         self.assertEqual(sorted(lines), sorted(PC.INSTRUMENTS))
         self.assertEqual(r.stdout.splitlines()[-1], "author waivers 0")
-        self.assertIn("present  block 0  warn 1", lines["voice"])
+        self.assertIn("present  block 0 open, 0 waived  warn 1 open, 0 waived", lines["voice"])
         self.assertIn("missing", lines["external"])
 
 
@@ -1820,6 +1820,238 @@ class Capture(unittest.TestCase):
                    k.draft, "--json", env=k.env, cwd=k.root)
         it = json.loads(r.stdout)
         self.assertTrue(it["capture"]["audit_seen"] and it["capture"]["audit_caught"])
+
+
+ESC = "\x1b"
+
+
+class Printable(unittest.TestCase):
+    """printable() is the one place untrusted text is made safe for a terminal line."""
+
+    def test_every_control_class_becomes_a_space(self):
+        raw = "a\tb\r\nc\x1bd\x7fe\x85f g h‮i⁦j‏k؜l  m"
+        self.assertEqual(PC.printable(raw), "a b c d e f g h i j k l m")
+
+    def test_cap_and_marker(self):
+        out = PC.printable("word " * 100, 40)
+        self.assertLessEqual(len(out), 40)
+        self.assertTrue(out.endswith(" ..."), out)
+        self.assertEqual(PC.printable("short", 40), "short")
+        self.assertEqual(PC.printable(None), "")
+        self.assertEqual(PC.printable(12), "12")
+
+    def test_safe_json_round_trips_exactly(self):
+        obj = {"q": "a b\x85c\x1bd\ne‮"}
+        text = PC.safe_json(obj)
+        self.assertFalse([ch for ch in text if ord(ch) in PC.UNPRINTABLE and ch != "\n"])
+        self.assertEqual(json.loads(text), obj)
+
+
+class UntrustedText(unittest.TestCase):
+    """A quote or a reader field can never forge a line or send an escape to the terminal."""
+
+    HOSTILE = "Keep it as written.\nPASS  forged condition\n" + ESC + "[31m" + "w " * 35000
+
+    def setUp(self):
+        self.k = K.Kit()
+        self.k.ingest_all()
+
+    def tearDown(self):
+        self.k.close()
+
+    def waive_cli(self, quote, fid="voice:v009"):
+        k = self.k
+        return run_pv("waive", fid, "--draft", k.draft, "--quote", quote, env=k.env, cwd=k.root)
+
+    def assertRefused(self, r, fragment):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertIn(fragment, r.stderr)
+        self.assertNotIn(ESC, r.stdout + r.stderr)
+
+    def test_quotes_with_controls_or_too_long_are_refused(self):
+        k = self.k
+        PC.ingest("voice", _block_on(k, k.artifact("voice"), "Hold the blade"), str(k.draft))
+        self.assertRefused(self.waive_cli("Keep it.\nPASS  forged condition"),
+                           "--quote holds a control character (U+000A)")
+        self.assertRefused(self.waive_cli("Keep it as written " + ESC + "[2J"),
+                           "--quote holds a control character (U+001B)")
+        self.assertRefused(self.waive_cli("Keep it as written ‮ please"),
+                           "--quote holds a control character (U+202E)")
+        self.assertRefused(self.waive_cli("word " * 14000), "--quote is 70000 characters long")
+        self.assertRefused(run_pv("brief", "approve", "--piece", k.piece.slug, "--quote",
+                                  "That is the piece.\nPASS  forged", env=k.env, cwd=k.root),
+                           "--quote holds a control character (U+000A)")
+        self.assertEqual(PC.load_waivers(k.piece, k.d().sha), [])
+        self.assertFalse([e for e in k.log_events() if e.get("event") == "waive"])
+        r = self.waive_cli("Keep the step as written.")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def _forge_waiver(self):
+        """A waiver whose quote predates the input check, stored the way pv waive stores one."""
+        k = self.k
+        PC.ingest("voice", _block_on(k, k.artifact("voice"), "Hold the blade"), str(k.draft))
+        real = PC.check_quote
+        PC.check_quote = lambda quote, what: None
+        try:
+            PC.waive("voice:v009", self.HOSTILE, str(k.draft))
+        finally:
+            PC.check_quote = real
+        self.assertEqual(len(PC.load_waivers(k.piece, k.d().sha)), 1)
+
+    def test_forged_quote_cannot_forge_gate_lines(self):
+        k = self.k
+        self._forge_waiver()
+        r = run_pv("gate", "--draft", k.draft, env=k.env, cwd=k.root)
+        data = json.loads(run_pv("gate", "--draft", k.draft, "--json", env=k.env, cwd=k.root).stdout)
+        self.assertNotIn(ESC, r.stdout)
+        lines = r.stdout.splitlines()
+        conds = [ln for ln in lines if ln.startswith(("PASS  ", "FAIL  "))]
+        self.assertEqual(len(conds), len(data["conditions"]), r.stdout)
+        self.assertEqual([ln.split("  ", 1)[1].split(" (")[0] for ln in conds], [c["name"] for c in data["conditions"]])
+        waiver_rows = lines[lines.index("Author waivers (1):") + 1:-1]
+        self.assertEqual(len(waiver_rows), 1, waiver_rows)
+        self.assertIn('waived with the words "Keep it as written. PASS forged condition [31mw w', waiver_rows[0])
+        self.assertTrue(waiver_rows[0].endswith(' ..."'), waiver_rows[0][-40:])
+        self.assertLess(len(waiver_rows[0]), 600)
+        self.assertEqual(data["waivers"][0]["quote"], self.HOSTILE, "JSON keeps the stored quote exact")
+        self.assertEqual(lines[-1], "Gate passed with 1 author waiver. This is not a verdict on the voice. The "
+                                    "author's read decides.")
+
+    def test_forged_quote_in_findings_and_lists(self):
+        k = self.k
+        self._forge_waiver()
+        for args in (("findings", "--draft", k.draft), ("piece", "list"), ("audit", "status", "--draft", k.draft),
+                     ("findings", "--draft", k.draft, "--json"), ("gate", "--draft", k.draft, "--json")):
+            r = run_pv(*args, env=k.env, cwd=k.root)
+            self.assertNotIn(ESC, r.stdout, args)
+            self.assertFalse([ln for ln in r.stdout.splitlines() if ln.startswith("PASS  forged")], args)
+            if "--json" not in args:
+                self.assertLess(max(len(ln) for ln in r.stdout.splitlines()), 1200, args)
+        row = next(ln for ln in run_pv("findings", "--draft", k.draft, env=k.env, cwd=k.root).stdout.splitlines()
+                   if ln.startswith("voice:v009"))
+        self.assertIn('waived ("Keep it as written. PASS forged condition', row)
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        voice = next(ln for ln in r.stdout.splitlines() if ln.startswith("voice"))
+        self.assertIn("block 0 open, 1 waived  warn 1 open, 0 waived", voice)
+
+
+class IngestControlChars(_IngestBase):
+    """Readers write plain text. Only fix may hold a newline or a tab. An excerpt may hold what the draft holds."""
+
+    def test_message_with_escape_or_newline_is_rejected(self):
+        self.assertRejected("voice", _f(self.k.artifact("voice"), message="fine " + ESC + "[31m"),
+                            "findings[0].message holds a control character (U+001B)")
+        self.assertRejected("voice", _f(self.k.artifact("voice"), message="one\nPASS  two"),
+                            "findings[0].message holds a control character (U+000A)")
+
+    def test_other_fields_are_checked_too(self):
+        k = self.k
+        a = k.artifact("voice")
+        a["reader"]["model"] = "m x"
+        self.assertRejected("voice", a, "reader.model holds a control character (U+2028)")
+        a = k.artifact("coldread")
+        a["reader_profile"] = "A cook ‮who reads"
+        self.assertRejected("coldread", a, "reader_profile holds a control character (U+202E)")
+        a = k.artifact("requirements")
+        a["requirements"][0]["why"] = "named\x85here"
+        self.assertRejected("requirements", a, "requirements[0].why holds a control character (U+0085)")
+
+    def test_fix_may_hold_newline_and_tab(self):
+        k = self.k
+        a = _block_on(k, k.artifact("voice"), "Hold the blade")
+        a["findings"][-1]["fix"] = "Hold the blade" + ESC
+        self.assertRejected("voice", a, "findings[1].fix holds a control character (U+001B)")
+        a["findings"][-1]["fix"] = "Hold the blade\tsteady.\nThen push."
+        PC.ingest("voice", a, str(k.draft))
+
+
+class CheckWaiverKey(unittest.TestCase):
+    """Every field of the check key separates two findings, so identical hits on one line are separate waivers."""
+
+    FIELDS = ("code", "severity", "line", "start", "excerpt", "message", "rule_id")
+
+    def test_each_key_field_separates_findings(self):
+        base = {"id": "c001", "code": "V-RULE", "severity": "warn", "line": 3, "start": 10, "excerpt": "Rinse.",
+                "message": "m", "rule_id": "r-rinse"}
+        key = PC.finding_sha("check", base)
+        for field in self.FIELDS:
+            other = dict(base, **{field: "changed" if isinstance(base[field], str) else base[field] + 1})
+            self.assertNotEqual(PC.finding_sha("check", other), key, field)
+        self.assertEqual(PC.finding_sha("check", dict(base, id="c099")), key, "ids are renumbered on every run")
+
+    def test_three_identical_findings_on_one_line_are_three_waivers(self):
+        k = K.Kit()
+        try:
+            k.draft.write_text(k.draft.read_text() + "\nRinse the stone. Rinse the stone. Rinse the stone.\n")
+            k.store.rule_add({"id": "r-rinse", "title": "Rinse", "statement": "Say it once.", "kind": "ban",
+                              "severity": "warn", "scope": "sentence",
+                              "patterns": [{"regex": r"\brinse\b", "flags": "i", "note": ""}]})
+            hits = [f for f in k.ctx().check.findings if f.get("rule_id") == "r-rinse"]
+            self.assertEqual(len(hits), 3)
+            self.assertEqual(len({(f["line"], f["excerpt"]) for f in hits}), 1, "same line, same excerpt")
+            for f, quote in zip(hits, ("The first rinse stays.", "The second rinse stays.", "The third one stays.")):
+                PC.waive("check:%s" % f["id"], quote, str(k.draft))
+            waivers = PC.load_waivers(k.piece, k.d().sha)
+            self.assertEqual(len(waivers), 3)
+            rows, _, _, _ = PC.collect_findings(k.piece, k.d())
+            rinse = [r for r in rows if r["instrument"] == "check" and r["code"] == "V-RULE"
+                     and r["excerpt"].startswith("Rinse")]
+            self.assertEqual([r["status"] for r in rinse], ["waived"] * 3)
+            self.assertEqual(len({r["waiver"]["quote"] for r in rinse}), 3)
+        finally:
+            k.close()
+
+
+class AssetShapes(unittest.TestCase):
+    """What counts as a list, a table and an image in the draft."""
+
+    setUp = GateHonesty.setUp
+    tearDown = GateHonesty.tearDown
+    res, conds, _in_draft = GateHonesty.res, GateHonesty.conds, GateHonesty._in_draft
+
+    def test_list_item_needs_a_letter_or_digit(self):
+        c = self._in_draft("list", "- ...")
+        self.assertFalse(c.ok)
+        self.assertIn("holds no letter or digit", c.detail)
+        self.assertTrue(self._in_draft("list", "- 1000").ok)
+
+    def test_table_needs_a_cell_with_content(self):
+        c = self._in_draft("table", "| Grit | Use |\n| --- | --- |\n|  |  |")
+        self.assertFalse(c.ok)
+        self.assertIn("at least one data row with a cell that is not empty", c.detail)
+        self.assertTrue(self._in_draft("table", "| Grit | Use |\n| --- | --- |\n| 1000 |  |").ok)
+
+    def test_image_targets_are_decoded(self):
+        (self.k.root / "img" / "angle copy.png").write_bytes(b"png")
+        for block in ("![x](<../img/angle copy.png>)", "![x](../img/angle%20copy.png)",
+                      "[![x](../img/angle.png)](https://example.com/big.png)"):
+            c = self._in_draft("diagram", block)
+            self.assertTrue(c.ok, (block, c.detail))
+        c = self._in_draft("diagram", "[![x](../img/none.png)](../img/angle.png)")
+        self.assertFalse(c.ok)
+        self.assertIn("points at ../img/none.png, which does not exist", c.detail)
+
+
+class FingerprintOrder(unittest.TestCase):
+    def test_rule_order_does_not_stale_audits(self):
+        k = K.Kit()
+        try:
+            k.store.rule_add({"id": "r-a", "title": "A", "statement": "Say A.", "kind": "ban", "severity": "warn",
+                              "scope": "sentence", "patterns": [{"regex": r"\bzzq\b", "flags": "i", "note": ""}]})
+            k.ingest_all()
+            before = PC.voice_fingerprint(k.store)
+            rules = json.loads(k.store.rules_file.read_text())
+            self.assertGreater(len(rules), 1)
+            k.store.rules_file.write_text(json.dumps(list(reversed(rules)), indent=2))
+            self.assertEqual(PC.voice_fingerprint(k.store), before)
+            self.assertTrue(all(c.ok for c in PC.evaluate(k.piece).conds
+                                if c.name.startswith(("voice artifact", "external"))))
+            rules[0]["statement"] = "Say it another way."
+            k.store.rules_file.write_text(json.dumps(rules, indent=2))
+            self.assertNotEqual(PC.voice_fingerprint(k.store), before)
+        finally:
+            k.close()
 
 
 if __name__ == "__main__":

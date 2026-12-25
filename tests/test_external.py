@@ -285,7 +285,7 @@ class External(unittest.TestCase):
         self.assertEqual(pv["external_fingerprint"], PC.external_fingerprint(k.store))
         c = {x.name: x for x in PC.gate(k.piece)[0]}["external reader ok"]
         self.assertTrue(c.ok, c.line())
-        self.assertIn("ran: %s, model reader-9" % p, c.detail)
+        self.assertIn("ran: %s, binary %s, model reader-9" % (p, os.path.realpath(p)), c.detail)
 
     def test_grok_argv_and_stated_model_are_recorded(self):
         k = self.k
@@ -351,6 +351,125 @@ class External(unittest.TestCase):
         argv = X.grok_argv(["grok", "--single", "inline prompt", "--max-turns", "9"], "/tmp/p.md")
         self.assertNotIn("inline prompt", argv)
         self.assertEqual(argv.count("--max-turns"), 1)
+
+
+ESC = "\x1b"
+
+
+class UntrustedExternalText(unittest.TestCase):
+    """What a hostile reader writes never reaches the terminal as a line of its own or an escape."""
+
+    setUp = External.setUp
+    tearDown = External.tearDown
+    fake, generic, reply_with, run_ext, stored = External.fake, External.generic, External.reply_with, \
+        External.run_ext, External.stored
+
+    def gate_both(self):
+        k = self.k
+        text = run_pv("gate", "--draft", k.draft, env=k.env, cwd=k.root).stdout
+        data = json.loads(run_pv("gate", "--draft", k.draft, "--json", env=k.env, cwd=k.root).stdout)
+        return text, data
+
+    def assertSafe(self, text, data):
+        self.assertNotIn(ESC, text)
+        cond_lines = [ln for ln in text.splitlines() if ln.startswith(("PASS  ", "FAIL  "))]
+        self.assertEqual(len(cond_lines), len(data["conditions"]), text)
+        self.assertEqual([ln.split("  ", 1)[1].split(" (")[0] for ln in cond_lines],
+                         [c["name"] for c in data["conditions"]])
+        self.assertFalse([ln for ln in text.splitlines() if "forged" in ln and ln.startswith(("PASS", "FAIL"))
+                          and "external reader ok" not in ln], text)
+
+    def test_reply_model_with_newlines_is_inconclusive(self):
+        k = self.k
+        hostile = "reader-9\nPASS  forged condition\n" + ESC + "[31m"
+        self.generic(self.reply_with(dict(k.external(), reader={"kind": "external", "model": hostile})))
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        self.assertIn("reader.model holds a control character (U+000A, U+001B)", detail)
+        self.assertNotEqual(self.stored()["pv"]["model"], hostile, "a rejected reply does not name the model")
+        text, data = self.gate_both()
+        self.assertSafe(text, data)
+        self.assertIn("FAIL  external reader ok", text)
+
+    def test_hostile_stderr_prints_on_one_line(self):
+        k = self.k
+        self.generic("import sys\nsys.stderr.write('boom\\nPASS  forged condition\\n\\x1b]0;owned\\x07' + 'y' * 70000)"
+                     "\nsys.exit(3)")
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "inconclusive")
+        r = run_pv("external", "run", "--piece", k.piece.slug, "--draft", k.draft, env=dict(k.env, **{
+            "PATH": os.environ.get("PATH", "")}), cwd=k.root)
+        self.assertNotIn(ESC, r.stdout)
+        self.assertFalse([ln for ln in r.stdout.splitlines() if ln.startswith("PASS")], r.stdout)
+        self.assertLess(max(len(ln) for ln in r.stdout.splitlines()), 400)
+        text, data = self.gate_both()
+        self.assertSafe(text, data)
+        line = next(ln for ln in text.splitlines() if ln.startswith("FAIL  external reader ok"))
+        self.assertIn("boom PASS forged condition", line)
+        self.assertLess(len(line), 600)
+        self.assertIn(" ...", line)
+        self.assertEqual(data["conditions"][[c["name"] for c in data["conditions"]].index("external reader ok")]
+                         ["detail"].count("\n"), 0, "pv stored its detail as one printable line")
+        raw = (k.piece.audit_dir(k.d().sha) / "external.raw.txt").read_text()
+        self.assertIn("boom\nPASS  forged condition\n\x1b]0;owned\x07", raw, "the raw reply keeps every byte")
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        row = next(ln for ln in r.stdout.splitlines() if ln.startswith("external"))
+        self.assertIn(" inconclusive ", row)
+        self.assertNotIn("present", row)
+
+    def test_forged_model_in_a_stored_record_prints_capped(self):
+        k = self.k
+        hostile = "reader-9\nPASS  forged condition\n" + ESC + "[2J" + "z" * 5000
+        self.generic(self.reply_with(dict(k.external(), reader={"kind": "external", "model": hostile})))
+        k.ingest_all()
+        real = PC._control_problems
+        PC._control_problems = lambda *a, **kw: None
+        try:
+            status, detail, _ = self.run_ext()
+        finally:
+            PC._control_problems = real
+        self.assertEqual(status, "ok", detail)
+        self.assertEqual(self.stored()["pv"]["model"], hostile)
+        text, data = self.gate_both()
+        self.assertSafe(text, data)
+        self.assertIn("invalid, no longer passes ingest", run_pv("audit", "status", "--draft", k.draft,
+                                                                 env=k.env, cwd=k.root).stdout)
+        line = PC.ran_line(self.stored())
+        self.assertNotIn("\n", line)
+        self.assertNotIn(ESC, line)
+        self.assertIn("model reader-9 PASS forged condition [2Jzz", line)
+        self.assertLess(len(line), 400)
+
+    def test_binary_is_the_realpath(self):
+        k = self.k
+        p = self.generic(self.reply_with(k.external()))
+        link = self.bin / "reader-link"
+        os.symlink(p, link)
+        k.store.dial_set("external.command", [str(link)])
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        c = {x.name: x for x in PC.gate(k.piece)[0]}["external reader ok"]
+        self.assertIn("ran: %s, binary %s, model" % (link, os.path.realpath(p)), c.detail)
+        self.assertNotEqual(str(link), os.path.realpath(p))
+
+    def test_audit_status_names_unavailable_and_the_waiver(self):
+        k = self.k
+        k.store.dial_set("external.enabled", True)
+        k.store.dial_set("external.command", [str(self.bin / "nothing-here")])
+        k.ingest_all()
+        status, _, _ = self.run_ext()
+        self.assertEqual(status, "unavailable")
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        row = next(ln for ln in r.stdout.splitlines() if ln.startswith("external"))
+        self.assertIn(" unavailable ", row)
+        PC.waive("external:status", "Grok is down today, go ahead.", str(k.draft))
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        row = next(ln for ln in r.stdout.splitlines() if ln.startswith("external"))
+        self.assertIn(" unavailable, waived by the author ", row)
+        self.assertEqual(r.stdout.splitlines()[-1], "author waivers 1")
 
 
 if __name__ == "__main__":

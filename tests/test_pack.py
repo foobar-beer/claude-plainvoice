@@ -210,6 +210,23 @@ class Packs(unittest.TestCase):
         self.assertIn("Assets in this brief: A1 (table, in the draft), A2 (screenshot, file img/angle.png).", text)
         self.assertIn("needs 80 to 600", text)
 
+    def test_packs_say_how_the_check_artifact_is_made(self):
+        line = ("The check artifact comes from `pv check <draft> --json > <file>` followed by "
+                "`pv audit ingest check <file> --draft <draft>`. A caption counts as a unit and as a paragraph "
+                "of its own.")
+        self.assertIn(line, self.pack("writer", "--piece", "whetstone"))
+        self.assertIn(line, self.reader("voice"))
+        self.assertNotIn("pv check <draft> --json", self.reader("external"), "the outside reader runs nothing")
+
+    def test_caption_is_a_unit_and_a_paragraph(self):
+        from plainvoice.segment import segment
+        doc = segment("# T\n\nA sentence here.\n\n![x](a.png)\n\nFigure 1: The angle on the stone.\n\nMore.\n")
+        caps = [u for u in doc.units if u.kind == "caption"]
+        self.assertEqual(len(caps), 2)
+        paras = [u.para for u in doc.units]
+        for u in caps:
+            self.assertEqual(paras.count(u.para), 1, "a caption is a paragraph of its own")
+
     def test_voice_pack_states_the_two_fix_forms(self):
         text = self.reader("voice")
         self.assertIn('the finding carries `"delete": true` and `fix` is the empty string. No other form is '

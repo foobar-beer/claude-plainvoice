@@ -211,6 +211,11 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     ran = {"argv": None, "prompt_file": None, "binary": None, "model": stated_model(cmd)}
 
     def settle(status, detail, raw=None, **extra):
+        # The detail and the problems quote the reader's own output, which may hold anything. pv stores them as
+        # one printable line each and keeps the exact reply in the raw file beside the artifact.
+        detail = PC.printable(detail)
+        if "problems" in extra:
+            extra["problems"] = [PC.printable(x, 400) for x in extra["problems"]]
         raw_name = None
         if raw is not None:
             PC._write(raw_path, raw)
@@ -261,8 +266,6 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
         return settle("inconclusive", "the draft changed while the reader ran", raw)
     art = dict(obj)
     rd = art.get("reader") if isinstance(art.get("reader"), dict) else {}
-    if PC._nonempty(rd.get("model")):
-        ran["model"] = rd["model"]
     art.update({"schema": PC.SCHEMA_AUDIT, "instrument": "external", "draft_sha256": draft.sha,
                 "reader": {"kind": "external", "model": rd.get("model") if PC._nonempty(rd.get("model"))
                            else model},
@@ -271,6 +274,9 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     if problems:
         return settle("inconclusive", "the reply did not pass ingest with %s, the first is %s"
                       % (PC._plural(len(problems), "problem"), problems[0]), raw, problems=problems)
+    # The model the reply names is recorded only once the reply has passed ingest.
+    if PC._nonempty(rd.get("model")):
+        ran["model"] = rd["model"]
     PC._write(raw_path, raw)
     path = _store(piece, ctx, art, raw_path.name, ran)
     return "ok", "%s" % PC._plural(len(art.get("findings") or []), "finding"), path
@@ -283,7 +289,7 @@ def cmd_external_run(args):
     status, detail, path = run(piece, timeout=args.timeout)
     out = sys.stdout.write
     out("external reader %s\n" % status)
-    out("%s\n" % detail)
+    out("%s\n" % PC.printable(detail, PC.DETAIL_LIMIT))
     out("stored %s\n" % path)
     try:
         raw_name = (json.loads(path.read_text(encoding="utf-8")).get("pv") or {}).get("raw_reply")

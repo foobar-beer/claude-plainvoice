@@ -232,11 +232,17 @@ def writer_pack(piece, store, exclude_heldout=False):
     out += ["", "## Dials that bind", ""] + dials_that_bind(store.dials())
     out += ["", "## Brief", "", _shift(PC.render_brief(brief, piece.slug, piece=piece), 2)]
     out += ["", "## How the gate reads assets", ""] + asset_convention(brief)
+    out += ["", "## How the check artifact is made", "", CHECK_ARTIFACT_LINE]
     rng = PC._word_range(brief)
     if rng:
         out += ["", "## Length", "", "The gate counts the draft's words the way pv does (%s) and needs %d to %d."
                 % (PC.WORD_COUNT_NOTE, rng[0], rng[1])]
     return "\n".join(out) + "\n"
+
+
+CHECK_ARTIFACT_LINE = ("The check artifact comes from `pv check <draft> --json > <file>` followed by "
+                       "`pv audit ingest check <file> --draft <draft>`. A caption counts as a unit and as a "
+                       "paragraph of its own.")
 
 
 def asset_convention(brief):
@@ -247,8 +253,9 @@ def asset_convention(brief):
            "- A screenshot, or any asset with a `path`, is a file. The path is relative to the project and stays "
            "inside it. It names a regular file that is not empty. Its image line links that path.",
            "- A table, list, code, chart or diagram asset with no `path` lives in the draft. The first line after "
-           "the comment that is not blank starts the block. A table has a header row and at least one data row. "
-           "A list has an item with text. A fence closes and holds at least one line that is not blank. A chart "
+           "the comment that is not blank starts the block. A table has a header row and at least one data row "
+           "with a cell that is not empty. A list has an item holding a letter or digit. An image target may "
+           "sit in angle brackets or be URL-encoded. A linked image is read by its inner image. A fence closes and holds at least one line that is not blank. A chart "
            "or diagram image links a file relative to the draft that stays inside the project and is not "
            "empty."]
     if assets:
@@ -305,8 +312,8 @@ def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
     dm = M.compute_text(ctx.draft.text, store.dials()["rhythm"]["short_words"])
     out += ["", "## Metrics of the draft against the voice", "",
             fence(M.render(dm, vm, vm.get("n_sentences") or 0))]
-    out += ["", "## pv check output", "", "Every finding has an id. Each candidate gets one disposition.", "",
-            fence(check_listing(ctx))]
+    out += ["", "## pv check output", "", "Every finding has an id. Each candidate gets one disposition."
+            + ("" if for_ == "external" else " " + CHECK_ARTIFACT_LINE), "", fence(check_listing(ctx))]
     out += ["", "## Paragraphs of the draft", ""] + paragraph_list(ctx.draft)
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     closing = ("Reply with this JSON object and nothing after it." if for_ == "external"
