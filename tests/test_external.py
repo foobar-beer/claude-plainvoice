@@ -271,6 +271,79 @@ class External(unittest.TestCase):
         self.assertEqual(ingest[-1]["source"], PC.EXTERNAL_SOURCE)
         self.assertEqual(self.stored()["pv"]["voice_fingerprint"], PC.voice_fingerprint(k.store))
 
+    def test_run_records_what_ran_and_the_gate_prints_it(self):
+        k = self.k
+        p = self.generic(self.reply_with(dict(k.external(), reader={"kind": "external", "model": "reader-9"})))
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        pv = self.stored()["pv"]
+        self.assertEqual(pv["command"], [str(p)])
+        self.assertEqual(pv["argv"], [str(p)])
+        self.assertEqual(pv["binary"], os.path.realpath(str(p)))
+        self.assertEqual(pv["model"], "reader-9")
+        self.assertEqual(pv["external_fingerprint"], PC.external_fingerprint(k.store))
+        c = {x.name: x for x in PC.gate(k.piece)[0]}["external reader ok"]
+        self.assertTrue(c.ok, c.line())
+        self.assertIn("ran: %s, model reader-9" % p, c.detail)
+
+    def test_grok_argv_and_stated_model_are_recorded(self):
+        k = self.k
+        p = self.grok(self.reply_with(k.external()))
+        k.store.dial_set("external.command", [str(p), "--single", "-m", "grok-4"])
+        k.ingest_all()
+        status, detail, _ = self.run_ext()
+        self.assertEqual(status, "ok", detail)
+        pv = self.stored()["pv"]
+        self.assertIn("--prompt-file", pv["argv"])
+        self.assertIn("--permission-mode", pv["argv"])
+        self.assertNotIn("--single", pv["argv"])
+        self.assertEqual((pv["model"], pv["model_requested"]), ("test-model", "grok-4"))
+        line = {x.name: x for x in PC.gate(k.piece)[0]}["external reader ok"].detail
+        self.assertIn("--prompt-file <prompt file> --output-format plain", line)
+        self.assertIn("model test-model (the command asked for grok-4)", line)
+
+    def test_command_change_fails_only_the_external_artifact(self):
+        k = self.k
+        self.generic(self.reply_with(k.external()))
+        k.ingest_all()
+        self.run_ext()
+        other = self.fake("other-reader", GENERIC, "print('{}')")
+        k.store.dial_set("external.command", [str(other)])
+        conds = {x.name: x for x in PC.gate(k.piece)[0]}
+        self.assertFalse(conds["external reader ok"].ok)
+        self.assertIn("external.command changed since this read", conds["external reader ok"].detail)
+        failed = sorted(n for n, c in conds.items() if not c.ok)
+        self.assertEqual(failed, ["external reader ok"])
+
+    def test_disabling_after_a_read_says_so(self):
+        k = self.k
+        self.generic("print('no artifact here')")
+        k.ingest_all()
+        self.run_ext()
+        k.store.dial_set("external.enabled", False)
+        c = {x.name: x for x in PC.gate(k.piece)[0]}["external reader ok"]
+        self.assertTrue(c.ok)
+        self.assertEqual(c.detail, "not required now, but an external read exists for this draft with status "
+                                   "inconclusive")
+
+    def test_waived_external_status_is_listed(self):
+        k = self.k
+        self.generic("print('no artifact here')")
+        k.ingest_all()
+        self.run_ext()
+        PC.waive("external:status", "Grok is down today, go ahead.", str(k.draft))
+        res = PC.evaluate(k.piece)
+        self.assertEqual(res.failed, 0, [c.line() for c in res.conds if not c.ok])
+        self.assertEqual([w["id"] for w in res.waivers], ["external:status"])
+        self.assertTrue(res.final_line().startswith("Gate passed with 1 author waiver."))
+        self.run_ext()
+        res = PC.evaluate(k.piece)
+        self.assertEqual(res.failed, 0, "the same failed status keeps its waiver")
+        self.generic(self.reply_with({"not": "an artifact"}, before=""))
+        self.run_ext()
+        self.assertFalse({x.name: x for x in PC.evaluate(k.piece).conds}["external reader ok"].ok)
+
     def test_grok_argv(self):
         argv = X.grok_argv(["grok", "--single", "-m", "grok-4"], "/tmp/p.md")
         self.assertEqual(argv[:3], ["grok", "-m", "grok-4"])

@@ -601,7 +601,7 @@ class Brief(unittest.TestCase):
     def test_approve_needs_three_words(self):
         with self.assertRaises(PvError) as cm:
             PC.approve_brief(self.k.piece, "Looks good")
-        self.assertIn("at least 3 of the author's own words", str(cm.exception))
+        self.assertIn("at least 3 different words of the author's own", str(cm.exception))
         self.assertIsNone(self.k.piece.brief()["approval"])
         r = run_pv("brief", "approve", "--piece", "whetstone", "--quote", "ok", env=self.k.env, cwd=self.k.root)
         self.assertEqual(r.returncode, 2)
@@ -1269,6 +1269,300 @@ class GateBindings(unittest.TestCase):
         self.assertIn("1 excused by waiver", c.detail)
 
 
+class GateHonesty(unittest.TestCase):
+    """Round 3 of the review: what the gate says about waivers, assets, the voice and the brief."""
+
+    def setUp(self):
+        self.k = K.Kit()
+        self.k.ingest_all()
+
+    def tearDown(self):
+        self.k.close()
+
+    def res(self):
+        return PC.evaluate(self.k.piece)
+
+    def conds(self):
+        return {c.name: c for c in self.res().conds}
+
+    def gate_cli(self, *extra):
+        k = self.k
+        return run_pv("gate", "--draft", k.draft, *extra, env=k.env, cwd=k.root)
+
+    def _blocks(self, needles):
+        k = self.k
+        art = k.artifact("voice")
+        for n, needle in enumerate(needles, 9):
+            _block_on(k, art, needle)
+            art["findings"][-1]["id"] = "v%03d" % n
+        PC.ingest("voice", art, str(k.draft))
+
+    # 1. Waived findings stay visible.
+
+    def test_no_waivers_section_and_bare_pass(self):
+        r = self.gate_cli()
+        lines = r.stdout.splitlines()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("PASS  zero open block findings across the readers (0 open)", lines)
+        self.assertEqual(lines[-2:], ["Author waivers (0), none", PC.CLOSING_PASS])
+
+    def test_waived_block_is_shown_everywhere(self):
+        k = self.k
+        self._blocks(["Hold the blade"])
+        PC.waive("voice:v009", "The imperative is how I write steps.", str(k.draft))
+        r = self.gate_cli()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        lines = r.stdout.splitlines()
+        self.assertIn("PASS  zero open block findings across the readers (0 open, 1 waived by the author "
+                      "(voice:v009))", lines)
+        line = k.line_of("Hold the blade")
+        self.assertIn('  voice:v009 block VOICE-READ line %d "Hold the blade", waived with the words "The imperative '
+                      'is how I write steps."' % line, lines)
+        self.assertIn("Author waivers (1):", lines)
+        self.assertEqual(lines[-1], "Gate passed with 1 author waiver. This is not a verdict on the voice. The "
+                                    "author's read decides.")
+        data = json.loads(self.gate_cli("--json").stdout)
+        self.assertEqual(data["result"], "pass")
+        self.assertEqual([(w["id"], w["severity"], w["code"], w["line"], w["excerpt"], w["quote"])
+                          for w in data["waivers"]],
+                         [("voice:v009", "block", "VOICE-READ", line, "Hold the blade",
+                           "The imperative is how I write steps.")])
+        self.assertTrue(data["final"].startswith("Gate passed with 1 author waiver"))
+        r = run_pv("piece", "list", env=k.env, cwd=k.root)
+        self.assertIn("pass, 1 author waiver", r.stdout)
+        self.assertEqual(json.loads(run_pv("piece", "list", "--json", env=k.env, cwd=k.root).stdout)[0]["waivers"], 1)
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        self.assertEqual(r.stdout.splitlines()[-1], "author waivers 1")
+
+    def test_three_blocks_waived_one_by_one(self):
+        k = self.k
+        self._blocks(["Hold the blade", "Ten minutes is plenty.", "A 1000 grit whetstone"])
+        for n, quote in ((9, "Leave the step as written."), (10, "That line stays in."), (11, "Keep the opening.")):
+            PC.waive("voice:v%03d" % n, quote, str(k.draft))
+        res = self.res()
+        c = {x.name: x for x in res.conds}["zero open block findings across the readers"]
+        self.assertEqual(c.detail, "0 open, 3 waived by the author (voice:v009, voice:v010, voice:v011)")
+        self.assertEqual(len(res.waivers), 3)
+        self.assertTrue(res.final_line().startswith("Gate passed with 3 author waivers."))
+
+    def test_failed_gate_still_lists_waivers(self):
+        k = self.k
+        self._blocks(["Hold the blade", "Ten minutes is plenty."])
+        PC.waive("voice:v009", "Leave the step as written.", str(k.draft))
+        lines = self.gate_cli().stdout.splitlines()
+        self.assertIn("FAIL  zero open block findings across the readers (1 open: voice:v010, 1 waived by the "
+                      "author (voice:v009))", lines)
+        self.assertIn("Author waivers (1):", lines)
+        self.assertEqual(lines[-1], "Gate failed: 1 condition.")
+
+    # 2. A waiver covers exactly the finding it was given for.
+
+    def test_waiver_does_not_carry_over_to_a_different_finding(self):
+        k = self.k
+        PC.waive("voice:v001", "Water is fine, leave it.", str(k.draft))
+        self.assertEqual(len(self.res().waivers), 1)
+        art = k.artifact("voice")
+        art["findings"][0].update(severity="block", message="Water hides what the bucket does.")
+        PC.ingest("voice", art, str(k.draft))
+        rows = PC.collect_findings(k.piece, k.d())[0]
+        self.assertEqual(next(r for r in rows if r["id"] == "voice:v001")["status"], "open")
+        res = self.res()
+        c = {x.name: x for x in res.conds}["zero open block findings across the readers"]
+        self.assertFalse(c.ok)
+        self.assertEqual(c.detail, "1 open: voice:v001")
+        self.assertEqual(res.waivers, [])
+        self.assertIn("1 waiver recorded for this draft matches no current finding and does not count", res.info)
+
+    def test_waiver_key_covers_every_judged_field(self):
+        f = {"id": "v001", "code": "VOICE-READ", "severity": "warn", "line": 3, "excerpt": "x", "message": "m",
+             "evidence": ["p0002"], "fix": "y", "status": "open"}
+        base = PC.finding_sha("voice", f)
+        self.assertEqual(PC.finding_sha("voice", dict(f, status="waived")), base)
+        for key, value in (("severity", "block"), ("message", "n"), ("evidence", ["f0002"]), ("fix", "z"),
+                           ("code", "R-RUN3"), ("line", 4), ("excerpt", "w")):
+            self.assertNotEqual(PC.finding_sha("voice", dict(f, **{key: value})), base, key)
+
+    # 3. A block in the draft has to hold something.
+
+    def _in_draft(self, kind, block):
+        k = self.k
+        b = k.piece.brief()
+        b["assets"][0].update(kind=kind)
+        b["approval"] = None
+        k.write_brief(b)
+        text = k.draft.read_text()
+        start = text.index("<!-- A1 -->\n") + len("<!-- A1 -->\n")
+        end = text.index("\n\n", start)
+        k.draft.write_text(text[:start] + block + text[end:], encoding="utf-8")
+        PC.approve_brief(k.piece, "Use that block instead.")
+        k.ingest_all()
+        return self.conds()["every asset file exists"]
+
+    def test_empty_fence_fails(self):
+        c = self._in_draft("chart", "```\n```")
+        self.assertFalse(c.ok)
+        self.assertIn("A1 the fence on line %d holds nothing" % self.k.line_of("```"), c.detail)
+
+    def test_image_pointing_nowhere_fails(self):
+        c = self._in_draft("diagram", "![](nowhere.png)")
+        self.assertFalse(c.ok)
+        self.assertIn("A1 the image on line %d points at nowhere.png, which does not exist"
+                      % self.k.line_of("![](nowhere.png)"), c.detail)
+
+    def test_image_on_an_empty_file_or_url_fails(self):
+        (self.k.root / "img" / "blank.png").write_bytes(b"")
+        c = self._in_draft("chart", "![](../img/blank.png)")
+        self.assertIn("points at ../img/blank.png, which is empty", c.detail)
+        c = self._in_draft("chart", "![](https://example.com/chart.png)")
+        self.assertIn("points at https://example.com/chart.png, not at a file in the project", c.detail)
+
+    def test_header_only_table_fails(self):
+        c = self._in_draft("table", "| Grit | Use |\n| --- | --- |")
+        self.assertIn("A1 the table at line %d needs a header row and at least one data row"
+                      % self.k.line_of("| Grit | Use |"), c.detail)
+
+    def test_unclosed_fence_and_empty_list_item_fail(self):
+        c = self._in_draft("code", "```text\nrestore 1000")
+        self.assertIn("never closes", c.detail)
+        c = self._in_draft("list", "-")
+        self.assertIn("A1 the list item on line %d is empty" % (self.k.line_of("<!-- A1 -->") + 1), c.detail)
+
+    def test_good_in_draft_blocks_pass(self):
+        for kind, block in (("chart", "```text\n1000 | 6000\n```"), ("diagram", "![Angle](../img/angle.png)"),
+                            ("list", "- 1000 grit restores the edge"), ("table", "| Grit | Use |\n| --- | --- |\n"
+                                                                                 "| 1000 | Restore |")):
+            c = self._in_draft(kind, block)
+            self.assertTrue(c.ok, (kind, c.line()))
+
+    # 5. The judgment fingerprint covers what a pack prints. The corpus is checked too.
+
+    def _voice_json(self, **change):
+        v = self.k.store.voice()
+        v.update(change)
+        self.k.store.voice_file.write_text(json.dumps(v), encoding="utf-8")
+
+    def test_summary_rewrite_fails_old_audits(self):
+        self._voice_json(summary="Breezy marketing copy with lots of energy.")
+        for inst in PC.READERS:
+            c = self.conds()["%s artifact for the current draft" % inst]
+            self.assertFalse(c.ok, inst)
+            self.assertIn("the summary, registers or smoothing note of the voice changed", c.detail)
+
+    def test_registers_rewrite_fails_old_audits(self):
+        regs = dict(self.k.store.voice()["registers"], workshop="how-to notes for professional sharpeners")
+        self._voice_json(registers=regs)
+        self.assertFalse(self.conds()["voice artifact for the current draft"].ok)
+
+    def test_models_dial_leaves_audits_alone(self):
+        self.k.store.dial_set("models.writer", "some-other-model")
+        res = self.res()
+        self.assertEqual(res.failed, 0, [c.line() for c in res.conds if not c.ok])
+
+    def test_corpus_edited_in_place_fails_voice_resolves(self):
+        k = self.k
+        e = next(e for e in k.store.eligible_corpus() if e["file"] != "pair-soak.own.md")
+        (k.store.corpus_dir / e["file"]).write_text("Rewritten by somebody else entirely.\n", encoding="utf-8")
+        c = self.conds()["a voice resolves"]
+        self.assertFalse(c.ok)
+        self.assertIn("corpus/%s was edited in place since it was added" % e["file"], c.detail)
+
+    def test_corpus_file_withdrawn_fails_the_voice_artifact(self):
+        k = self.k
+        idx = json.loads(k.store.index_file.read_text())
+        idx[0]["confirmed"] = False
+        k.store.index_file.write_text(json.dumps(idx), encoding="utf-8")
+        conds = self.conds()
+        c = conds["voice artifact for the current draft"]
+        self.assertFalse(c.ok)
+        self.assertIn("1 corpus file it compared against has been removed or replaced since", c.detail)
+        self.assertTrue(conds["facts artifact for the current draft"].ok)
+
+    # 6. Quotes are words.
+
+    def test_quote_words(self):
+        for quote, n in (("- - -", 0), ("a a a", 0), ("go go go", 1), ("... --- ...", 0),
+                         ("Yes, that is it.", 4), ("I am in", 2)):
+            self.assertEqual(PC.quote_words(quote), n, quote)
+        k = self.k
+        for quote in ("- - -", "a a a", "ok ok ok"):
+            r = run_pv("waive", "voice:v001", "--quote", quote, env=k.env, cwd=k.root)
+            self.assertEqual(r.returncode, 2, quote)
+            r = run_pv("brief", "approve", "--piece", "whetstone", "--quote", quote, env=k.env, cwd=k.root)
+            self.assertEqual(r.returncode, 2, quote)
+
+    # 7. audit status uses the gate's trust check.
+
+    def test_audit_status_after_reapproval_and_voice_change(self):
+        k = self.k
+        b = k.piece.brief()
+        b["goal"] = "Get the reader to keep one knife sharp"
+        b["approval"] = None
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Yes, the new goal is right.")
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
+        for inst in PC.BRIEF_BOUND:
+            self.assertIn("stale: read against an older brief", lines[inst], inst)
+        self.assertIn("present", lines["voice"])
+        k.ingest_all()
+        k.store.rule_add({"id": "r-no-honestly", "title": "No honestly", "statement": "Drop honestly.",
+                          "kind": "ban", "severity": "warn", "scope": "sentence",
+                          "patterns": [{"regex": r"\bhonestly\b", "flags": "i", "note": ""}]})
+        r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
+        for ln in r.stdout.splitlines()[1:-1]:
+            if ln.split()[0] in PC.READERS:
+                self.assertIn("stale: read against an older voice", ln)
+
+    # 8. A brief with something to check, a draft with prose, sources pv could not check.
+
+    def test_brief_needs_a_requirement_and_a_fact(self):
+        b = K.brief()
+        b["requirements"] = []
+        b["facts"] = []
+        for o in b["outline"]:
+            o["facts"] = []
+        errors = PC.validate_brief(b, self.k.root, self.k.store)[0]
+        self.assertIn("requirements must hold at least one requirement, or the requirements reader has nothing to "
+                      "check", errors)
+        self.assertIn("facts must hold at least one fact, or no sentence of the draft can be supported", errors)
+
+    def test_draft_without_sentences_fails(self):
+        k = self.k
+        k.draft.write_text("# Sharpening a kitchen knife on a whetstone\n", encoding="utf-8")
+        c = self.conds()["the draft holds prose"]
+        self.assertFalse(c.ok)
+        self.assertEqual(c.detail, "pv segment finds no sentence, so no reader has prose to judge")
+
+    def test_unchecked_fact_sources_are_listed(self):
+        k = self.k
+        self.assertIn("1 fact rests on a source pv could not check: F2 author", self.res().info)
+        b = k.piece.brief()
+        b["facts"].append({"id": "F5", "claim": "Whetstones come in many grits.",
+                           "source": {"type": "web", "ref": "https://example.com/grits", "quote": "many grits"},
+                           "verified": True, "how": "Read the page."})
+        b["approval"] = None
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Yes, add that fact.")
+        k.ingest_all()
+        res = self.res()
+        self.assertEqual(res.failed, 0, [c.line() for c in res.conds if not c.ok])
+        self.assertIn("2 facts rest on a source pv could not check: F2 author, F5 web", res.info)
+        self.assertIn("INFO  2 facts rest on a source pv could not check: F2 author, F5 web",
+                      self.gate_cli().stdout.splitlines())
+
+    # 9. Warn findings and deletions that would drop a fact.
+
+    def test_warn_counts_and_fact_dropping_delete(self):
+        k = self.k
+        self.assertIn("1 open warn finding from voice", self.res().info)
+        art = k.artifact("voice")
+        art["findings"][0].update(fix="", delete=True)
+        PC.ingest("voice", art, str(k.draft))
+        u = next(u for u in k.d().map_units() if u.line <= k.line_of("I soak the stone") <= u.end_line)
+        self.assertIn('voice:v001 deletes "I soak the stone in water" on line %d while unit %d carries F1, so '
+                      "deleting it drops the fact" % (k.line_of("I soak the stone"), u.n), self.res().info)
+
+
 class Protected(unittest.TestCase):
     def test_names(self):
         self.assertEqual(PC.PROTECTED_NAMES, ("audits", "log.jsonl", "waivers.json"))
@@ -1378,7 +1672,7 @@ class FindingsAndWaive(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         r = run_pv("waive", "voice:v001", "--quote", "x", env=k.env, cwd=k.root)
         self.assertEqual(r.returncode, 2)
-        self.assertIn("at least 3 of the author's own words", r.stderr)
+        self.assertIn("at least 3 different words of the author's own", r.stderr)
         self.assertFalse((k.piece.audit_dir(k.d().sha) / "waivers.json").exists())
         r = run_pv("waive", "voice:v404", "--quote", "Leave it be.", env=k.env, cwd=k.root)
         self.assertEqual(r.returncode, 2)
@@ -1419,8 +1713,9 @@ class FindingsAndWaive(unittest.TestCase):
     def test_audit_status(self):
         k = self.k
         r = run_pv("audit", "status", "--draft", k.draft, env=k.env, cwd=k.root)
-        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:]}
+        lines = {ln.split()[0]: ln for ln in r.stdout.splitlines()[1:-1]}
         self.assertEqual(sorted(lines), sorted(PC.INSTRUMENTS))
+        self.assertEqual(r.stdout.splitlines()[-1], "author waivers 0")
         self.assertIn("present  block 0  warn 1", lines["voice"])
         self.assertIn("missing", lines["external"])
 

@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 
 from . import check as C
@@ -34,6 +35,7 @@ SCHEMA_BRIEF = "plainvoice.brief.v1"
 SCHEMA_AUDIT = "plainvoice.audit.v1"
 SCHEMA_CHECK = "plainvoice.check.v1"
 SCHEMA_FINDINGS = "plainvoice.findings.v1"
+SCHEMA_GATE = "plainvoice.gate.v1"
 
 INSTRUMENTS = ("check", "voice", "facts", "requirements", "coldread", "external")
 READERS = ("voice", "facts", "requirements", "coldread")
@@ -101,7 +103,15 @@ def is_protected_path(path):
 
 
 def quote_words(quote):
-    return len((quote or "").split())
+    """Distinct words in the author's quote. A word holds at least two letters, so "- - -" and "a a a" count 0."""
+    words = set()
+    for tok in (quote or "").split():
+        letters = "".join(ch for ch in tok if ch.isalpha())
+        if len(letters) >= 2:
+            words.add(letters.lower())
+    return len(words)
+
+
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -558,6 +568,8 @@ def validate_brief(brief, root, store=None):
         return good
 
     reqs = id_list("requirements", "Q")
+    if isinstance(brief.get("requirements"), list) and not brief["requirements"]:
+        E("requirements must hold at least one requirement, or the requirements reader has nothing to check")
     for r in reqs:
         w = "requirement %s" % r["id"]
         if not _nonempty(r.get("text")):
@@ -568,6 +580,8 @@ def validate_brief(brief, root, store=None):
             E(w + " origin must be author")
 
     facts = id_list("facts", "F")
+    if isinstance(brief.get("facts"), list) and not brief["facts"]:
+        E("facts must hold at least one fact, or no sentence of the draft can be supported")
     for f in facts:
         w = "fact %s" % f["id"]
         if not _nonempty(f.get("claim")):
@@ -674,7 +688,7 @@ def validate_brief(brief, root, store=None):
                 E("approval must be null or {\"by\": \"author\", \"at\", \"brief_sha\", \"quote\"} as pv brief "
                   "approve writes it; never write it by hand")
             elif quote_words(ap.get("quote")) < MIN_QUOTE_WORDS:
-                E("approval quote must hold at least %d of the author's words" % MIN_QUOTE_WORDS)
+                E("approval quote must hold at least %d different words of the author's own" % MIN_QUOTE_WORDS)
     return errors, warnings
 
 
@@ -695,6 +709,25 @@ def load_valid_brief(piece, store=None):
     return brief
 
 
+def unchecked_facts(brief, root):
+    """Facts whose source pv cannot confirm. That is every type but doc, plus a doc fact whose quote pv did not find."""
+    out = []
+    for f in (brief or {}).get("facts") or []:
+        if not isinstance(f, dict):
+            continue
+        src = f.get("source") if isinstance(f.get("source"), dict) else {}
+        st = src.get("type")
+        if st == "doc" and f.get("verified") is True and _nonempty(src.get("ref")) and _nonempty(src.get("quote")):
+            path = _resolve_ref(root, src["ref"])
+            try:
+                if path.is_file() and normalize_ws(src["quote"]) in normalize_ws(read_utf8(path)):
+                    continue
+            except (OSError, UnicodeDecodeError):
+                pass
+        out.append("%s %s" % (f.get("id"), st))
+    return out
+
+
 def clear_stale_approval(piece, brief):
     state, ap = approval_state(brief)
     if state != "stale":
@@ -710,7 +743,8 @@ def clear_stale_approval(piece, brief):
 def approve_brief(piece, quote, store=None):
     brief = load_valid_brief(piece, store)
     if quote_words(quote) < MIN_QUOTE_WORDS:
-        raise PvError("--quote must hold at least %d of the author's own words of approval" % MIN_QUOTE_WORDS)
+        raise PvError("--quote must hold at least %d different words of the author's own, each of two letters or "
+                      "more, for the approval" % MIN_QUOTE_WORDS)
     errors, _ = validate_brief(brief, piece.root, store)
     if errors:
         raise PvError("the brief has %s; fix them before approval:\n  %s"
@@ -1291,28 +1325,76 @@ def asset_reference(draft, asset):
     return draft.line_of(min(hits)) if hits else None
 
 
-IN_DRAFT_BLOCK = {
-    "table": (r"\|", "a table"),
-    "list": (r"(?:[-*+]|\d+[.)])\s", "a list"),
-    "code": (r"(?:```|~~~)", "a fenced code block"),
-    "chart": (r"(?:```|~~~|!\[)", "a fenced block or an image"),
-    "diagram": (r"(?:```|~~~|!\[)", "a fenced block or an image"),
+IN_DRAFT_KINDS = {
+    "table": ("table", "a table"),
+    "list": ("list", "a list"),
+    "code": ("fence", "a fenced code block"),
+    "chart": ("fence image", "a fenced block or an image"),
+    "diagram": ("fence image", "a fenced block or an image"),
 }
+FENCE_RE = re.compile(r"(`{3,}|~{3,})")
+LIST_RE = re.compile(r"(?:[-*+]|\d+[.)])(?:\s+(.*))?$")
+IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]*)>?(?:\s+\"[^\"]*\")?\s*\)")
+TABLE_SEP_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
+
+
+def _fence_block(draft, n, marker):
+    """(ok, why) for the fence that opens on line n: it closes and holds a line that is not blank."""
+    body = []
+    for m in range(n + 1, draft.n_lines + 1):
+        s = draft.lines[m - 1].strip()
+        if s.startswith(marker[0] * len(marker)) and not s.strip(marker[0]):
+            if not any(x.strip() for x in body):
+                return False, "the fence on line %d holds nothing" % n
+            return True, None
+        body.append(s)
+    return False, "the fence opened on line %d never closes" % n
+
+
+def _table_block(draft, n):
+    rows = 0
+    for m in range(n, draft.n_lines + 1):
+        s = draft.lines[m - 1].strip()
+        if not s.startswith("|"):
+            break
+        if not TABLE_SEP_RE.fullmatch(s):
+            rows += 1
+    if rows < 2:
+        return False, "the table at line %d needs a header row and at least one data row" % n
+    return True, None
+
+
+def _image_target(piece, draft, n, target):
+    if not target:
+        return False, "the image on line %d names no file" % n
+    if re.match(r"[a-z][a-z0-9+.-]*:", target, re.I):
+        return False, "the image on line %d points at %s, not at a file in the project" % (n, target)
+    if target.startswith("~") or Path(target).is_absolute():
+        return False, "the image on line %d points at %s, which must be relative to the draft" % (n, target)
+    rel = os.path.relpath((draft.path.parent / target).resolve(), Path(piece.root).resolve())
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return False, "the image on line %d points at %s, which leaves the project" % (n, target)
+    ok, why = asset_file_ok(piece.root, rel)
+    if not ok:
+        return False, "the image on line %d points at %s, which %s" % (n, target, why)
+    return True, None
 
 
 def asset_status(piece, draft, asset):
     """(ok, how) for an asset: its file, or for an asset that lives in the draft its block after the reference.
 
     A file counts only when its path is relative, stays inside the project and
-    names a regular file with content.
+    names a regular file with content. A block in the draft counts only when it
+    holds something: a fence with a line in it, a table with a header and a data
+    row, a list with an item, or an image whose file passes the same file rule.
     """
     path = (asset.get("path") or "").strip()
     if path:
         ok, why = asset_file_ok(piece.root, path)
         return ok, path if ok else "%s %s" % (path, why)
     kind = asset.get("kind")
-    rx, what = IN_DRAFT_BLOCK.get(kind, (None, None))
-    if rx is None:
+    shapes, what = IN_DRAFT_KINDS.get(kind, (None, None))
+    if shapes is None:
         return False, "a %s needs a file path" % kind
     line = asset_reference(draft, asset)
     if line is None:
@@ -1321,28 +1403,26 @@ def asset_status(piece, draft, asset):
         s = draft.lines[n - 1].strip()
         if not s or s.startswith("<!--"):
             continue
-        if re.match(rx, s):
-            return True, "in the draft at line %d" % n
-        return False, "line %d after the reference is not %s" % (n, what)
+        fence = FENCE_RE.match(s)
+        img = IMAGE_RE.match(s)
+        item = LIST_RE.match(s)
+        if "fence" in shapes and fence:
+            ok, why = _fence_block(draft, n, fence.group(1))
+        elif "image" in shapes and img:
+            ok, why = _image_target(piece, draft, n, img.group(1))
+        elif shapes == "table" and s.startswith("|"):
+            ok, why = _table_block(draft, n)
+        elif shapes == "list" and item:
+            ok, why = (True, None) if (item.group(1) or "").strip() else (
+                False, "the list item on line %d is empty" % n)
+        else:
+            return False, "line %d after the reference is not %s" % (n, what)
+        return (True, "in the draft at line %d" % n) if ok else (False, why)
     return False, "nothing follows the reference on line %d" % line
 
 
 def asset_exists(piece, draft, asset):
     return asset_status(piece, draft, asset)[0]
-    line = asset_reference(draft, asset)
-    if line is None:
-        return False
-    for raw in draft.lines[line:]:
-        s = raw.strip()
-        if not s or s.startswith("<!--"):
-            continue
-        kind = asset.get("kind")
-        if kind == "table":
-            return s.startswith("|")
-        if kind == "code":
-            return s.startswith("```") or s.startswith("~~~")
-        return bool(re.match(r"(```|~~~|\||[-*+] |\d+[.)] |!\[)", s))
-    return False
 
 
 def _validate_requirements(art, ctx, P):
@@ -1539,32 +1619,82 @@ def _canon(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
-# Dials that decide whether and how the external reader is launched. No reader's judgment reads them,
-# so switching the external reader on does not send the other four readers back to work.
-FINGERPRINT_SKIP = (("external", "enabled"), ("external", "command"), ("external", "timeout_s"))
+# What no judgment reads. The models section names which model plays each role. These two
+# external keys decide whether and when the external reader is launched. external.command is
+# left out here too and goes into the external artifact's own fingerprint, so changing it sends
+# only the external reader back to work.
+FINGERPRINT_SKIP_SECTIONS = ("models",)
+FINGERPRINT_SKIP = (("external", "enabled"), ("external", "timeout_s"), ("external", "command"))
+# voice.json fields that enter a pack. Name and dates stay out of every pack.
+PROFILE_FIELDS = ("summary", "registers", "smoothing")
 
 
 def voice_fingerprint(store):
-    """What a reader's judgment depends on in the voice: which voice, its rules and its effective dials.
+    """The judgment fingerprint: what a reader's judgment depends on in the voice.
 
-    Pairs, flags and corpus additions leave it unchanged, so adding material
-    does not force a new audit. None when no plainvoice 2 voice resolves.
+    That is which voice it is, its rules, the dials an instrument or a pack
+    reads and the voice.json fields a pack prints. Pairs, flags and corpus
+    additions leave it unchanged, so adding material does not force a new
+    audit. None when no plainvoice 2 voice resolves.
     """
     if store is None:
         return None
     v = store.voice() or {}
     dials = json.loads(_canon(store.dials()))
+    for sec in FINGERPRINT_SKIP_SECTIONS:
+        dials.pop(sec, None)
     for sec, key in FINGERPRINT_SKIP:
         if isinstance(dials.get(sec), dict):
             dials[sec].pop(key, None)
     return {"voice": text_sha(_canon([v.get("name"), v.get("created")])),
-            "rules": text_sha(_canon(store.rules())), "dials": text_sha(_canon(dials))}
+            "rules": text_sha(_canon(store.rules())), "dials": text_sha(_canon(dials)),
+            "profile": text_sha(_canon({k: v.get(k) for k in PROFILE_FIELDS}))}
+
+
+def external_fingerprint(store):
+    """The judgment fingerprint plus external.command, for the external artifact alone."""
+    if store is None:
+        return None
+    return text_sha(_canon([voice_fingerprint(store), store.dials().get("external", {}).get("command")]))
+
+
+def _corpus_file_sha(store, e):
+    sha = e.get("sha256")
+    if isinstance(sha, str) and HEX64.fullmatch(sha):
+        return sha
+    try:
+        return sha256_bytes((store.corpus_dir / e["file"]).read_bytes())
+    except (OSError, KeyError, TypeError):
+        return None
+
+
+def corpus_fingerprint(store):
+    """The sorted sha256 of every confirmed corpus file, as the index records it."""
+    if store is None:
+        return None
+    return sorted(x for x in (_corpus_file_sha(store, e) for e in store.eligible_corpus()) if x)
+
+
+def corpus_edited(store):
+    """Confirmed corpus files whose bytes no longer match the sha256 the index recorded when they were added."""
+    out = []
+    for e in store.eligible_corpus():
+        sha = e.get("sha256")
+        if not (isinstance(sha, str) and HEX64.fullmatch(sha)):
+            continue
+        try:
+            if sha256_bytes((store.corpus_dir / e["file"]).read_bytes()) != sha:
+                out.append(e["file"])
+        except OSError:
+            out.append(e["file"])
+    return out
 
 
 def pv_block(piece, ctx, source):
     """The metadata pv stores beside an artifact. The artifact itself is kept exactly as validated."""
     return {"ingested_at": now(), "source": str(source), "draft": piece.draft_rel,
             "voice_fingerprint": voice_fingerprint(ctx.store),
+            "corpus_fingerprint": corpus_fingerprint(ctx.store),
             "brief_sha": brief_sha(ctx.brief) if ctx.brief else None}
 
 
@@ -1711,14 +1841,33 @@ def load_waivers(piece, sha):
             and (w.get("finding"), w.get("quote"), w.get("draft_sha256")) in logged]
 
 
-def _waiver_key(inst, f):
-    return (inst, f.get("id"), f.get("code"), f.get("line"), f.get("excerpt"))
+# Fields of a finding that say nothing about what was judged. Everything else is in the waiver key.
+VOLATILE_FINDING_FIELDS = ("status",)
+CHECK_KEY_FIELDS = ("code", "severity", "line", "excerpt", "message", "rule_id")
 
 
-def waiver_for(waivers, inst, f):
-    k = _waiver_key(inst, f)
+def finding_sha(inst, f, art=None):
+    """sha256 of what a waiver covers. A finding that differs in any judged field gets another key.
+
+    For pv check it is the judged fields of the fresh finding, since check ids
+    are renumbered on every run. For the external status it is the status, the
+    detail and the reader of the stored run.
+    """
+    if inst == "external" and f is None:
+        a = art or {}
+        body = {"status": a.get("status"), "detail": a.get("detail"),
+                "model": (a.get("reader") or {}).get("model") if isinstance(a.get("reader"), dict) else None}
+    elif inst == "check":
+        body = {k: f.get(k) for k in CHECK_KEY_FIELDS}
+    else:
+        body = {k: v for k, v in f.items() if k not in VOLATILE_FINDING_FIELDS}
+    return text_sha(_canon([inst, body]))
+
+
+def waiver_for(waivers, inst, f, art=None):
+    k = finding_sha(inst, f, art)
     for w in waivers:
-        if (w.get("instrument"), w.get("id"), w.get("code"), w.get("line"), w.get("excerpt")) == k:
+        if w.get("instrument") == inst and w.get("finding_sha") == k:
             return w
     return None
 
@@ -1757,7 +1906,8 @@ def collect_findings(piece, draft, store=None, ctx=None):
 
 def waive(finding_id, quote, draft_path=None):
     if quote_words(quote) < MIN_QUOTE_WORDS:
-        raise PvError("--quote must hold at least %d of the author's own words for the waiver" % MIN_QUOTE_WORDS)
+        raise PvError("--quote must hold at least %d different words of the author's own, each of two letters or "
+                      "more, for the waiver" % MIN_QUOTE_WORDS)
     if ":" not in finding_id:
         raise PvError("finding ids look like voice:v001 or facts:fx002, as pv findings prints them")
     inst, local = finding_id.split(":", 1)
@@ -1796,10 +1946,11 @@ def waive(finding_id, quote, draft_path=None):
     if inst == "external" and local == "status":
         if a.get("status") == "ok":
             raise PvError("the external reader's status is ok for this draft; there is nothing to waive")
-        if any(w.get("instrument") == "external" and w.get("id") == "status" for w in waivers):
+        if waiver_for(waivers, "external", None, a):
             raise PvError("the external status of this draft is already waived")
         entry = {"finding": finding_id, "instrument": "external", "id": "status", "code": None,
-                 "line": None, "excerpt": None, "external_status": a.get("status")}
+                 "line": None, "excerpt": None, "severity": None, "message": a.get("detail"),
+                 "external_status": a.get("status"), "finding_sha": finding_sha("external", None, a)}
     else:
         if inst == "check" and f["severity"] == "block":
             raise PvError("%s is a block finding of pv check. Fix it in the draft; the gate reruns pv check "
@@ -1807,7 +1958,8 @@ def waive(finding_id, quote, draft_path=None):
         if waiver_for(waivers, inst, f):
             raise PvError("%s is already waived" % finding_id)
         entry = {"finding": finding_id, "instrument": inst, "id": local, "code": f.get("code"),
-                 "line": f.get("line"), "excerpt": f.get("excerpt"), "severity": f.get("severity")}
+                 "line": f.get("line"), "excerpt": f.get("excerpt"), "severity": f.get("severity"),
+                 "message": f.get("message"), "finding_sha": finding_sha(inst, f)}
     entry.update({"by": "author", "at": now(), "quote": quote, "draft_sha256": d.sha})
     rec = _write_recorded(p, p.audit_dir(d.sha) / "waivers.json",
                           json.dumps(waivers + [entry], indent=2, ensure_ascii=False) + "\n")
@@ -1830,14 +1982,15 @@ def _excused(rows, inst, code, pred):
 
 
 BRIEF_BOUND = ("facts", "requirements", "coldread")
-FINGERPRINT_PARTS = (("rules", "the rules"), ("dials", "the dials"))
+FINGERPRINT_PARTS = (("rules", "the rules"), ("dials", "the dials"),
+                     ("profile", "the summary, registers or smoothing note"))
 
 
 def fingerprint_change(stored, current):
     """Why an artifact's voice fingerprint does not match the current voice, or None when it does."""
     if current is None:
         return "no plainvoice 2 voice resolves, so nothing confirms the voice it was read against"
-    if not isinstance(stored, dict) or not all(stored.get(k) for k in ("voice", "rules", "dials")):
+    if not isinstance(stored, dict) or not all(stored.get(k) for k in ("voice", "rules", "dials", "profile")):
         return "it records no voice fingerprint, so the voice it was read against is unknown"
     if stored["voice"] != current["voice"]:
         return "it was read against another voice than the one that resolves now"
@@ -1863,7 +2016,10 @@ def _brief_target(brief, piece):
 
 
 def _trust(inst, art, ctx, piece, tampered, entries, fp, target):
-    """(ok, detail, computed) for one stored reader artifact, checked the way ingest checks a new one."""
+    """(ok, detail, computed) for one stored reader artifact, checked the way ingest checks a new one.
+
+    pv audit status and the gate both call this, so neither calls an artifact present that the other rejects.
+    """
     sha12 = ctx.draft.sha[:12]
     if inst in tampered:
         return False, "the stored file changed after pv ingested it; ingest the artifact again", {}
@@ -1877,6 +2033,17 @@ def _trust(inst, art, ctx, piece, tampered, entries, fp, target):
     why = fingerprint_change(pv.get("voice_fingerprint"), fp)
     if why:
         return False, why, {}
+    if inst == "external" and pv.get("external_fingerprint") != external_fingerprint(ctx.store):
+        return False, "external.command changed since this read, so it does not say what the current reader " \
+                      "would; run %s again" % EXTERNAL_SOURCE, {}
+    if inst == "voice" or (inst == "external" and ctx.include_corpus):
+        seen = pv.get("corpus_fingerprint")
+        if not isinstance(seen, list):
+            return False, "it records no corpus fingerprint, so the corpus it compared against is unknown", {}
+        gone = sorted(set(seen) - set(corpus_fingerprint(ctx.store) or []))
+        if gone:
+            return False, "%s it compared against %s been removed or replaced since; run the reader again" % (
+                _plural(len(gone), "corpus file"), "has" if len(gone) == 1 else "have"), {}
     if inst in BRIEF_BOUND:
         got = pv.get("brief_sha")
         if got != target:
@@ -1905,11 +2072,62 @@ def capped(value, cap):
     return min(value, cap) if isinstance(value, (int, float)) and not isinstance(value, bool) else cap
 
 
+class GateResult:
+    """The conditions, the information lines and every waiver the gate applied."""
+
+    def __init__(self):
+        self.conds, self.info, self.waivers, self.draft = [], [], [], None
+
+    @property
+    def failed(self):
+        return sum(1 for c in self.conds if not c.ok)
+
+    def final_line(self):
+        if self.failed:
+            return "Gate failed: %s." % _plural(self.failed, "condition")
+        if self.waivers:
+            return "Gate passed with %s. This is not a verdict on the voice. The author's read decides." % (
+                _plural(len(self.waivers), "author waiver"))
+        return CLOSING_PASS
+
+    def waiver_lines(self):
+        out = ["Author waivers (%d)%s" % (len(self.waivers), ":" if self.waivers else ", none")]
+        for w in self.waivers:
+            out.append('  %s %s %s line %s "%s", waived with the words "%s"' % (
+                w["id"], w.get("severity") or "-", w.get("code") or "-", w.get("line") or "-",
+                _short(w.get("excerpt") or "", 80), w.get("quote")))
+        return out
+
+    def lines(self):
+        return ([c.line() for c in self.conds] + ["INFO  %s" % x for x in self.info] + self.waiver_lines()
+                + [self.final_line()])
+
+    def to_json(self):
+        return {"schema": SCHEMA_GATE, "result": "fail" if self.failed else "pass", "failed": self.failed,
+                "draft_sha256": self.draft.sha if self.draft else None,
+                "conditions": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in self.conds],
+                "info": list(self.info), "waivers": list(self.waivers), "final": self.final_line()}
+
+
 def gate(piece, store=None):
-    """Every gate condition, computed from disk, as a list of Cond."""
+    """Every gate condition, computed from disk, as (list of Cond, draft). evaluate() gives the whole result."""
+    res = evaluate(piece, store)
+    return res.conds, res.draft
+
+
+def _waiver_row(r):
+    w = r["waiver"]
+    return {"id": r["id"], "instrument": r["instrument"], "severity": r["severity"], "code": r["code"],
+            "line": r["line"], "excerpt": r["excerpt"], "message": r.get("message"), "quote": w.get("quote"),
+            "at": w.get("at")}
+
+
+def evaluate(piece, store=None):
+    """Every gate condition, computed from disk, with the information lines and the waivers applied."""
     store = resolve_store(store)
     dials = voice_dials(store)
-    conds = []
+    res = GateResult()
+    conds = res.conds
     add = lambda name, ok, detail="": conds.append(Cond(name, ok, detail))
 
     # The gate fails closed. Without a calibrated voice no reader artifact can be confirmed.
@@ -1919,6 +2137,13 @@ def gate(piece, store=None):
         errors = store.validate()[0]
         add("a voice resolves", False, "the voice at %s is invalid (%s%s); run pv voice validate" % (
             store.path, errors[0], " and %d more" % (len(errors) - 1) if len(errors) > 1 else ""))
+    elif corpus_edited(store):
+        edited = corpus_edited(store)
+        add("a voice resolves", False, "corpus/%s %s edited in place since %s added, so the corpus the readers "
+                                       "compared against is not the author's confirmed text; add the new text "
+                                       "again with pv corpus add" % (
+                                           ", corpus/".join(edited), "was" if len(edited) == 1 else "were",
+                                           "it was" if len(edited) == 1 else "they were"))
     elif not store.eligible_corpus():
         add("a voice resolves", False, "the voice at %s holds no confirmed corpus of the author's own text, so "
                                        "no reader has anything to compare against" % store.path)
@@ -1954,7 +2179,8 @@ def gate(piece, store=None):
     draft = Draft(piece.draft_path)
     add("draft exists", draft.exists, piece.draft_rel if draft.exists else "%s is missing" % piece.draft_rel)
     if not draft.exists:
-        for name in ("draft length within the brief", "pv check has zero block findings") + tuple(
+        for name in ("the draft holds prose", "draft length within the brief",
+                     "pv check has zero block findings") + tuple(
                 "%s artifact for the current draft" % i for i in READERS) + (
                 "zero open block findings across the readers", "every check candidate dispositioned",
                 "fact map covers every unit", "connective share within dials", "connective run within dials",
@@ -1964,8 +2190,12 @@ def gate(piece, store=None):
             add(name, False, "no draft")
         if dials["external"].get("enabled"):
             add("external reader ok", False, "no draft")
-        return conds, None
+        return res
+    res.draft = draft
 
+    n_sent = len(draft.doc.sentences())
+    add("the draft holds prose", n_sent > 0, _plural(n_sent, "sentence") if n_sent else
+        "pv segment finds no sentence, so no reader has prose to judge")
     words = draft.doc.word_count()
     rng = _word_range(brief)
     if rng is None:
@@ -1997,13 +2227,16 @@ def gate(piece, store=None):
     raw_arts, arts = arts, {k: v for k, v in arts.items() if k in computed}
     reader_rows = [r for r in rows if r["instrument"] in FINDING_SOURCES and r["instrument"] in arts]
     open_block = [r["id"] for r in reader_rows if r["severity"] == "block" and r["status"] == "open"]
+    waived_block = [r["id"] for r in reader_rows if r["severity"] == "block" and r["status"] == "waived"]
+    waived_note = ", %d waived by the author (%s)" % (len(waived_block), _ids(waived_block, 8)) \
+        if waived_block else ""
     missing_readers = [i for i in READERS if i not in arts]
     if missing_readers:
         add("zero open block findings across the readers", False,
             "%s not confirmed" % ", ".join(missing_readers))
     else:
         add("zero open block findings across the readers", not open_block,
-            "%d open: %s" % (len(open_block), _ids(open_block, 8)) if open_block else "none open")
+            ("%d open: %s" % (len(open_block), _ids(open_block, 8)) if open_block else "0 open") + waived_note)
     if not waivers_trusted(piece, draft.sha):
         conds[-1].detail += "; waivers.json changed outside pv, so none of its waivers count"
 
@@ -2111,6 +2344,7 @@ def gate(piece, store=None):
         act = (cold.get("answers") or {}).get("would_i_act")
         add("cold reader would act", act == "yes", "would_i_act is %s" % act)
 
+    ext_w = None
     if ext_trust is not None:
         ext = arts.get("external")
         if ext is None:
@@ -2119,32 +2353,92 @@ def gate(piece, store=None):
                 else ext_trust[1])
         else:
             st = ext.get("status")
-            w = next((x for x in waivers if x.get("instrument") == "external" and x.get("id") == "status"), None)
+            ext_w = waiver_for(waivers, "external", None, ext)
+            how = ran_line(ext)
             if st == "ok":
-                add("external reader ok", True, "ok, %s" % ext_trust[1])
-            elif w is not None:
-                add("external reader ok", True, '%s, waived by the author with the words "%s"' % (st, w.get("quote")))
+                add("external reader ok", True, "ok, %s; %s" % (how, ext_trust[1]))
+            elif ext_w is not None:
+                add("external reader ok", True, '%s, waived by the author with the words "%s"; %s' % (
+                    st, ext_w.get("quote"), how))
             else:
-                add("external reader ok", False, '%s, "%s"' % (st, _short(ext.get("detail"), 100)))
+                add("external reader ok", False, '%s, "%s"; %s' % (st, _short(ext.get("detail"), 100), how))
     else:
-        add("external reader ok", True, "not required, external.enabled is false")
-    return conds, draft
+        old = raw_arts.get("external")
+        add("external reader ok", True, "not required, external.enabled is false" if old is None else
+            "not required now, but an external read exists for this draft with status %s" % old.get("status"))
+
+    # Information the author reads before the waivers. None of it fails the gate.
+    unchecked = unchecked_facts(brief, piece.root)
+    if unchecked:
+        res.info.append("%s on a source pv could not check: %s" % (
+            "1 fact rests" if len(unchecked) == 1 else "%d facts rest" % len(unchecked), ", ".join(unchecked)))
+    for inst in ("check",) + FINDING_SOURCES:
+        n = sum(1 for r in rows if r["instrument"] == inst and r["severity"] == "warn" and r["status"] == "open"
+                and (inst == "check" or inst in arts))
+        if n:
+            res.info.append("%s open %s from %s" % (n, "warn finding" if n == 1 else "warn findings", inst))
+    if facts is not None:
+        carrying = [u for u in draft.map_units()
+                    if ((by_unit.get(u.n) or {}).get("facts") and (by_unit.get(u.n) or {}).get("class") == "supported")]
+        for inst in ("voice", "external"):
+            for f in (arts.get(inst) or {}).get("findings") or []:
+                if f.get("delete") is True:
+                    hit = [u for u in carrying if u.line <= f.get("line", 0) <= u.end_line]
+                    for u in hit:
+                        res.info.append('%s:%s deletes "%s" on line %d while unit %d carries %s, so deleting '
+                                        "it drops the fact" % (inst, f.get("id"), _short(f.get("excerpt"), 60),
+                                                                 f.get("line"), u.n, ", ".join(by_unit[u.n]["facts"])))
+    applied = [r for r in rows if r["status"] == "waived" and (r["instrument"] == "check" or r["instrument"] in arts)]
+    res.waivers = [_waiver_row(r) for r in applied]
+    if ext_w is not None:
+        ext = arts.get("external")
+        res.waivers.append({"id": "external:status", "instrument": "external", "severity": None,
+                            "code": "EXTERNAL-%s" % str(ext.get("status")).upper(), "line": None,
+                            "excerpt": ext.get("detail"), "message": ext.get("detail"),
+                            "quote": ext_w.get("quote"), "at": ext_w.get("at")})
+    orphan = len(waivers) - len(res.waivers)
+    if orphan > 0:
+        res.info.append("%s recorded for this draft %s no current finding and %s not count" % (
+            _plural(orphan, "waiver"), "matches" if orphan == 1 else "match", "does" if orphan == 1 else "do"))
+    return res
+
+
+def ran_line(ext):
+    """What the external reader ran, for the gate line: the argv pv built and the model."""
+    pv = ext.get("pv") if isinstance(ext.get("pv"), dict) else {}
+    argv = pv.get("argv")
+    if argv:
+        pf = pv.get("prompt_file")
+        shown = " ".join(shlex.quote(a) if a != pf else "<prompt file>" for a in argv)
+    else:
+        shown = "nothing, %s" % ("command %s" % " ".join(pv.get("command") or []) if pv.get("command") else
+                                 "no command")
+    model, asked = pv.get("model"), pv.get("model_requested")
+    told = model if model else "not stated"
+    if asked and asked != model:
+        told += " (the command asked for %s)" % asked
+    return "ran: %s, model %s" % (shown, told)
 
 
 def gate_lines(conds):
-    lines = [c.line() for c in conds]
-    failed = sum(1 for c in conds if not c.ok)
-    lines.append(CLOSING_PASS if not failed else "Gate failed: %s." % _plural(failed, "condition"))
-    return lines, failed
+    """Condition lines and the final line, for callers that hold only the conditions."""
+    res = GateResult()
+    res.conds = list(conds)
+    return [c.line() for c in conds] + [res.final_line()], res.failed
+
+
+def gate_summary(piece, store=None):
+    """(state, author waivers applied) for pv piece list. The state is pass, fail or no audit."""
+    draft = Draft(piece.draft_path)
+    if not draft.exists or not any(i in load_artifacts(piece, draft.sha) for i in READERS):
+        return "no audit", 0
+    res = evaluate(piece, store)
+    return "fail" if res.failed else "pass", len(res.waivers)
 
 
 def gate_state(piece, store=None):
     """pass, fail or no audit, for pv piece list."""
-    draft = Draft(piece.draft_path)
-    if not draft.exists or not any(i in load_artifacts(piece, draft.sha) for i in READERS):
-        return "no audit"
-    conds, _ = gate(piece, store)
-    return "pass" if all(c.ok for c in conds) else "fail"
+    return gate_summary(piece, store)[0]
 
 
 # Capture for teach -------------------------------------------------------
@@ -2350,9 +2644,11 @@ def cmd_piece_list(args):
     rows = []
     for p in pieces:
         try:
-            rows.append({"slug": p.slug, "draft": p.draft_rel, "gate": gate_state(p, store), "dir": str(p.dir)})
+            state, nw = gate_summary(p, store)
+            rows.append({"slug": p.slug, "draft": p.draft_rel, "gate": state, "waivers": nw, "dir": str(p.dir)})
         except PvError as e:
-            rows.append({"slug": p.slug, "draft": None, "gate": "fail", "dir": str(p.dir), "error": str(e)})
+            rows.append({"slug": p.slug, "draft": None, "gate": "fail", "waivers": 0, "dir": str(p.dir),
+                         "error": str(e)})
     if args.json:
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
@@ -2362,7 +2658,8 @@ def cmd_piece_list(args):
     w1 = max(len(r["slug"]) for r in rows)
     w2 = max(len(r["draft"] or "-") for r in rows)
     for r in rows:
-        _out("%-*s  %-*s  %s" % (w1, r["slug"], w2, r["draft"] or "-", r["gate"]))
+        _out("%-*s  %-*s  %s%s" % (w1, r["slug"], w2, r["draft"] or "-", r["gate"],
+                                 ", %s" % _plural(r["waivers"], "author waiver") if r["waivers"] else ""))
     return 0
 
 
@@ -2456,6 +2753,27 @@ def cmd_audit_ingest(args):
     return 0
 
 
+STATUS_WORDS = (
+    ("changed after pv ingested it", "tampered: the file changed after pv stored it"),
+    ("read against brief sha", "stale: read against an older brief"),
+    ("changed since it was read", "stale: read against an older voice"),
+    ("another voice", "stale: read against another voice"),
+    ("no plainvoice 2 voice resolves", "unconfirmed: no voice resolves"),
+    ("external.command changed", "stale: read by another external command"),
+    ("corpus file", "stale: read against an older corpus"),
+    ("no longer passes ingest", "invalid: no longer passes ingest"),
+    ("log does not show", "untrusted: not stored by pv external run"),
+    ("records no", "untrusted: no pv record of what it was read against"),
+)
+
+
+def trust_word(detail):
+    for needle, word in STATUS_WORDS:
+        if needle in detail:
+            return word
+    return "rejected: %s" % detail
+
+
 def cmd_audit_status(args):
     p = piece_for_draft(args.draft)
     d = Draft(p.draft_path)
@@ -2464,22 +2782,33 @@ def cmd_audit_status(args):
         for inst in INSTRUMENTS:
             _out("%-13s missing  block -  warn -" % inst)
         return 0
-    rows, arts, _, ctx = collect_findings(p, d)
+    store = resolve_store()
+    rows, arts, waivers, ctx = collect_findings(p, d, store)
+    brief = None
+    try:
+        brief = p.brief()
+    except PvError:
+        pass
+    target = _brief_target(brief, p) if isinstance(brief, dict) else None
+    tampered, entries, fp = tampered_artifacts(p, d.sha), recorded_entries(p), voice_fingerprint(store)
     _out("piece %s, draft %s, sha %s" % (p.slug, p.draft_rel, d.sha[:12]))
     for inst in INSTRUMENTS:
-        present = inst in arts
         mine = [r for r in rows if r["instrument"] == inst and r["status"] == "open"]
-        if inst != "check" and not present:
-            _out("%-13s missing  block -  warn -" % inst)
-            continue
         nb = sum(1 for r in mine if r["severity"] == "block")
         nw = sum(1 for r in mine if r["severity"] == "warn")
-        tail = ""
-        if inst == "external" and present:
-            tail = "  status %s" % arts[inst].get("status")
-        if inst == "check" and not present:
-            tail = "  (not ingested; counts from a fresh pv check)"
-        _out("%-13s %-7s  block %d  warn %d%s" % (inst, "present" if present else "missing", nb, nw, tail))
+        if inst == "check":
+            tail = "" if inst in arts else "  (not ingested; counts from a fresh pv check)"
+            _out("%-13s %-7s  block %d  warn %d%s" % (inst, "present" if inst in arts else "missing", nb, nw, tail))
+            continue
+        if inst not in arts and inst not in tampered:
+            _out("%-13s missing  block -  warn -" % inst)
+            continue
+        ok, detail, _ = _trust(inst, arts.get(inst), ctx, p, tampered, entries, fp, target)
+        word = "present" if ok else trust_word(detail)
+        tail = "  status %s" % arts[inst].get("status") if inst == "external" and inst in arts else ""
+        _out("%-13s %-7s  block %d  warn %d%s" % (inst, word, nb, nw, tail))
+    res = evaluate(p, store)
+    _out("author waivers %d" % len(res.waivers))
     return 0
 
 
@@ -2541,13 +2870,16 @@ def cmd_waive(args):
 
 def cmd_gate(args):
     p = piece_for_draft(args.draft)
-    conds, draft = gate(p)
-    lines, failed = gate_lines(conds)
-    for line in lines:
-        _out(line)
-    p.log({"event": "gate", "draft_sha256": draft.sha if draft else None, "result": "fail" if failed else "pass",
-           "failed": [c.name for c in conds if not c.ok]})
-    return 1 if failed else 0
+    res = evaluate(p)
+    if args.json:
+        _out(json.dumps(res.to_json(), indent=2, ensure_ascii=False))
+    else:
+        for line in res.lines():
+            _out(line)
+    p.log({"event": "gate", "draft_sha256": res.draft.sha if res.draft else None,
+           "result": "fail" if res.failed else "pass", "failed": [c.name for c in res.conds if not c.ok],
+           "waivers": len(res.waivers)})
+    return 1 if res.failed else 0
 
 
 def register_cli(sub):
@@ -2608,4 +2940,5 @@ def register_cli(sub):
 
     a = sub.add_parser("gate", help="every condition a draft must meet before the author reads it")
     a.add_argument("--draft", required=True, metavar="PATH")
+    a.add_argument("--json", action="store_true", help="the conditions, information lines and waivers as JSON")
     a.set_defaults(func=cmd_gate)

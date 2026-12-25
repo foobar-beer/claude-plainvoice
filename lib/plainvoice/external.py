@@ -81,6 +81,16 @@ def generic_argv(cmd, prompt_file):
     return list(cmd), True
 
 
+def stated_model(cmd):
+    """The model the command names with -m or --model, or None."""
+    for i, a in enumerate(cmd):
+        if a in ("-m", "--model") and i + 1 < len(cmd):
+            return cmd[i + 1]
+        if a.startswith("--model="):
+            return a.split("=", 1)[1] or None
+    return None
+
+
 def model_name(cmd):
     for i, a in enumerate(cmd):
         if a in ("-m", "--model") and i + 1 < len(cmd):
@@ -159,9 +169,16 @@ def _artifact(draft, model, status, detail, **extra):
     return a
 
 
-def _store(piece, ctx, art, raw_name=None):
+def _store(piece, ctx, art, raw_name=None, ran=None):
+    """Store an external artifact with the record of what ran: the command, the argv pv built, the binary and the
+    model if the reply or the command states one."""
     art = dict(art)
-    art["pv"] = dict(PC.pv_block(piece, ctx, PC.EXTERNAL_SOURCE), raw_reply=raw_name)
+    ran = dict(ran or {})
+    cmd = (ctx.store.dials().get("external") or {}).get("command") if ctx.store else None
+    art["pv"] = dict(PC.pv_block(piece, ctx, PC.EXTERNAL_SOURCE), raw_reply=raw_name,
+                     external_fingerprint=PC.external_fingerprint(ctx.store), command=cmd,
+                     argv=ran.get("argv"), prompt_file=ran.get("prompt_file"), binary=ran.get("binary"),
+                     model=ran.get("model"), model_requested=stated_model(cmd or []))
     return PC._store_artifact(piece, ctx.draft, "external", art, PC.EXTERNAL_SOURCE)
 
 
@@ -191,12 +208,14 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     except OSError as e:
         raise PvError("cannot remove the stale %s (%s)" % (raw_path, e.strerror or e))
 
+    ran = {"argv": None, "prompt_file": None, "binary": None, "model": stated_model(cmd)}
+
     def settle(status, detail, raw=None, **extra):
         raw_name = None
         if raw is not None:
             PC._write(raw_path, raw)
             raw_name = raw_path.name
-        path = _store(piece, ctx, _artifact(draft, model, status, detail, **extra), raw_name)
+        path = _store(piece, ctx, _artifact(draft, model, status, detail, **extra), raw_name, ran)
         return status, detail, path
 
     if is_grok(cmd) and env.get("XAI_API_KEY"):
@@ -207,6 +226,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     exe = cmd[0] if os.sep in cmd[0] else shutil.which(cmd[0], path=env.get("PATH"))
     if not exe or not os.access(exe, os.X_OK):
         return settle("unavailable", "the command %s was not found or is not executable" % cmd[0])
+    ran["binary"] = os.path.realpath(exe)
     if grok and not probe_session(exe, env, sleep):
         return settle("unavailable", "grok reports no signed-in session after %d checks; run grok login so "
                                      "the reader bills the subscription" % PROBE_ATTEMPTS)
@@ -221,6 +241,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
         else:
             argv, use_stdin = generic_argv([exe] + cmd[1:], pf)
             stdin_text = prompt if use_stdin else None
+        ran.update(argv=list(argv), prompt_file=str(pf))
         # The reader runs in an empty directory so nothing of the project is in reach.
         rc, out, err, timed_out = run_command(argv, stdin_text, work, timeout, env)
     finally:
@@ -240,6 +261,8 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
         return settle("inconclusive", "the draft changed while the reader ran", raw)
     art = dict(obj)
     rd = art.get("reader") if isinstance(art.get("reader"), dict) else {}
+    if PC._nonempty(rd.get("model")):
+        ran["model"] = rd["model"]
     art.update({"schema": PC.SCHEMA_AUDIT, "instrument": "external", "draft_sha256": draft.sha,
                 "reader": {"kind": "external", "model": rd.get("model") if PC._nonempty(rd.get("model"))
                            else model},
@@ -249,7 +272,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
         return settle("inconclusive", "the reply did not pass ingest with %s, the first is %s"
                       % (PC._plural(len(problems), "problem"), problems[0]), raw, problems=problems)
     PC._write(raw_path, raw)
-    path = _store(piece, ctx, art, raw_path.name)
+    path = _store(piece, ctx, art, raw_path.name, ran)
     return "ok", "%s" % PC._plural(len(art.get("findings") or []), "finding"), path
 
 
