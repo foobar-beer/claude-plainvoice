@@ -48,6 +48,7 @@ A sentence you dislike without any of these stays out of the findings.
 Every finding carries a `fix` with the full replacement text for its `excerpt`, written in the author's manner and modeled on the nearest pair. The replacement keeps every fact of the text it replaces. When the repair joins the sentence to a neighbor, the excerpt runs from the start of the first sentence to the end of the last on that line and the fix replaces all of it.
 
 - `excerpt` is copied character for character from the draft and sits on the line you give, so for a sentence that wraps over several lines you quote the part on its first line.
+- `code` is the check code of the candidate when the finding comes from a `defect` disposition, and `VOICE-READ` for a sentence you found yourself.
 - `severity` is `block` for a sentence the author would not write and `warn` for one that the evidence questions only weakly.
 - `status` is always `open`.
 
