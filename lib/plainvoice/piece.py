@@ -29,7 +29,7 @@ from pathlib import Path
 from . import check as C
 from . import detect
 from .safetext import UNPRINTABLE, control_chars, printable
-from .segment import find_span, normalize_ws, segment
+from .segment import RE_TABLE_SEP, find_span, normalize_ws, segment
 from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
 SCHEMA_PIECE = "plainvoice.piece.v1"
@@ -59,11 +59,17 @@ MAX_OVERALL_REASONS = 3
 EVIDENCE_REQUIRED = ("voice", "external", "facts")
 FINDING_SEVERITIES = ("block", "warn")
 MAP_UNIT_KINDS = ("sentence", "list-item", "table-cell", "caption")
-FACT_CLASSES = ("supported", "connective", "unsupported", "filler", "fabricated-experience")
+FACT_CLASSES = ("supported", "connective", "structure", "unsupported", "filler", "fabricated-experience")
+# structure is for a cell that labels a table, so it is accepted only on these unit kinds.
+STRUCTURE_KINDS = ("table-cell", "heading")
+STRUCTURE_WHY_MAX = 200
 FACT_CLASS_DEFS = (
     ("supported", "the unit states a fact from the sheet, in wording no stronger than the fact's claim"),
     ("connective", "a clause-length bridge that could not be joined to a neighbor, with the reason in `why`; a "
                    "full sentence that only links two others is filler"),
+    ("structure", "a table cell that labels the table and states no fact, such as the header cell \"Grit\" or a "
+                  "row label, with a short `why` (\"column header\"); it never fits a sentence, list item or caption. "
+                  "pv reports it on any cell outside the header row and the first column"),
     ("unsupported", "the unit makes a claim no fact on the sheet supports"),
     ("filler", "the unit restates the one before it, announces what comes next, summarizes or decorates "
                "without a claim"),
@@ -467,6 +473,31 @@ class Draft:
     def map_units(self):
         return [u for u in self.doc.units if u.kind in MAP_UNIT_KINDS]
 
+    def label_cells(self):
+        """Unit numbers of the table cells that label a table, those in its header row or its first column.
+
+        A row is a header when a delimiter row follows it, as Markdown has it. A cell is in the first column
+        when it starts before the row's first unescaped pipe outside a code span, the split pv segment uses."""
+        doc, out = self.doc, set()
+        raw = self.text.split("\n")
+        for b in doc.blocks:
+            if b.kind != "table" or not b.units:
+                continue
+            first = b.lines[0][0]
+            header = first < len(raw) and bool(RE_TABLE_SEP.match(raw[first].strip()))
+            rows = []
+            for ln, cs, ce in b.lines:
+                cut = next((k for k in range(cs, ce)
+                            if doc.masked[k] == "|" and (k == 0 or doc.struct[k - 1] != "\\")), ce)
+                rows.append((ln, cs, ce, cut))
+            for u in b.units:
+                for ln, cs, ce, cut in rows:
+                    if cs <= u.start <= ce:
+                        if (header and ln == first) or u.start < cut:
+                            out.add(u.n)
+                        break
+        return out
+
     def paragraphs(self):
         """Paragraph index to (first line, last line), over every unit."""
         out = {}
@@ -739,6 +770,7 @@ def validate_brief(brief, root, store=None):
                 W("%s is marked ready but %s %s" % (w, a["path"], why))
 
     fact_ids = {f["id"] for f in facts}
+    stance_ids = {o["id"] for o in stance}
     asset_ids = {a["id"] for a in assets}
     outline = id_list("outline", "S")
     used_f, used_a = set(), set()
@@ -747,14 +779,16 @@ def validate_brief(brief, root, store=None):
         for k in ("heading", "purpose"):
             if not _nonempty(s.get(k)):
                 E("%s %s must be a non-empty string" % (w, k))
-        for key, known, used in (("facts", fact_ids, used_f), ("assets", asset_ids, used_a)):
+        # A section routes facts and stance items alike, so facts takes F and O ids.
+        for key, known, used in (("facts", fact_ids | stance_ids, used_f), ("assets", asset_ids, used_a)):
             v = s.get(key, [])
             if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
                 E("%s %s must be a list of ids" % (w, key))
                 continue
             for x in v:
                 if x not in known:
-                    E("%s names %s %s, which the brief does not define" % (w, key[:-1], x))
+                    E("%s names %s %s, which the brief does not define" % (
+                        w, "stance item" if key == "facts" and x.startswith("O") else key[:-1], x))
                 used.add(x)
     near = {s["id"] for s in outline} | {s.get("heading") for s in outline}
     for a in assets:
@@ -762,6 +796,8 @@ def validate_brief(brief, root, store=None):
             W("asset %s near %r is not an outline id or heading" % (a["id"], a["near"]))
     for f in sorted(fact_ids - used_f):
         W("fact %s is in no outline section" % f)
+    for o in sorted(stance_ids - used_f):
+        W("stance %s is in no outline section" % o)
     for a in sorted(asset_ids - used_a):
         W("asset %s is in no outline section" % a)
 
@@ -1014,6 +1050,7 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
             for k in ("purpose", "shows", "near", "capture", "path"):
                 if a.get(k):
                     out.append("  - %s: %s" % (k, _p(a[k])))
+    stance_text = {o.get("id"): o.get("claim") for o in b.get("stance") or [] if isinstance(o, dict)}
     if "outline" in parts:
         out += ["", "## Outline", ""]
         secs = [x for x in b.get("outline") or [] if isinstance(x, dict)]
@@ -1022,7 +1059,11 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
         for x in secs:
             out.append("- %s %s" % (_p(x.get("id")), _p(x.get("heading"))))
             out.append("  - purpose: %s" % _p(x.get("purpose")))
-            out.append("  - facts: %s" % (", ".join(_p(i) for i in x.get("facts") or []) or "(none)"))
+            ids = [i for i in x.get("facts") or [] if isinstance(i, str)]
+            out.append("  - facts: %s" % (", ".join(_p(i) for i in ids if not i.startswith("O")) or "(none)"))
+            mine = [i for i in ids if i.startswith("O")]
+            if mine:
+                out.append("  - stance: %s" % ", ".join("%s %s" % (_p(i), _p(stance_text.get(i, ""))) for i in mine))
             out.append("  - assets: %s" % (", ".join(_p(i) for i in x.get("assets") or []) or "(none)"))
     if "avoid" in parts:
         out += ["", "## Avoid", "", _md_list([_p(x) for x in b.get("avoid") or []])]
@@ -1536,6 +1577,15 @@ def _validate_facts(art, ctx, P):
             P(w + " is supported, so facts must name the fact or stance ids that support it")
         if cls == "connective" and not _nonempty(e.get("why")):
             P(w + " is connective, so why must say why the bridge cannot be joined to a neighbor")
+        if cls == "structure":
+            if u.kind not in STRUCTURE_KINDS:
+                P("%s is a %s, so it cannot be structure; structure is only for a table cell that labels the table"
+                  % (w, u.kind))
+            if not _nonempty(e.get("why")) or len(e.get("why")) > STRUCTURE_WHY_MAX:
+                P("%s is structure, so why must say in a few words what the cell labels (at most %d characters)"
+                  % (w, STRUCTURE_WHY_MAX))
+            if fl:
+                P(w + " is structure, so it names no facts")
         if cls in BAD_CLASS_CODE:
             code = BAD_CLASS_CODE[cls]
             if not any(f["code"] == code and u.line <= f["line"] <= u.end_line for f, _ in located):
@@ -1692,6 +1742,7 @@ def _validate_requirements(art, ctx, P):
     located = _validate_findings("requirements", art, ctx, P)
     brief = ctx.brief or {}
     reqs = [r.get("id") for r in brief.get("requirements") or [] if isinstance(r, dict)]
+    kinds = {r.get("id"): r.get("kind") for r in brief.get("requirements") or [] if isinstance(r, dict)}
     assets = [a for a in brief.get("assets") or [] if isinstance(a, dict)]
     rl = art.get("requirements")
     if not isinstance(rl, list):
@@ -1721,7 +1772,8 @@ def _validate_requirements(art, ctx, P):
         for x in where:
             if not 1 <= x <= ctx.draft.n_lines:
                 P("%s where names line %d, outside the draft's %s" % (w, x, _plural(ctx.draft.n_lines, "line")))
-        if r.get("met") is True and not where:
+        # A ban is met by what the draft leaves out, so a met ban has no line to point at.
+        if r.get("met") is True and not where and kinds.get(rid) != "ban":
             P(w + " is met, so where must list the lines that meet it")
         if not _nonempty(r.get("why")):
             P(w + " why must give one sentence of reason")
@@ -2395,6 +2447,18 @@ def _word_range(brief):
     return None
 
 
+def _percent(share):
+    return "%g%%" % round(share * 100, 1)
+
+
+def _on_lines(units):
+    """Name units by number and line for a gate detail, or nothing when there are none."""
+    if not units:
+        return ""
+    shown = ", ".join("unit %d line %d" % (u.n, u.line) for u in units[:6])
+    return " (%s%s)" % (shown, "; %d more" % (len(units) - 6) if len(units) > 6 else "")
+
+
 def capped(value, cap):
     return min(value, cap) if isinstance(value, (int, float)) and not isinstance(value, bool) else cap
 
@@ -2598,23 +2662,34 @@ def evaluate(piece, store=None):
         uncovered = [str(u.n) for u in units if u.n not in by_unit or by_unit[u.n].get("text_sha") != text_sha(u.text)]
         add("fact map covers every unit", not uncovered,
             "unit %s not mapped" % _ids(uncovered, 8) if uncovered else _plural(len(units), "unit"))
-        classes = [by_unit[u.n].get("class") if u.n in by_unit else None for u in units]
-        n_conn = sum(1 for c in classes if c == "connective")
-        share = n_conn / len(units) if units else 0.0
+        # Cells that label a table state no fact. They are left out of the connective counts and the total.
+        structure = [u for u in units if (by_unit.get(u.n) or {}).get("class") == "structure"]
+        counted = [u for u in units if u not in structure]
+        conn = [u for u in counted if (by_unit.get(u.n) or {}).get("class") == "connective"]
+        share = len(conn) / len(counted) if counted else 0.0
         dial = fd.get("connective_max_share", 0.10)
         mx = capped(dial, CONNECTIVE_SHARE_CAP)
         add("connective share within dials", share <= mx + 1e-9,
-            "%d of %s, %.3f against a maximum of %s%s" % (
-                n_conn, _plural(len(units), "unit"), share, mx,
+            "%d of %s %s no fact, at most %s may%s%s" % (
+                len(conn), _plural(len(counted), "unit"), "carries" if len(conn) == 1 else "carry", _percent(mx),
+                _on_lines(conn),
                 " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_SHARE_CAP) if mx != dial else ""))
-        run = best = 0
-        for c in classes:
-            run = run + 1 if c == "connective" else 0
-            best = max(best, run)
+        run, best = [], []
+        for u in counted:
+            run = run + [u] if (by_unit.get(u.n) or {}).get("class") == "connective" else []
+            if len(run) > len(best):
+                best = run
         dial = fd.get("connective_max_run", 1)
         mr = capped(dial, CONNECTIVE_RUN_CAP)
-        add("connective run within dials", best <= mr, "longest run %d against a maximum of %s%s" % (
-            best, mr, " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_RUN_CAP) if mr != dial else ""))
+        add("connective run within dials", len(best) <= mr, "%s in a row %s no fact, at most %s may%s%s" % (
+            _plural(len(best), "unit"), "carries" if len(best) == 1 else "carry", mr, _on_lines(best),
+            " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_RUN_CAP) if mr != dial else ""))
+        labels = draft.label_cells()
+        body = [u for u in structure if u.n not in labels]
+        if body:
+            res.info.append("%d body %s classed as structure%s; a cell outside the header row and the first "
+                            "column usually states a fact" % (len(body), "cell" if len(body) == 1 else "cells",
+                                                               _on_lines(body)))
         bad, excused = [], 0
         for u in units:
             e = by_unit.get(u.n) or {}
@@ -2892,6 +2967,26 @@ def cold_examples():
     return [stop, noact, obj]
 
 
+def facts_example_units(draft):
+    """Units for the facts example. The first two entries avoid label cells, which would teach the wrong
+    class. The structure entry is the first cell that labels a table, if the draft has one."""
+    units = draft.map_units()
+    labels = draft.label_cells()
+    plain = [u.n for u in units if u.n not in labels]
+    n1 = (plain or [u.n for u in units] or [1])[0]
+    n2 = next((n for n in plain if n != n1), next((u.n for u in units if u.n != n1), n1 + 1))
+    n3 = next((u.n for u in units if u.n in labels), None)
+    return n1, n2, n3
+
+
+def _example_line(draft):
+    n1, n2, n3 = facts_example_units(draft)
+    if n3 is None:
+        return "The example below maps unit %d and unit %d of this draft." % (n1, n2)
+    return ("The example below maps unit %d and unit %d of this draft, then unit %d as a cell that labels a "
+            "table." % (n1, n2, n3))
+
+
 def artifact_shape(inst, ctx):
     """The exact JSON a reader returns for this instrument, filled with this draft's values."""
     with_corpus = inst == "voice" or (inst == "external" and ctx.include_corpus)
@@ -2917,13 +3012,14 @@ def artifact_shape(inst, ctx):
         base["status"] = "ok"
         base["detail"] = ""
     if inst == "facts":
-        units = ctx.draft.map_units()
-        n1 = units[0].n if units else 1
-        n2 = units[1].n if len(units) > 1 else n1 + 1
+        n1, n2, n3 = facts_example_units(ctx.draft)
         base["map"] = [{"unit": n1, "text_sha": "<text_sha of unit %d from the unit list>" % n1, "facts": ["F1"],
                         "class": "|".join(FACT_CLASSES)},
                        {"unit": n2, "text_sha": "<text_sha of unit %d>" % n2, "facts": [], "class": "connective",
                         "why": "<why this bridge cannot join a neighbor>"}]
+        if n3 is not None:
+            base["map"].append({"unit": n3, "text_sha": "<text_sha of unit %d>" % n3, "facts": [],
+                                "class": "structure", "why": "<what the cell labels, such as column header>"})
     if inst == "requirements":
         base["requirements"] = [{"id": "Q1", "met": True, "where": [12], "why": "<one sentence>"}]
         base["assets"] = [{"id": "A1", "referenced_at": 30, "file_exists": True}]
@@ -3005,7 +3101,7 @@ def artifact_rules(inst, ctx):
         r += ["Every finding cites at least one fact, stance, requirement or asset id of the brief in `evidence`.",
               "`map` holds exactly one entry for each unit of kind sentence, list-item, table-cell and caption "
               "(%s), with the `text_sha` copied from the unit list." % _plural(len(units), "unit"),
-              "`class` is one of five. A `supported` unit names its fact ids (F) or stance ids (O), since an "
+              "`class` is one of six. A `supported` unit names its fact ids (F) or stance ids (O), since an "
               "opinion of the author's stance supports a unit the way a fact does.",
               "A fact of weight `may` can be left out of the draft for length. Raise no finding for its absence. "
               "Every fact of weight `must` is carried by at least one `supported` unit, or the gate fails."]
@@ -3016,12 +3112,13 @@ def artifact_rules(inst, ctx):
               "(\"always\" where the claim says \"usually\", a number rounded up, a cause where the source shows "
               "only a sequence). Keep the unit's class, raise the finding as `block` on its line and quote the "
               "source in the message.",
-              "The example below uses units %s, the first map units of this draft." % (
-                  " and ".join(str(u.n) for u in units[:2]) or "(none)")]
+              _example_line(d)]
     if inst == "requirements":
         r += ["`evidence` is optional. Any id in it is a requirement, fact or asset id of the brief.",
               "`requirements` holds exactly one entry per requirement of the brief. A met requirement lists "
               "its lines in `where`. An unmet one has a `REQ-UNMET` finding citing its id.",
+              "A requirement of kind `ban` is met by what the draft leaves out, so a met ban may have an empty "
+              "`where`. Say in `why` what you looked for.",
               "`assets` holds exactly one entry per asset of the brief. An asset with `referenced_at` null has "
               "a `REQ-ASSET` finding citing its id. pv recomputes `file_exists` and the reference itself.",
               "Length is pv's to check. The gate compares pv's own word count with the brief's length, so do "

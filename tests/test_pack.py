@@ -198,7 +198,12 @@ class Packs(unittest.TestCase):
         self.assertIn("`FACT-OVERSTATED` applies to a unit whose wording is stronger than the claim", text)
         units = self.k.d().map_units()
         shape = self.shape(text)
-        self.assertEqual([e["unit"] for e in shape["map"]], [units[0].n, units[1].n])
+        labels = self.k.d().label_cells()
+        plain = [u.n for u in units if u.n not in labels]
+        self.assertEqual([e["unit"] for e in shape["map"]], [plain[0], plain[1], min(labels)])
+        self.assertEqual([e["class"] for e in shape["map"]][1:], ["connective", "structure"])
+        self.assertIn("The example below maps unit %d and unit %d of this draft, then unit %d as a cell that "
+                      "labels a table." % (plain[0], plain[1], min(labels)), text)
         self.assertNotEqual(units[0].kind, "heading")
         kinds = {u.n: u.kind for u in self.k.d().doc.units}
         self.assertEqual(kinds[shape["map"][0]["unit"]], "sentence")

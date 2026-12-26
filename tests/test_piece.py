@@ -852,7 +852,7 @@ class Gate(unittest.TestCase):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(self.k.draft))
         c = self.assertOnlyFails("connective run within dials")
-        self.assertIn("longest run 2", c.detail)
+        self.assertIn("2 units in a row carry no fact, at most 1 may", c.detail)
 
     def test_zero_bad_units(self):
         k = self.k
@@ -1259,9 +1259,11 @@ class GateBindings(unittest.TestCase):
         conds = self.conds()
         share, run = conds["connective share within dials"], conds["connective run within dials"]
         self.assertFalse(share.ok)
-        self.assertIn("against a maximum of 0.25 (the dial says 1.0 but pv caps it at 0.25)", share.detail)
+        self.assertIn("at most 25% may", share.detail)
+        self.assertIn("(the dial says 1.0 but pv caps it at 0.25)", share.detail)
         self.assertFalse(run.ok)
-        self.assertIn("longest run 3 against a maximum of 2 (the dial says 100 but pv caps it at 2)", run.detail)
+        self.assertIn("3 units in a row carry no fact, at most 2 may", run.detail)
+        self.assertIn("(the dial says 100 but pv caps it at 2)", run.detail)
         voice = conds["a voice resolves"]
         self.assertFalse(voice.ok)
         self.assertIn("is invalid (dial facts.connective_max_share must be at most 0.25", voice.detail)
