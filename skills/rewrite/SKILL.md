@@ -61,11 +61,11 @@ The person of the piece is the brief's `person` and its structure requirement fo
 
 The writer may use only the brief. A finding that asks for material the brief does not hold ends a round where the last one ended, so sort before the writer sees anything. The sort is a procedure with a written record, never a judgment from memory. Run it again every round, because each audit gives its findings new ids.
 
-**Pick the key terms.** Take every finding in `WORK/findings-N.json` whose instrument is `coldread` or `requirements`, `COLD-NOACT` among them, apart from the ids already in the question ledger. For each one, name at most three key terms, the specific things its message asks about: an identifier the draft or the brief writes in backticks, such as `` `VP_CREDENTIALS_FILE` ``, or a product noun that a fact of the brief is about, such as `credentials file` or `license`. Words such as `step`, `value` or `setup` say nothing specific, so they are never key terms. Write the lines with the Write tool to `WORK/terms-N.txt`.
+**Pick the key terms.** Take every finding in `WORK/findings-N.json` whose instrument is `coldread` or `requirements`, `COLD-NOACT` among them, apart from the ids already in the question ledger. For each one, name at most three key terms, the specific things its message asks about: an identifier the draft or the brief writes in backticks, such as `` `FERRY_REMOTE` ``, or a product noun that a fact of the brief is about, such as `remote` or `retention`. Words such as `step`, `value` or `setup` say nothing specific, so they are never key terms. Write the lines with the Write tool to `WORK/terms-N.txt`.
 
 ```
-coldread:cr005 | `VP_CREDENTIALS_FILE`; credentials file
-coldread:cr008 | license
+coldread:cr005 | `FERRY_REMOTE`; remote
+coldread:cr008 | retention
 ```
 
 **List the candidates.** Copy the stored facts artifact of the current draft, whose sha12 ends the first line of `pv audit status --draft <draft>`, take the segments and run the lookup.
@@ -78,12 +78,12 @@ python3 TOOLS/fact_lookup.py candidates WORK/brief.json WORK/facts-stored-N.json
 
 `WORK/sort-N.md` gives each finding at most three candidates, the facts and stance items that hold the exact identifier or every other key term, ranked by overlap, with their claims. A term too common to say anything is ignored with a note.
 
-**Decide each candidate.** Read every candidate's claim beside the finding's message and decide whether it answers what the reader asks. A fact that only touches the subject does not. One that says exit code 4 means a license refusal does not answer which license a run needs. One that calls a name a placeholder does not give the real name. A finding that asks only for a change to the writing (an order, a cut, a clearer sentence, a term the draft already has the material to introduce) is `writing`. Write one line per decision with the Write tool to `WORK/verdicts-N.txt`, each with its reason.
+**Decide each candidate.** Read every candidate's claim beside the finding's message and decide whether it answers what the reader asks. A fact that only touches the subject does not. One that says old copies are pruned does not answer how many are kept. One that calls a host name an example does not give the real host. A finding that asks only for a change to the writing (an order, a cut, a clearer sentence, a term the draft already has the material to introduce) is `writing`. Write one line per decision with the Write tool to `WORK/verdicts-N.txt`, each with its reason.
 
 ```
-coldread:cr005 | F41 | yes | gives the file's shape keyed by credential name
-coldread:cr008 | F6 | no | gives exit code 4, not which license a run needs
-coldread:cr001 | - | writing | asks for the opening to reach the pipeline sooner
+coldread:cr005 | F12 | yes | gives the remote's form as a host and a path
+coldread:cr008 | F6 | no | says old copies are pruned, not how many are kept
+coldread:cr001 | - | writing | asks for the opening to reach the tool sooner
 ```
 
 Then run the decision, which applies the rule and keeps the record of what was named for which finding.
@@ -92,7 +92,7 @@ Then run the decision, which applies the rule and keeps the record of what was n
 python3 TOOLS/fact_lookup.py decide WORK/findings-N.json WORK/seg-before-N.json WORK/verdicts-N.txt WORK/named.json N > WORK/sorted-N.md
 ```
 
-`WORK/sorted-N.md` names the writer's share, the author's share and a `prompt:` line per writer finding, such as `F41 answers coldread:cr005.` A finding goes to the author when no candidate answers it, or when every fact that answers it was named to the writer for the same finding in an earlier round and the reader still asks. Every finding of the other instruments goes to the writer too, apart from the pairs the writer listed under "findings that conflict" in an earlier round.
+`WORK/sorted-N.md` names the writer's share, the author's share and a `prompt:` line per writer finding, such as `F12 answers coldread:cr005.` A finding goes to the author when no candidate answers it, or when every fact that answers it was named to the writer for the same finding in an earlier round and the reader still asks. Every finding of the other instruments goes to the writer too, apart from the pairs the writer listed under "findings that conflict" in an earlier round.
 
 **Record the questions.** For each finding in the author's share decide what the author has to supply: a fact only they know (`fact`), a decision only they can make (`decision`) or a source to point to (`source`). Write the question so the author can answer it in one line and add it to the ledger.
 
@@ -199,7 +199,7 @@ Report in this order. Add nothing else: no summary paragraph, no verdict of your
 3. The full path of `ASK/questions.md` and its content verbatim as it stands after the last round, every question with its id and its round. Say that `/plainvoice:brief <slug>` takes the answers in that order, records them in the brief, the author approves the brief again and `/plainvoice:rewrite <slug>` runs again after that. Then the writer's length line when it returned one, with the two choices it leaves the author. Then each pair of findings that conflict, with their ids and what each asks for. Then the person conflict from L0 when there was one.
 4. The voice reader's overall answer, whole, read from the stored voice artifact. Its path is `<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`, where `<sha12>` is the draft sha on the first line of `pv audit status --draft <draft>`. Read it with the Read tool and give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the rest.
 5. The assets that still need capturing, read from the gate's line "every asset file exists". An asset the line names as in the draft, or whose file exists, needs nothing, whatever status `pv brief render --piece <slug>` shows for it. For each asset the line names as missing, give the capture instructions from `pv brief render`.
-6. When findings remain, say plainly that the loop ended with findings open. Show `pv findings --draft <draft> --open` verbatim in one fenced block with nothing inside it but that output. Below the block, for every line it cut short with ` ...`, give the finding's id with its whole message and excerpt from the last findings file, matched by `id`.
+6. When findings remain, say plainly that the loop ended with findings open. Show `pv findings --draft <draft> --open` verbatim in one fenced block with nothing inside it but that output. Copy the block from the tool result as pv printed it. When a line of the block differs from that output, correct the block itself before you send the report, never with a note below it. Below the block, for every line it cut short with ` ...`, give the finding's id with its whole message and excerpt from the last findings file, matched by `id`.
 7. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 8. For each FAIL line in that output, one line naming what it needs, such as an asset file the author still has to capture, a brief the author still has to approve, a fact that still needs a source or the questions above. "every must fact carried by the draft" with its `FACT-MISSING` finding needs the missing `must` fact written in, or marked `may` by the author in the brief. A connective FAIL means too many units carry no fact, or too many in a row, which a rewrite answers by making them carry a fact or cutting them. "the two voice readers agree" on an external `no` or `cannot tell` is the author's to settle in the draft or to waive as `external:disagree`. A FAIL with `stored by an older pv, run the audit again` is answered by the audit this loop runs. "no text inside HTML blocks" is answered by writing that text as markdown. "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive as `voice:overall`. On `no` it holds until a rewrite or more corpus changes the answer. A `COLD-NOACT` finding holds until a rewrite makes the cold reader act. Say which waivers are open to the author, as the audit Procedure's step P7 lists them.
 9. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On a trial, offer approval as the next step: `/plainvoice:brief <slug>` shows the brief, takes the answers to the questions and records the approval in the author's words.

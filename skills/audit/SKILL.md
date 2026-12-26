@@ -81,28 +81,28 @@ Spawn all four with the Agent tool in ONE message, four Agent calls in the same 
 
 | subagent_type | prompt |
 | --- | --- |
-| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Write your artifact to WORK/voice.json.` |
-| `plainvoice:fact-reader` | `Pack: WORK/pack-facts.md. Draft: <draft>. Write your artifact to WORK/facts.json.` |
-| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements.md. Draft: <draft>. Write your artifact to WORK/requirements.json.` |
-| `plainvoice:cold-reader` | `Pack: WORK/pack-cold.md. Draft: <draft>. Write your artifact to WORK/coldread.json.` |
+| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Write your artifact to WORK/voice-a<K>.json.` |
+| `plainvoice:fact-reader` | `Pack: WORK/pack-facts.md. Draft: <draft>. Write your artifact to WORK/facts-a<K>.json.` |
+| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements.md. Draft: <draft>. Write your artifact to WORK/requirements-a<K>.json.` |
+| `plainvoice:cold-reader` | `Pack: WORK/pack-cold.md. Draft: <draft>. Write your artifact to WORK/coldread-a<K>.json.` |
 
-Write the actual paths in place of `WORK` and `<draft>`. The readers run in the background, so wait for all four completion notifications before P5.
+Write the actual paths in place of `WORK` and `<draft>`. Write `K` as the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its artifacts with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.
 
 ### P5. Ingest
 
 ```
-pv audit ingest voice WORK/voice.json --draft <draft>
-pv audit ingest facts WORK/facts.json --draft <draft>
-pv audit ingest requirements WORK/requirements.json --draft <draft>
-pv audit ingest coldread WORK/coldread.json --draft <draft>
+pv audit ingest voice WORK/voice-a<K>.json --draft <draft>
+pv audit ingest facts WORK/facts-a<K>.json --draft <draft>
+pv audit ingest requirements WORK/requirements-a<K>.json --draft <draft>
+pv audit ingest coldread WORK/coldread-a<K>.json --draft <draft>
 ```
 
 When `pv audit ingest` rejects an artifact, the retry is a fresh read of the draft, never a patch of the rejected file. Each instrument gets one retry.
 
-1. Keep the rejection text, meaning the lines pv printed after `rejected`, then delete the rejected file so no reader can open it: `rm WORK/<instrument>.json`.
-2. Confirm it is gone with `test ! -e WORK/<instrument>.json`.
-3. Spawn a fresh reader of the same type with the same pack and draft and a new output path, `WORK/<instrument>-retry.json`. Its prompt is the usual one with that path, followed by the line `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and the rejection lines verbatim. Give it nothing else from the earlier artifact.
-4. Ingest `WORK/<instrument>-retry.json`. When the reader says it read, copied or edited an earlier artifact, the retry does not count. A second rejection, or a retry that does not count, means the instrument failed to run. Report it to the author that way with the rejection text.
+1. Keep the rejection text, meaning the lines pv printed after `rejected`, then delete the rejected file so no reader can open it: `rm WORK/<instrument>-a<K>.json`.
+2. Confirm it is gone with `test ! -e WORK/<instrument>-a<K>.json`.
+3. Spawn a fresh reader of the same type with the same pack and draft and a new output path, `WORK/<instrument>-a<K>-retry.json`. Its prompt is the usual one with that path, followed by the line `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and the rejection lines verbatim. Give it nothing else from the earlier artifact.
+4. Ingest `WORK/<instrument>-a<K>-retry.json`. When the reader says it read, copied or edited an earlier artifact, the retry does not count. A second rejection, or a retry that does not count, means the instrument failed to run. Report it to the author that way with the rejection text.
 
 ### P6. External reader
 

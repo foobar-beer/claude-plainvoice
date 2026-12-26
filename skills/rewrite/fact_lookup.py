@@ -9,12 +9,12 @@ The sort has two steps with a written record between them.
       which ids the draft carries. TERMS has one line per finding with at
       most three key terms, the specific things the finding asks about:
 
-          coldread:cr005 | `VP_CREDENTIALS_FILE`; credentials file
+          coldread:cr005 | `FERRY_REMOTE`; remote
 
       A term in backticks is an identifier and matches only where its
       exact text appears. Any other term matches where every one of its
-      words starts a word of the claim or quote, so "credential" matches
-      "credentials". A term that matches more than a quarter of the brief's
+      words starts a word of the claim or quote, so "remote" matches
+      "remotes". A term that matches more than a quarter of the brief's
       items says nothing specific and is ignored, with a note. An item is a
       candidate when it holds the exact identifier or every other term.
       At most three candidates are printed per finding, ranked by the terms
@@ -25,8 +25,8 @@ The sort has two steps with a written record between them.
   fact_lookup.py decide FINDINGS.json SEGMENT.json VERDICTS.txt NAMED.json ROUND
       VERDICTS has one line per candidate the skill checked:
 
-          coldread:cr005 | F41 | yes | gives the file's shape keyed by name
-          coldread:cr010 | F10 | no | calls the name a placeholder, gives none
+          coldread:cr005 | F12 | yes | gives the remote as a host and a path
+          coldread:cr010 | F10 | no | calls the host an example, gives none
           coldread:cr001 | - | writing | asks for a shorter opening, no material
 
       "writing" marks a finding that asks only for a change to the writing,
