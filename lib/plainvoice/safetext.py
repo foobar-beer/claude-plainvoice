@@ -16,8 +16,15 @@ _BIDI = [0x061C, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x20
 # characters and the tag characters.
 _INVISIBLE = ([0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD] + list(range(0x206A, 0x2070))
               + list(range(0xE0000, 0xE0080)))
+# Characters that render as nothing or as a blank yet are not whitespace: the invisible math operators,
+# the Mongolian vowel separator, the interlinear annotation marks, the combining grapheme joiner, the
+# Hangul fillers and the variation selectors.
+_BLANK = ([0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0xFFF9, 0xFFFA, 0xFFFB, 0x034F, 0x115F, 0x1160, 0x3164,
+           0xFFA0] + list(range(0xFE00, 0xFE10)) + list(range(0xE0100, 0xE01F0)))
 
-UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE)
+UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE + _BLANK)
+# An error that echoes a path shows at most this much of it.
+PATH_SHOWN = 120
 
 
 def printable(text, limit=None):
@@ -40,3 +47,8 @@ def printable(text, limit=None):
 def control_chars(text, allow=""):
     """The unprintable characters in text other than those in allow, as U+XXXX names."""
     return sorted({"U+%04X" % ord(ch) for ch in text if ord(ch) in UNPRINTABLE and ch not in allow})
+
+
+def shown_path(path):
+    """A path for an error message, printable and cut at PATH_SHOWN characters."""
+    return printable(path, PATH_SHOWN)

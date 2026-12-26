@@ -25,6 +25,7 @@ from pathlib import Path
 
 from . import pack as PK
 from . import piece as PC
+from .safetext import shown_path
 from .voice import PvError
 
 # grok's headless flags. --single cannot be combined with --prompt-file. A
@@ -194,7 +195,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
         raise PvError("external.command is empty; set it with pv dials set external.command '[\"grok\"]'")
     draft = PC.Draft(piece.draft_path)
     if not draft.exists:
-        raise PvError("the draft %s does not exist" % piece.draft_rel)
+        raise PvError("the draft %s does not exist" % shown_path(piece.draft_rel))
     timeout = timeout or ext.get("timeout_s") or 600
     model = model_name(cmd)
     adir = piece.audit_dir(draft.sha)
@@ -206,7 +207,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
     except FileNotFoundError:
         pass
     except OSError as e:
-        raise PvError("cannot remove the stale %s (%s)" % (raw_path, e.strerror or e))
+        raise PvError("cannot remove the stale %s (%s)" % (shown_path(raw_path), e.strerror or e))
 
     ran = {"argv": None, "prompt_file": None, "binary": None, "model": stated_model(cmd)}
 
@@ -285,7 +286,8 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
 def cmd_external_run(args):
     piece = PC.get_piece(args.piece)
     if Path(args.draft).resolve() != piece.draft_path:
-        raise PvError("%s is not the draft of piece %s, which is %s" % (args.draft, piece.slug, piece.draft_rel))
+        raise PvError("%s is not the draft of piece %s, which is %s" % (
+            shown_path(args.draft), piece.slug, shown_path(piece.draft_rel)))
     status, detail, path = run(piece, timeout=args.timeout)
     out = sys.stdout.write
     out("external reader %s\n" % status)

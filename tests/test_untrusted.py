@@ -91,7 +91,8 @@ class ErrorsAndBriefCommands(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertClean(r)
         self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
-        self.assertIn("the brief has 1 error; fix them before approval: register workshop PASS", r.stderr)
+        self.assertIn("fix them before approval: ", r.stderr)
+        self.assertIn("register holds control or invisible characters", r.stderr)
 
     def test_render_and_show_print_values_safely(self):
         for cmd in ("render", "show"):

@@ -80,6 +80,7 @@ class Paragraphs(_Base):
         a = self.voice()
         a["findings"].append(self.finding("Hold the blade"))
         self.para(a, 6)["would_author_write_it"] = "no"
+        a["overall"].update(answer="no", reasons=["The last step instructs where the author narrates."])
         PC.ingest("voice", a, str(self.k.draft))
         self.assertFalse(self.cond("zero open block findings across the readers").ok)
 
@@ -88,6 +89,7 @@ class Paragraphs(_Base):
         a["findings"].append(self.finding("Hold the blade", severity="warn", confidence="low",
                                           evidence=[self.corpus_ref(a)]))
         self.para(a, 6)["would_author_write_it"] = "no"
+        a["overall"].update(answer="no", reasons=["The last step instructs where the author narrates."])
         PC.ingest("voice", a, str(self.k.draft))
         self.assertTrue(self.cond("zero open block findings across the readers").ok)
         r = self.pv("findings", "--draft", self.k.draft)
@@ -97,6 +99,7 @@ class Paragraphs(_Base):
         a = self.voice()
         a["findings"].append(self.finding("Hold the blade", severity="warn", confidence="low"))
         self.para(a, 6)["would_author_write_it"] = "no"
+        a["overall"].update(answer="no", reasons=["The last step instructs where the author narrates."])
         self.assertIn("no finding on lines 18 to 19 carries that no", self.rejected("voice", a))
         a["findings"][-1] = self.finding("Hold the blade", severity="warn", evidence=[self.corpus_ref(a)])
         self.assertIn("no finding on lines 18 to 19 carries that no", self.rejected("voice", a))
@@ -132,10 +135,10 @@ class Overall(_Base):
         self.assertIn("overall.answer is cannot tell, so corpus_gap must say what the corpus lacks to tell",
                       self.rejected("voice", self.with_overall(answer="cannot tell", corpus_gap=" ")))
 
-    def test_external_overall_is_optional_but_checked(self):
+    def test_external_overall_is_required_and_checked(self):
         a = self.k.external()
         a.pop("overall")
-        self.k.ingest_external(a)
+        self.assertIn('overall must be {"answer", "confidence", "reasons", "corpus_gap"}', self.rejected("external", a))
         b = self.k.external()
         b["overall"]["answer"] = "maybe"
         self.assertIn("overall.answer 'maybe' must be yes, no or cannot tell", self.rejected("external", b))
@@ -143,8 +146,8 @@ class Overall(_Base):
     def test_yes_passes(self):
         c = self.cond(OVERALL)
         self.assertTrue(c.ok, c.detail)
-        self.assertEqual(c.detail, "yes, confidence medium, because The steps carry their reasons the way the "
-                                   "sink-stone notes do.")
+        self.assertEqual(c.detail, "yes, confidence medium, 3 of 3 paragraphs yes, because The steps carry their "
+                                   "reasons the way the sink-stone notes do.")
 
     def test_no_fails_with_the_reasons_and_cannot_be_waived(self):
         k = self.k
@@ -153,7 +156,8 @@ class Overall(_Base):
             "The author tells one story and this draft tells none."]), str(k.draft))
         c = self.cond(OVERALL)
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "no, confidence high, because Every paragraph passes a rule, but the author never "
+        self.assertEqual(c.detail, "no, confidence high, 3 of 3 paragraphs yes, because Every paragraph passes a "
+                                   "rule, but the author never "
                                    "explains a step this evenly.; The author tells one story and this draft tells "
                                    "none.")
         with self.assertRaises(PvError) as cm:
@@ -169,7 +173,7 @@ class Overall(_Base):
         PC.ingest("voice", self.with_overall(answer="cannot tell", confidence="low", corpus_gap=gap), str(k.draft))
         c = self.cond(OVERALL)
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "cannot tell, confidence low; corpus gap %s" % gap)
+        self.assertEqual(c.detail, "cannot tell, confidence low, 3 of 3 paragraphs yes; corpus gap %s" % gap)
         PC.waive("voice:overall", "I know it is mine, ship it.", str(k.draft))
         res = PC.evaluate(k.piece)
         c = {x.name: x for x in res.conds}[OVERALL]
@@ -186,7 +190,8 @@ class Overall(_Base):
 
     def test_findings_and_audit_status_print_the_overall_line(self):
         k = self.k
-        line = ("overall voice answer yes, confidence medium, because The steps carry their reasons the way the "
+        line = ("overall voice answer yes, confidence medium, 3 of 3 paragraphs yes, because The steps carry "
+                "their reasons the way the "
                 "sink-stone notes do.")
         self.assertEqual(self.pv("findings", "--draft", k.draft).stdout.splitlines()[0], line)
         self.assertIn(line, self.pv("audit", "status", "--draft", k.draft).stdout.splitlines())
@@ -296,7 +301,7 @@ class Packs(_Base):
         self.assertEqual(shape["paragraphs"][0]["para"], 2)
         self.assertIn("`overall` is required.", text)
         ext = PK.reader_pack("external", str(k.draft), k.piece, k.store)
-        self.assertIn("`overall` is optional here, in the same form.", ext)
+        self.assertIn("`overall` is required.", ext)
 
     def test_cold_pack_plain_copy_and_shape(self):
         k = self.k

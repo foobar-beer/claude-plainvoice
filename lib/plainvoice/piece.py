@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import check as C
 from . import detect
-from .safetext import UNPRINTABLE, control_chars, printable
+from .safetext import UNPRINTABLE, control_chars, printable, shown_path
 from .segment import RE_TABLE_SEP, find_span, normalize_ws, segment
 from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
@@ -44,7 +44,7 @@ READERS = ("voice", "facts", "requirements", "coldread")
 FINDING_SOURCES = ("voice", "facts", "requirements", "coldread", "external")
 ID_PREFIX = {"check": "c", "voice": "v", "external": "x", "facts": "fx", "requirements": "q", "coldread": "cr"}
 READER_CODES = {
-    "facts": ("FACT-UNSUPPORTED", "FACT-FILLER", "FACT-FABRICATED", "FACT-OVERSTATED"),
+    "facts": ("FACT-UNSUPPORTED", "FACT-FILLER", "FACT-FABRICATED", "FACT-OVERSTATED", "FACT-MISSING"),
     "requirements": ("REQ-UNMET", "REQ-ASSET", "REQ-AVOID", "REQ-INSULT"),
     "coldread": ("COLD-STOPPED", "COLD-DOUBT", "COLD-NOACT", "COLD-OBJECTION"),
 }
@@ -55,6 +55,8 @@ CONFIDENCES = ("high", "medium", "low")
 # Paragraphs that get the voice question: those holding prose. Headings, captions and tables get none.
 VOICE_PARA_KINDS = ("sentence", "list-item")
 FINDING_KINDS = ("register",)
+# A supported unit cites at most this many ids. More is a list written as a sentence, or padding.
+MAX_UNIT_IDS = 3
 MAX_OVERALL_REASONS = 3
 EVIDENCE_REQUIRED = ("voice", "external", "facts")
 FINDING_SEVERITIES = ("block", "warn")
@@ -179,7 +181,7 @@ def _write(path, data):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         atomic_write(path, data)
     except OSError as e:
-        raise PvError("cannot write %s (%s)" % (path, e.strerror or e))
+        raise PvError("cannot write %s (%s)" % (shown_path(path), e.strerror or e))
 
 
 def _short(text, limit=60):
@@ -236,11 +238,11 @@ class Piece:
         except FileNotFoundError:
             raise PvError("no piece %s at %s" % (self.slug, self.dir))
         except ValueError as e:
-            raise PvError("%s is not valid JSON: %s" % (self.piece_file, e))
+            raise PvError("%s is not valid JSON: %s" % (shown_path(self.piece_file), e))
         except OSError as e:
-            raise PvError("cannot read %s (%s)" % (self.piece_file, e.strerror or e))
+            raise PvError("cannot read %s (%s)" % (shown_path(self.piece_file), e.strerror or e))
         if not isinstance(m, dict) or m.get("schema") != SCHEMA_PIECE or not isinstance(m.get("draft"), str):
-            raise PvError("%s must hold schema %s and a draft path" % (self.piece_file, SCHEMA_PIECE))
+            raise PvError("%s must hold schema %s and a draft path" % (shown_path(self.piece_file), SCHEMA_PIECE))
         return m
 
     @property
@@ -259,9 +261,9 @@ class Piece:
             with open(self.brief_file, encoding="utf-8") as fh:
                 return json.load(fh)
         except ValueError as e:
-            raise PvError("%s is not valid JSON: %s" % (self.brief_file, e))
+            raise PvError("%s is not valid JSON: %s" % (shown_path(self.brief_file), e))
         except OSError as e:
-            raise PvError("cannot read %s (%s)" % (self.brief_file, e.strerror or e))
+            raise PvError("cannot read %s (%s)" % (shown_path(self.brief_file), e.strerror or e))
 
     def audit_dir(self, sha):
         return self.audits_dir / sha[:12]
@@ -275,7 +277,7 @@ class Piece:
                 fh.flush()
                 os.fsync(fh.fileno())
         except OSError as e:
-            raise PvError("cannot write %s (%s)" % (self.log_file, e.strerror or e))
+            raise PvError("cannot write %s (%s)" % (shown_path(self.log_file), e.strerror or e))
 
     def events(self):
         """Every event of log.jsonl that parses, in order."""
@@ -285,7 +287,7 @@ class Piece:
             with open(self.log_file, encoding="utf-8") as fh:
                 lines = fh.readlines()
         except (OSError, UnicodeDecodeError) as e:
-            raise PvError("cannot read %s (%s)" % (self.log_file, getattr(e, "strerror", None) or e))
+            raise PvError("cannot read %s (%s)" % (shown_path(self.log_file), getattr(e, "strerror", None) or e))
         out = []
         for line in lines:
             try:
@@ -348,7 +350,8 @@ def find_piece(path):
 def piece_for_draft(path):
     p = find_piece(path)
     if p is None:
-        raise PvError("no piece owns %s; run pv piece new <slug> --draft %s first" % (path, path))
+        raise PvError("no piece owns %s; run pv piece new <slug> --draft %s first" % (
+            shown_path(path), shown_path(path)))
     return p
 
 
@@ -364,7 +367,8 @@ def new_piece(slug, draft):
     try:
         rel = target.relative_to(root)
     except ValueError:
-        raise PvError("the draft %s is outside the project %s; give a path inside it" % (target, root))
+        raise PvError("the draft %s is outside the project %s; give a path inside it" % (
+            shown_path(target), shown_path(root)))
     owner = find_piece(target)
     if owner is not None:
         raise PvError("piece %s already owns %s" % (owner.slug, rel))
@@ -401,12 +405,12 @@ class Draft:
         try:
             self.raw = self.path.read_bytes()
         except OSError as e:
-            raise PvError("cannot read %s (%s)" % (self.path, e.strerror or e))
+            raise PvError("cannot read %s (%s)" % (shown_path(self.path), e.strerror or e))
         self.sha = sha256_bytes(self.raw)
         try:
             self.text = self.raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise PvError("%s is not UTF-8 text" % self.path)
+            raise PvError("%s is not UTF-8 text" % shown_path(self.path))
         # The text pv check reads: line endings kept, a leading BOM dropped. Every excerpt is a substring of it.
         if self.text.startswith("\ufeff"):
             self.text = self.text[1:]
@@ -551,6 +555,16 @@ def _nonempty(v):
     return isinstance(v, str) and bool(v.strip())
 
 
+def _shown(v, limit=60):
+    """A value quoted for a message: a string printable and in quotes, anything else as Python writes it."""
+    return "'%s'" % printable(v, limit) if isinstance(v, str) else printable(repr(v), limit)
+
+
+def _h(v):
+    """v when it can be looked up in a set or a dict, else None. A reader may put a list where an id belongs."""
+    return v if isinstance(v, (str, int, float, bool)) else None
+
+
 def _resolve_ref(root, ref):
     p = Path(ref).expanduser()
     return p if p.is_absolute() else Path(root) / p
@@ -599,6 +613,13 @@ def validate_brief(brief, root, store=None):
         return ["the brief must be a JSON object"], []
     if brief.get("schema") != SCHEMA_BRIEF:
         E("schema must be %s" % SCHEMA_BRIEF)
+    # The author approves the view, so the raw text may hold nothing the view hides or reorders.
+    for field, text in _strings(brief):
+        bad = control_chars(text)
+        if bad:
+            E("%s holds %s (%s), which the brief view would hide; remove %s" % (
+                field, "a control or invisible character" if len(bad) == 1 else "control or invisible characters",
+                ", ".join(bad[:4]) + (" and more" if len(bad) > 4 else ""), "it" if len(bad) == 1 else "them"))
     for k in ("working_title", "publication", "register", "goal", "call_to_action", "angle"):
         if not _nonempty(brief.get(k)):
             E("%s must be a non-empty string" % k)
@@ -637,7 +658,7 @@ def validate_brief(brief, root, store=None):
     elif person not in PERSONS:
         E("person must be one of %s" % ", ".join(PERSONS))
     pr = brief.get("priority")
-    if pr is not None and (not isinstance(pr, list) or sorted(pr) != sorted(PRIORITY_ITEMS)):
+    if pr is not None and not _priority_ok(pr):
         E("priority must list %s once each, in the order they give way last to first "
           "(the default is %s)" % (", ".join(PRIORITY_ITEMS), ", ".join(DEFAULT_PRIORITY)))
 
@@ -654,7 +675,7 @@ def validate_brief(brief, root, store=None):
                 continue
             iid = it.get("id")
             if not isinstance(iid, str) or not re.fullmatch(prefix + r"[1-9]\d*", iid):
-                E("%s id %r must look like %s1" % (where, iid, prefix))
+                E("%s id %s must look like %s1" % (where, _shown(iid), prefix))
                 continue
             if iid in seen:
                 E("%s repeats id %s" % (where, iid))
@@ -687,6 +708,9 @@ def validate_brief(brief, root, store=None):
                 E("%s quote must hold at least %d different words of the author's own" % (w, MIN_QUOTE_WORDS))
             if "ref" in o and not (_nonempty(o["ref"]) and len(o["ref"]) <= MAX_PATH_CHARS):
                 E(w + " ref must name where the author said it, in at most %d characters" % MAX_PATH_CHARS)
+            if "weight" in o:
+                E(w + " carries weight, but a stance item is the author's own and the writer always uses it; "
+                  "remove weight")
 
     facts = id_list("facts", "F")
     if isinstance(brief.get("facts"), list) and not brief["facts"]:
@@ -695,6 +719,9 @@ def validate_brief(brief, root, store=None):
         w = "fact %s" % f["id"]
         if not _nonempty(f.get("claim")):
             E(w + " claim must be a non-empty string")
+        if "origin" in f or "from" in f:
+            E(w + " carries %s, but a fact says where it comes from in source; remove %s" % (
+                "origin" if "origin" in f else "from", "origin" if "origin" in f else "from"))
         if not isinstance(f.get("verified"), bool):
             E(w + " verified must be true or false")
         src = f.get("source")
@@ -726,21 +753,23 @@ def validate_brief(brief, root, store=None):
                 try:
                     found = path.is_file()
                 except OSError as e:
-                    E("%s source.ref %s cannot be read (%s)" % (w, src["ref"], e.strerror or e))
+                    E("%s source.ref %s cannot be read (%s)" % (w, shown_path(src["ref"]), e.strerror or e))
                     continue
                 if not found:
-                    E("%s source.ref %s does not exist (resolved as %s)" % (w, src["ref"], path))
+                    E("%s source.ref %s does not exist (resolved as %s)" % (
+                        w, shown_path(src["ref"]), shown_path(path)))
                 else:
                     try:
                         body = path.read_text(encoding="utf-8")
                     except UnicodeDecodeError:
-                        W("%s source.ref %s is not UTF-8 text, so pv cannot confirm the quote" % (w, src["ref"]))
+                        W("%s source.ref %s is not UTF-8 text, so pv cannot confirm the quote" % (
+                            w, shown_path(src["ref"])))
                     except OSError as e:
-                        E("%s source.ref %s cannot be read (%s)" % (w, src["ref"], e.strerror or e))
+                        E("%s source.ref %s cannot be read (%s)" % (w, shown_path(src["ref"]), e.strerror or e))
                     else:
                         if normalize_ws(src["quote"]) not in normalize_ws(body):
                             E("%s source.quote is not in %s. Copy the line from the file exactly"
-                              % (w, src["ref"]))
+                              % (w, shown_path(src["ref"])))
         elif f.get("verified") is False:
             W(w + " is unverified. Any sentence that uses it blocks the gate")
         if "how" in f and not isinstance(f["how"], str):
@@ -761,15 +790,16 @@ def validate_brief(brief, root, store=None):
         elif _nonempty(a.get("path")):
             why = asset_path_problem(root, a["path"])
             if why:
-                E("%s path %s %s" % (w, a["path"], why))
+                E("%s path %s %s" % (w, shown_path(a["path"]), why))
         if a.get("status") not in ASSET_STATUSES:
             E("%s status must be one of %s" % (w, ", ".join(ASSET_STATUSES)))
         if a.get("status") == "ready" and _nonempty(a.get("path")) and not asset_path_problem(root, a["path"]):
             ok, why = asset_file_ok(root, a["path"])
             if not ok:
-                W("%s is marked ready but %s %s" % (w, a["path"], why))
+                W("%s is marked ready but %s %s" % (w, shown_path(a["path"]), why))
 
     fact_ids = {f["id"] for f in facts}
+    may_ids = {f["id"] for f in facts if f.get("weight") == "may"}
     stance_ids = {o["id"] for o in stance}
     asset_ids = {a["id"] for a in assets}
     outline = id_list("outline", "S")
@@ -789,11 +819,14 @@ def validate_brief(brief, root, store=None):
                 if x not in known:
                     E("%s names %s %s, which the brief does not define" % (
                         w, "stance item" if key == "facts" and x.startswith("O") else key[:-1], x))
+                elif key == "facts" and x in may_ids:
+                    W("%s lists %s, a may fact the writer can leave out, so the section may lose it; keep it out "
+                      "of the outline or make it must" % (w, x))
                 used.add(x)
-    near = {s["id"] for s in outline} | {s.get("heading") for s in outline}
+    near = {s["id"] for s in outline} | {s.get("heading") for s in outline if isinstance(s.get("heading"), str)}
     for a in assets:
         if _nonempty(a.get("near")) and a["near"] not in near:
-            W("asset %s near %r is not an outline id or heading" % (a["id"], a["near"]))
+            W("asset %s near %s is not an outline id or heading" % (a["id"], _shown(a["near"])))
     for f in sorted(fact_ids - used_f):
         W("fact %s is in no outline section" % f)
     for o in sorted(stance_ids - used_f):
@@ -817,16 +850,31 @@ def validate_brief(brief, root, store=None):
             elif quote_words(ap.get("quote")) < MIN_QUOTE_WORDS:
                 E("approval quote must hold at least %d different words of the author's own" % MIN_QUOTE_WORDS)
 
-    own = [f for f in facts if isinstance(f.get("source"), dict) and f["source"].get("type") == "author"]
-    if person == "first" and not own and not stance:
-        W("nothing of the author's own to say, the draft will read as a paraphrase of its sources (person is "
-          "first, with no fact of source type author and no stance item)")
-    must = [f for f in facts if f.get("weight", "must") == "must"]
-    if must and isinstance(ln, dict) and isinstance(ln.get("max"), int) and not isinstance(ln.get("max"), bool) \
-            and ln["max"] > 0 and ln["max"] / len(must) < MIN_WORDS_PER_MUST_FACT:
-        W("%d must facts in at most %d words leaves %d words per fact; mark some may or raise the length"
-          % (len(must), ln["max"], ln["max"] // len(must)))
+    for line in brief_callouts(brief):
+        W(line)
+    if facts and not [f for f in facts if f.get("weight", "must") == "must"]:
+        W("no fact is required, so the gate checks none; make the facts the piece cannot do without must")
     return errors, warnings
+
+
+def brief_callouts(brief):
+    """What the brief itself makes likely to go wrong, said wherever the brief is approved, written or gated."""
+    b = brief if isinstance(brief, dict) else {}
+    facts = [f for f in b.get("facts") or [] if isinstance(f, dict)] if isinstance(b.get("facts"), list) else []
+    stance = [o for o in b.get("stance") or [] if isinstance(o, dict)] if isinstance(b.get("stance"), list) else []
+    out = []
+    own = [f for f in facts if isinstance(f.get("source"), dict) and f["source"].get("type") == "author"]
+    if b.get("person") == "first" and not own and not stance:
+        out.append("nothing of the author's own to say, the draft will read as a paraphrase of its sources "
+                   "(person is first, with no fact of source type author and no stance item)")
+    must = [f for f in facts if f.get("weight", "must") == "must"]
+    ln = b.get("length")
+    mx = ln.get("max") if isinstance(ln, dict) else None
+    if must and isinstance(mx, int) and not isinstance(mx, bool) and mx > 0 \
+            and mx / len(must) < MIN_WORDS_PER_MUST_FACT:
+        out.append("%d must facts in at most %d words leaves %d words per fact; mark some may or raise the length"
+                   % (len(must), mx, mx // len(must)))
+    return out
 
 
 def _check_origin(item, where, E):
@@ -836,13 +884,33 @@ def _check_origin(item, where, E):
           "what the author said)" % where)
     elif origin == "derived" and not _nonempty(item.get("from")):
         E("%s is derived, so from must quote what the author said that it was written from" % where)
+    elif origin == "derived" and quote_words(item["from"]) < MIN_QUOTE_WORDS:
+        E("%s from must hold at least %d different words of the author's own, like any quote"
+          % (where, MIN_QUOTE_WORDS))
     elif origin == "author" and "from" in item:
         E("%s is the author's own words, so it carries no from" % where)
 
 
+def _priority_ok(pr):
+    return (isinstance(pr, list) and len(pr) == len(PRIORITY_ITEMS) and all(isinstance(x, str) for x in pr)
+            and set(pr) == set(PRIORITY_ITEMS))
+
+
 def priority(brief):
-    pr = (brief or {}).get("priority")
-    return list(pr) if isinstance(pr, list) and sorted(pr) == sorted(PRIORITY_ITEMS) else list(DEFAULT_PRIORITY)
+    pr = brief.get("priority") if isinstance(brief, dict) else None
+    return list(pr) if _priority_ok(pr) else list(DEFAULT_PRIORITY)
+
+
+def _strings(obj, where=""):
+    """(field, text) for every string in a JSON value, the field written as facts[0].source.quote."""
+    if isinstance(obj, str):
+        yield where or "(the value)", obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _strings(v, "%s.%s" % (where, k) if where else str(k))
+    elif isinstance(obj, list):
+        for n, v in enumerate(obj):
+            yield from _strings(v, "%s[%d]" % (where, n))
 
 
 def origin_counts(brief):
@@ -860,8 +928,10 @@ def origin_counts(brief):
 def support_sheet(brief):
     """What a unit may rest on, by id: every fact and every stance item of the brief."""
     out = {}
+    b = brief if isinstance(brief, dict) else {}
     for key in ("facts", "stance"):
-        for it in (brief or {}).get(key) or []:
+        items = b.get(key)
+        for it in items if isinstance(items, list) else []:
             if isinstance(it, dict) and isinstance(it.get("id"), str):
                 out[it["id"]] = it
     return out
@@ -871,7 +941,8 @@ def brief_ids(brief):
     out = set()
     if isinstance(brief, dict):
         for key in ("requirements", "stance", "facts", "assets"):
-            for it in brief.get(key) or []:
+            items = brief.get(key)
+            for it in items if isinstance(items, list) else []:
                 if isinstance(it, dict) and isinstance(it.get("id"), str):
                     out.add(it["id"])
     return out
@@ -880,7 +951,8 @@ def brief_ids(brief):
 def load_valid_brief(piece, store=None):
     brief = piece.brief()
     if brief is None:
-        raise PvError("piece %s has no brief yet; write %s in the brief format" % (piece.slug, piece.brief_file))
+        raise PvError("piece %s has no brief yet; write %s in the brief format" % (
+            piece.slug, shown_path(piece.brief_file)))
     return brief
 
 
@@ -1228,7 +1300,7 @@ def _validate_findings(inst, art, ctx, P):
             ok = False
         else:
             seen.add(fid)
-        if f.get("code") not in codes:
+        if _h(f.get("code")) not in codes:
             P("%s code %r is not accepted for %s (expected %s)" % (w, f.get("code"), inst, code_hint))
             ok = False
         sevs = FINDING_SEVERITIES
@@ -1380,7 +1452,10 @@ def _validate_dispositions(art, ctx, P, required, located):
             P(w + " must be an object")
             continue
         cid = d.get("candidate")
-        w = "%s (%s)" % (w, cid) if isinstance(cid, str) else w
+        if not isinstance(cid, str):
+            P("%s candidate must be the id of a candidate in pv check, a string" % w)
+            continue
+        w = "%s (%s)" % (w, cid)
         good = True
         if cid not in cands:
             if cid in others:
@@ -1422,7 +1497,7 @@ def _validate_dispositions(art, ctx, P, required, located):
             out.append(dict(d, check={"code": c["code"], "line": c["line"], "start": c["start"],
                                       "end": c["end"], "excerpt": c["excerpt"]}))
     if required:
-        missing = sorted(set(cands) - seen - {d.get("candidate") for d in disp if isinstance(d, dict)})
+        missing = sorted(set(cands) - seen - {_h(d.get("candidate")) for d in disp if isinstance(d, dict)})
         if missing:
             P("dispositions is missing %s. Every candidate in pv check gets one disposition"
               % ", ".join(missing))
@@ -1446,7 +1521,7 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             continue
         para = p.get("para")
         if not isinstance(para, int) or isinstance(para, bool) or para not in want:
-            if para in every:
+            if _h(para) in every:
                 P("%s para %d holds no prose (a heading, caption or table), so it gets no voice question; "
                   "leave it out" % (w, para))
             else:
@@ -1501,6 +1576,37 @@ def _weak_no(f):
             and (f.get("analogy") is True or (ev and all(str(e).startswith("corpus:") for e in ev))))
 
 
+def paragraph_answers(art):
+    """{para: (answer, why)} for the well-formed paragraph entries of a voice or external artifact."""
+    out = {}
+    paras = (art or {}).get("paragraphs") if isinstance(art, dict) else None
+    for p in paras if isinstance(paras, list) else []:
+        if isinstance(p, dict) and isinstance(p.get("para"), int) and p.get("would_author_write_it") in VOICE_ANSWERS:
+            out.setdefault(p["para"], (p["would_author_write_it"], p.get("why")))
+    return out
+
+
+def _para_names(paras):
+    paras = sorted(paras)
+    if len(paras) == 1:
+        return "paragraph %d" % paras[0]
+    return "paragraphs %s and %d" % (", ".join(str(x) for x in paras[:-1]), paras[-1])
+
+
+def paragraph_tally(art):
+    """The paragraph answers in one phrase, such as 9 of 11 paragraphs yes, 2 cannot tell (paragraphs 4 and 7)."""
+    ans = paragraph_answers(art)
+    if not ans:
+        return "no paragraph answers"
+    yes = [p for p, (a, _) in ans.items() if a == "yes"]
+    out = ["%d of %d paragraphs yes" % (len(yes), len(ans))]
+    for kind in ("no", "cannot tell"):
+        ps = [p for p, (a, _) in ans.items() if a == kind]
+        if ps:
+            out.append("%d %s (%s)" % (len(ps), kind, _para_names(ps)))
+    return ", ".join(out)
+
+
 def _validate_overall(art, P, required):
     ov = art.get("overall")
     if ov is None and not required:
@@ -1508,6 +1614,20 @@ def _validate_overall(art, P, required):
     if not isinstance(ov, dict):
         P('overall must be {"answer", "confidence", "reasons", "corpus_gap"}: what you think of the whole draft')
         return
+    # A yes for the whole draft has to agree with the paragraphs it is made of.
+    if ov.get("answer") == "yes":
+        ans = paragraph_answers(art)
+        nos = [p for p, (a, _) in ans.items() if a == "no"]
+        unsure = [p for p, (a, _) in ans.items() if a == "cannot tell"]
+        if ov.get("confidence") == "low":
+            P("overall.answer is yes with confidence low; a low-confidence yes is cannot tell, so answer cannot "
+              "tell and say in corpus_gap what is missing")
+        elif nos:
+            P("overall.answer is yes, but %s %s no; a draft holding a paragraph the author would not write is "
+              "not a yes" % (_para_names(nos), "says" if len(nos) == 1 else "say"))
+        elif ans and len(unsure) * 3 > len(ans):
+            P("overall.answer is yes, but %d of %d prose paragraphs are cannot tell, more than a third, so the "
+              "honest overall is cannot tell" % (len(unsure), len(ans)))
     if ov.get("answer") not in VOICE_ANSWERS:
         P("overall.answer %r must be yes, no or cannot tell" % ov.get("answer"))
     if ov.get("confidence") not in CONFIDENCES:
@@ -1527,7 +1647,7 @@ def _validate_voice(inst, art, ctx, P):
     located = _validate_findings(inst, art, ctx, P)
     disp = _validate_dispositions(art, ctx, P, inst == "voice", located)
     _validate_paragraphs(art, ctx, P, located, include_corpus)
-    _validate_overall(art, P, inst == "voice")
+    _validate_overall(art, P, True)
     return {"dispositions": disp} if disp or inst == "voice" else {}
 
 
@@ -1548,7 +1668,7 @@ def _validate_facts(art, ctx, P):
             continue
         un = e.get("unit")
         if not isinstance(un, int) or isinstance(un, bool) or un not in units:
-            if un in all_units:
+            if _h(un) in all_units:
                 P("%s unit %d is a %s, which the map leaves out" % (w, un, all_units[un].kind))
             else:
                 P("%s unit %r is not a unit number of this draft (pv segment --json lists them)" % (w, un))
@@ -1575,6 +1695,9 @@ def _validate_facts(art, ctx, P):
                 P("%s names %s, which is neither a fact nor a stance item of the brief" % (w, fid))
         if cls == "supported" and not fl:
             P(w + " is supported, so facts must name the fact or stance ids that support it")
+        if cls == "supported" and len(fl) > MAX_UNIT_IDS:
+            P("%s cites %d ids, more than %d. A sentence that states four facts is a list; split it or cite what "
+              "it states" % (w, len(fl), MAX_UNIT_IDS))
         if cls == "connective" and not _nonempty(e.get("why")):
             P(w + " is connective, so why must say why the bridge cannot be joined to a neighbor")
         if cls == "structure":
@@ -1586,7 +1709,7 @@ def _validate_facts(art, ctx, P):
                   % (w, STRUCTURE_WHY_MAX))
             if fl:
                 P(w + " is structure, so it names no facts")
-        if cls in BAD_CLASS_CODE:
+        if _h(cls) in BAD_CLASS_CODE:
             code = BAD_CLASS_CODE[cls]
             if not any(f["code"] == code and u.line <= f["line"] <= u.end_line for f, _ in located):
                 P("%s is classed %s, but no %s finding sits on line %s" % (
@@ -1595,6 +1718,29 @@ def _validate_facts(art, ctx, P):
     if missing:
         P("map is missing unit %s. Every sentence, list-item, table-cell and caption unit is mapped"
           % _ids(missing))
+    # A must fact the reader could not find stated is reported once. It is never reported while a unit states it.
+    blist = (ctx.brief or {}).get("facts")
+    must = {f["id"] for f in blist if isinstance(f, dict) and isinstance(f.get("id"), str)
+            and f.get("weight", "must") == "must"} if isinstance(blist, list) else set()
+    stated = {x for e in m if isinstance(e, dict) and e.get("class") == "supported"
+              and isinstance(e.get("facts"), list) for x in e["facts"] if isinstance(x, str)}
+    reported = set()
+    for f, _ in located:
+        if f["code"] != "FACT-MISSING":
+            continue
+        w = "finding %s" % f["id"]
+        ids = [x for x in f.get("evidence") or [] if x in must]
+        if f["severity"] != "block":
+            P(w + " is FACT-MISSING, so its severity is block")
+        if len(ids) != 1:
+            P("%s is FACT-MISSING, so its evidence names exactly one must fact of the brief (it names %s)"
+              % (w, _ids(ids) or "none"))
+            continue
+        if ids[0] in stated:
+            P("%s reports %s missing, but a supported unit of the map states it" % (w, ids[0]))
+        if ids[0] in reported:
+            P("%s reports %s missing a second time" % (w, ids[0]))
+        reported.add(ids[0])
     return {}
 
 
@@ -1795,7 +1941,7 @@ def _validate_requirements(art, ctx, P):
             P(w + " must be an object")
             continue
         aid = a.get("id")
-        if aid not in known:
+        if _h(aid) not in known:
             P("%s id %r is not an asset of the brief (the brief has %s)" % (w, aid, _ids(known) or "none"))
             continue
         w = "assets[%d] (%s)" % (n, aid)
@@ -1918,7 +2064,7 @@ def validate_artifact(inst, art, ctx):
     if inst not in INSTRUMENTS or inst == "check":
         raise PvError("instrument %s is not a reader instrument" % inst)
     if not ctx.draft.exists:
-        P("the draft %s does not exist" % ctx.draft.path)
+        P("the draft %s does not exist" % shown_path(ctx.draft.path))
         return P.items, {}
     if not _common(inst, art, ctx, P):
         return P.items, {}
@@ -2083,7 +2229,7 @@ def _store_artifact(piece, draft, inst, payload, source):
 def ingest_check(piece, draft, art, source, store=None):
     P = Problems()
     if not draft.exists:
-        raise Rejected("check", source, ["the draft %s does not exist" % draft.path])
+        raise Rejected("check", source, ["the draft %s does not exist" % shown_path(draft.path)])
     store = resolve_store(store)
     fresh = C.check_with_voice(draft.text, store, path=str(draft.path), source_sha=draft.sha)
     fj = fresh.to_json()
@@ -2095,7 +2241,10 @@ def ingest_check(piece, draft, art, source, store=None):
         P("draft_sha256 %s is not the current draft's %s; run pv check <draft> --json again"
           % (str(art.get("draft_sha256"))[:12], fj["draft_sha256"][:12]))
     key = lambda f: (f.get("code"), f.get("line"), f.get("severity"), f.get("excerpt"))
-    theirs = [key(f) for f in art.get("findings") or [] if isinstance(f, dict)]
+    if not isinstance(art.get("findings"), list):
+        P("findings must be the list pv check --json prints")
+    theirs = [key(f) for f in art.get("findings") if isinstance(f, dict)] if isinstance(art.get("findings"), list) \
+        else []
     ours = [key(f) for f in fresh.findings]
     if not P and theirs != ours:
         P("the findings differ from a fresh pv check of this draft with the current voice (%d in the file, %d "
@@ -2122,11 +2271,11 @@ def ingest(inst, path_or_obj, draft_path, store=None, source=None):
         try:
             art = json.loads(Path(path_or_obj).read_text(encoding="utf-8"))
         except FileNotFoundError:
-            raise PvError("no such file %s" % path_or_obj)
+            raise PvError("no such file %s" % shown_path(path_or_obj))
         except (ValueError, UnicodeDecodeError) as e:
             raise Rejected(inst, source, ["the file is not valid JSON (%s)" % e])
         except OSError as e:
-            raise PvError("cannot read %s (%s)" % (path_or_obj, e.strerror or e))
+            raise PvError("cannot read %s (%s)" % (shown_path(path_or_obj), e.strerror or e))
     else:
         art, source = path_or_obj, source or "(in memory)"
     if inst == "check":
@@ -2210,7 +2359,10 @@ def finding_sha(inst, f, art=None):
     are renumbered on every run. For the external status it is the status, the
     detail and the reader of the stored run.
     """
-    if inst == "external" and f is None:
+    if inst == "external" and f == "disagree":
+        v, e = art
+        body = {"disagree": [(v or {}).get("overall"), (e or {}).get("overall")]}
+    elif inst == "external" and f is None:
         a = art or {}
         body = {"status": a.get("status"), "detail": a.get("detail"),
                 "model": (a.get("reader") or {}).get("model") if isinstance(a.get("reader"), dict) else None}
@@ -2279,10 +2431,10 @@ def waive(finding_id, quote, draft_path=None):
         if not d.exists:
             continue
         arts = load_artifacts(p, d.sha)
-        if inst == "external" and local == "status":
+        if inst == "external" and local in ("status", "disagree"):
             a = arts.get("external")
             if a is not None:
-                matches.append((p, d, None, a))
+                matches.append((p, d, None, a if local == "status" else (arts.get("voice"), a)))
             continue
         if inst == "voice" and local == "overall":
             a = arts.get("voice")
@@ -2317,6 +2469,16 @@ def waive(finding_id, quote, draft_path=None):
         entry = {"finding": finding_id, "instrument": "voice", "id": "overall", "code": None, "line": None,
                  "excerpt": None, "severity": None, "message": (a.get("overall") or {}).get("corpus_gap"),
                  "overall_answer": ans, "finding_sha": finding_sha("voice", None, a)}
+    elif inst == "external" and local == "disagree":
+        dis = disagreement(*a)
+        if dis is None:
+            raise PvError("the voice reader and the external reader do not disagree on this draft; there is "
+                          "nothing to waive")
+        if waiver_for(waivers, "external", "disagree", a):
+            raise PvError("the disagreement of the two voice readers on this draft is already waived")
+        entry = {"finding": finding_id, "instrument": "external", "id": "disagree", "code": None, "line": None,
+                 "excerpt": None, "severity": None, "message": dis,
+                 "finding_sha": finding_sha("external", "disagree", a)}
     elif inst == "external" and local == "status":
         if a.get("status") == "ok":
             raise PvError("the external reader's status is ok for this draft; there is nothing to waive")
@@ -2577,11 +2739,13 @@ def evaluate(piece, store=None):
                 "zero open block findings across the readers", "every check candidate dispositioned",
                 "fact map covers every unit", "connective share within dials", "connective run within dials",
                 "zero unsupported, filler or fabricated units", "no unit uses an unverified fact",
-                "every must fact carried by the draft", "every requirement met", "every asset file exists", "every asset referenced in the draft",
+                "every must fact carried by the draft", "every requirement met", "every asset file exists",
+                "every asset referenced in the draft",
                 "the voice reader says the draft sounds like the author", "cold reader would act"):
             add(name, False, "no draft")
         if dials["external"].get("enabled"):
             add("external reader ok", False, "no draft")
+            add("the two voice readers agree", False, "no draft")
         return res
     res.draft = draft
 
@@ -2719,9 +2883,17 @@ def evaluate(piece, store=None):
         must_out = [f["id"] for f in sheet if f.get("weight", "must") == "must" and f["id"] not in carried]
         may_out = [f["id"] for f in sheet if f.get("weight") == "may" and f["id"] not in carried]
         n_must = sum(1 for f in sheet if f.get("weight", "must") == "must")
-        add("every must fact carried by the draft", not must_out,
-            ("%s not carried by any supported unit" % _ids(must_out, 8) if must_out else
-             "%s carried" % _plural(n_must, "must fact")) +
+        reported = [r for r in rows if r["instrument"] == "facts" and r["code"] == "FACT-MISSING"
+                    and r["status"] == "open"]
+        gone = sorted({e for r in reported for e in r["evidence"]})
+        parts = []
+        if must_out:
+            parts.append("%s not carried by any supported unit" % _ids(must_out, 8))
+        if gone:
+            parts.append("the facts reader reports %s missing (%s)" % (
+                _ids(gone, 8), ", ".join(r["id"] for r in reported[:4])))
+        add("every must fact carried by the draft", not must_out and not gone,
+            ("; ".join(parts) if parts else "%s carried" % _plural(n_must, "must fact")) +
             (", may fact %s left out" % _ids(may_out, 8) if may_out else ""))
 
     req = arts.get("requirements")
@@ -2762,18 +2934,19 @@ def evaluate(piece, store=None):
         ov = voice_art.get("overall") if isinstance(voice_art.get("overall"), dict) else {}
         ans, conf = ov.get("answer"), ov.get("confidence")
         reasons = overall_reasons(ov)
+        tally = paragraph_tally(voice_art)
         if ans == "yes":
-            add(name, True, "yes, confidence %s, because %s" % (conf, reasons))
+            add(name, True, "yes, confidence %s, %s, because %s" % (conf, tally, reasons))
         elif ans == "cannot tell":
             ov_w = waiver_for(waivers, "voice", None, voice_art)
             gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
             if ov_w is not None:
-                add(name, True, 'cannot tell, waived by the author with the words "%s"; corpus gap %s' % (
-                    printable(ov_w.get("quote"), QUOTE_LIMIT), gap))
+                add(name, True, 'cannot tell, confidence %s, %s, waived by the author with the words "%s"; '
+                                'corpus gap %s' % (conf, tally, printable(ov_w.get("quote"), QUOTE_LIMIT), gap))
             else:
-                add(name, False, "cannot tell, confidence %s; corpus gap %s" % (conf, gap))
+                add(name, False, "cannot tell, confidence %s, %s; corpus gap %s" % (conf, tally, gap))
         else:
-            add(name, False, "%s, confidence %s, because %s" % (ans, conf, reasons))
+            add(name, False, "%s, confidence %s, %s, because %s" % (printable(ans, 20), conf, tally, reasons))
 
     cold = arts.get("coldread")
     if cold is None:
@@ -2784,7 +2957,7 @@ def evaluate(piece, store=None):
         add("cold reader would act", act == "yes", "would_i_act is %s" % act if act == "yes" else
             'would_i_act is %s, "%s"' % (act, printable(ans_c.get("why"), DETAIL_LIMIT)))
 
-    ext_w = None
+    ext_w = dis_w = None
     if ext_trust is not None:
         ext = arts.get("external")
         if ext is None:
@@ -2796,19 +2969,35 @@ def evaluate(piece, store=None):
             ext_w = waiver_for(waivers, "external", None, ext)
             how = ran_line(ext)
             if st == "ok":
-                add("external reader ok", True, "ok, %s; %s" % (how, ext_trust[1]))
+                eo = ext.get("overall") if isinstance(ext.get("overall"), dict) else {}
+                add("external reader ok", True, "ok, answer %s, confidence %s, %s; %s; %s" % (
+                    printable(eo.get("answer"), 20), printable(eo.get("confidence"), 20), paragraph_tally(ext), how,
+                    ext_trust[1]))
             elif ext_w is not None:
                 add("external reader ok", True, '%s, waived by the author with the words "%s"; %s' % (
                     st, printable(ext_w.get("quote"), QUOTE_LIMIT), how))
             else:
                 add("external reader ok", False, '%s, "%s"; %s' % (st, printable(ext.get("detail"), DETAIL_LIMIT),
                                                                     how))
+        # Two readers of the same voice that split on the whole draft are something the author settles.
+        dis = disagreement(arts.get("voice"), ext)
+        if dis is None:
+            add("the two voice readers agree", True, "voice %s, external %s" % voice_pair(arts.get("voice"), ext))
+        else:
+            dis_w = waiver_for(waivers, "external", "disagree", (arts.get("voice"), ext))
+            if dis_w is not None:
+                add("the two voice readers agree", True, 'the two voice readers disagree (%s), waived by the author '
+                    'with the words "%s"' % (dis, printable(dis_w.get("quote"), QUOTE_LIMIT)))
+            else:
+                add("the two voice readers agree", False, "the two voice readers disagree (%s); the author "
+                    "settles it in the draft or with pv waive external:disagree" % dis)
     else:
         old = raw_arts.get("external")
         add("external reader ok", True, "not required, external.enabled is false" if old is None else
             "not required now, but an external read exists for this draft with status %s" % old.get("status"))
 
     # Information the author reads before the waivers. None of it fails the gate.
+    res.info.extend(brief_callouts(brief))
     unchecked = unchecked_facts(brief, piece.root)
     if unchecked:
         res.info.append("%s on a source pv could not check: %s" % (
@@ -2836,6 +3025,11 @@ def evaluate(piece, store=None):
         res.waivers.append({"id": "voice:overall", "instrument": "voice", "severity": None,
                             "code": "VOICE-CANNOT-TELL", "line": None, "excerpt": gap, "message": gap,
                             "quote": ov_w.get("quote"), "at": ov_w.get("at")})
+    if dis_w is not None:
+        res.waivers.append({"id": "external:disagree", "instrument": "external", "severity": None,
+                            "code": "EXTERNAL-DISAGREE", "line": None, "excerpt": None,
+                            "message": disagreement(arts.get("voice"), arts.get("external")),
+                            "quote": dis_w.get("quote"), "at": dis_w.get("at")})
     if ext_w is not None:
         ext = arts.get("external")
         res.waivers.append({"id": "external:status", "instrument": "external", "severity": None,
@@ -2847,6 +3041,27 @@ def evaluate(piece, store=None):
         res.info.append("%s recorded for this draft %s no current finding and %s not count" % (
             _plural(orphan, "waiver"), "matches" if orphan == 1 else "match", "does" if orphan == 1 else "do"))
     return res
+
+
+def voice_pair(voice_art, ext_art):
+    def answer(a):
+        ov = a.get("overall") if isinstance(a, dict) else None
+        return printable(ov.get("answer"), 20) if isinstance(ov, dict) else "no answer"
+    if not isinstance(ext_art, dict) or ext_art.get("status") != "ok":
+        return answer(voice_art), "has no answer, its status is %s" % (
+            printable(ext_art.get("status"), 20) if isinstance(ext_art, dict) else "missing")
+    return answer(voice_art), answer(ext_art)
+
+
+def disagreement(voice_art, ext_art):
+    """What the two readers split on, when the voice reader says yes and the external reader says no, else None."""
+    if not isinstance(ext_art, dict) or ext_art.get("status") != "ok" or not isinstance(voice_art, dict):
+        return None
+    v, e = voice_art.get("overall"), ext_art.get("overall")
+    if not (isinstance(v, dict) and isinstance(e, dict)) or v.get("answer") != "yes" or e.get("answer") != "no":
+        return None
+    return "voice yes with confidence %s, external no with confidence %s" % (
+        printable(v.get("confidence"), 20), printable(e.get("confidence"), 20))
 
 
 def ran_line(ext):
@@ -3093,7 +3308,10 @@ def artifact_rules(inst, ctx):
         r.append("`overall` is %s. It gives your answer for the whole draft in `answer` (`yes`, `no` or `cannot "
                  "tell`), your `confidence` (`high`, `medium` or `low`), one to three `reasons` and `corpus_gap`, "
                  "which says what the corpus lacks to tell and is empty when it was enough. The gate fails on `no` "
-                 "and on `cannot tell`." % ("required" if inst == "voice" else "optional here, in the same form"))
+                 "and on `cannot tell`." % "required")
+        r.append("`overall.answer` agrees with the paragraphs. It cannot be `yes` while any paragraph is `no`, "
+                 "while more than a third of the paragraphs are `cannot tell` or with confidence `low`; each of "
+                 "those is a `cannot tell` or a `no`.")
     if inst == "external":
         r.append("`status` is `ok` and `detail` may be empty. pv sets these itself when the reply cannot be used.")
     if inst == "facts":
@@ -3104,7 +3322,13 @@ def artifact_rules(inst, ctx):
               "`class` is one of six. A `supported` unit names its fact ids (F) or stance ids (O), since an "
               "opinion of the author's stance supports a unit the way a fact does.",
               "A fact of weight `may` can be left out of the draft for length. Raise no finding for its absence. "
-              "Every fact of weight `must` is carried by at least one `supported` unit, or the gate fails."]
+              "Every fact of weight `must` is carried by at least one `supported` unit, or the gate fails.",
+              "A unit is supported by a fact only when the unit itself asserts what the fact's claim says. Cite "
+              "nothing the unit merely touches, mentions or sits near. A `supported` unit cites at most %d ids; a "
+              "sentence that states four facts is a list, so it is split in the draft." % MAX_UNIT_IDS,
+              "A must fact that no unit states is reported, never papered over. Raise one `FACT-MISSING` finding "
+              "for it, `block`, with that fact's id alone in `evidence`, on the line where the draft should have "
+              "stated it. An open `FACT-MISSING` fails the gate."]
         r += ["`%s` means %s." % (c, d) for c, d in FACT_CLASS_DEFS]
         r += ["A unit classed `unsupported`, `filler` or `fabricated-experience` has a `block` finding with code "
               "`FACT-UNSUPPORTED`, `FACT-FILLER` or `FACT-FABRICATED` on its line.",
@@ -3114,7 +3338,8 @@ def artifact_rules(inst, ctx):
               "source in the message.",
               _example_line(d)]
     if inst == "requirements":
-        r += ["`evidence` is optional. Any id in it is a requirement, fact or asset id of the brief.",
+        r += ["`evidence` is optional. Any id in it is a requirement (Q), fact (F), stance (O) or asset (A) id of "
+              "the brief.",
               "`requirements` holds exactly one entry per requirement of the brief. A met requirement lists "
               "its lines in `where`. An unmet one has a `REQ-UNMET` finding citing its id.",
               "A requirement of kind `ban` is met by what the draft leaves out, so a met ban may have an empty "
@@ -3233,7 +3458,7 @@ def cmd_piece_list(args):
 def cmd_piece_find(args):
     p = find_piece(args.path)
     if p is None:
-        raise PvError("no piece owns %s" % args.path)
+        raise PvError("no piece owns %s" % shown_path(args.path))
     if args.json:
         _out(safe_json({"slug": p.slug, "draft": p.draft_rel, "dir": str(p.dir)}))
     else:
@@ -3296,6 +3521,8 @@ def cmd_brief_approve(args):
     title = (p.brief() or {}).get("working_title")
     _out('AUTHOR DECISION approve the brief of piece %s, "%s", sha %s' % (p.slug, printable(title, 80),
                                                                           ap["brief_sha"][:12]))
+    for line in brief_callouts(p.brief()):
+        _out("NOTE " + line)
     _out('approved the brief with the words "%s"' % printable(ap["quote"], QUOTE_LIMIT))
     own, derived = origin_counts(p.brief())
     if derived == 1:
@@ -3390,9 +3617,10 @@ def cmd_audit_status(args):
             if waiver_for(waivers, "external", None, arts[inst]):
                 word += ", waived by the author"
         _out("%-13s %-7s  %s" % (inst, word, counts))
-    ov = overall_line(arts.get("voice"))
-    if ov:
-        _out(ov)
+    for reader in ("voice", "external"):
+        ov = overall_line(arts.get(reader), reader)
+        if ov:
+            _out(ov)
     res = evaluate(p, store)
     _out("author waivers %d" % len(res.waivers))
     return 0
@@ -3402,13 +3630,20 @@ def overall_reasons(ov):
     return "; ".join(printable(x, DETAIL_LIMIT) for x in (ov or {}).get("reasons") or []) or "no reason given"
 
 
-def overall_line(art):
-    """One line for what the voice reader thinks of the whole draft, or None without an overall answer."""
-    ov = (art or {}).get("overall")
+def paragraph_lines(art):
+    """One line for each paragraph the reader did not answer yes, with the reader's why."""
+    return ["  paragraph %d %s - %s" % (p, a, printable(why, DETAIL_LIMIT) or "no reason given")
+            for p, (a, why) in sorted(paragraph_answers(art).items()) if a != "yes"]
+
+
+def overall_line(art, reader="voice"):
+    """One line for what a voice reader thinks of the whole draft, or None without an overall answer."""
+    ov = art.get("overall") if isinstance(art, dict) else None
     if not isinstance(ov, dict):
         return None
-    line = "overall voice answer %s, confidence %s, because %s" % (printable(ov.get("answer"), 20),
-                                                            printable(ov.get("confidence"), 20), overall_reasons(ov))
+    line = "overall " + reader + " answer %s, confidence %s, %s, because %s" % (
+        printable(ov.get("answer"), 20), printable(ov.get("confidence"), 20), paragraph_tally(art),
+        overall_reasons(ov))
     gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
     return line + ("; corpus gap %s" % gap if gap else "")
 
@@ -3447,7 +3682,7 @@ def cmd_findings(args):
     p = piece_for_draft(args.draft)
     d = Draft(p.draft_path)
     if not d.exists:
-        raise PvError("the draft %s does not exist" % p.draft_rel)
+        raise PvError("the draft %s does not exist" % shown_path(p.draft_rel))
     rows, arts, _, _ = collect_findings(p, d)
     shown = [r for r in rows if r["status"] == "open"] if args.open else rows
     missing = [i for i in READERS if i not in arts]
@@ -3455,9 +3690,15 @@ def cmd_findings(args):
         _out(safe_json({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
                          "missing": missing, "findings": shown}))
         return 0
-    ov = overall_line(arts.get("voice"))
-    if ov:
-        _out(ov)
+    said = False
+    for reader in ("voice", "external"):
+        ov = overall_line(arts.get(reader), reader)
+        if ov:
+            _out(ov)
+            for line in paragraph_lines(arts.get(reader)):
+                _out(line)
+            said = True
+    if said:
         _out("")
     for line in render_findings(shown):
         _out(line)

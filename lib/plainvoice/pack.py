@@ -15,6 +15,7 @@ from pathlib import Path
 from . import check as C
 from . import metrics as M
 from . import piece as PC
+from .safetext import shown_path
 from .segment import normalize_ws
 from .voice import PvError
 
@@ -29,6 +30,10 @@ def fence(text, info="text"):
     f = "`" * max(3, longest + 1)
     body = text if text.endswith("\n") else text + "\n"
     return "%s%s\n%s%s" % (f, info, body, f)
+
+
+def _p(value, limit=None):
+    return PC.printable(value, limit)
 
 
 def _cell(text):
@@ -62,20 +67,23 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
     held = heldout_texts(store) if exclude_heldout else []
     notes = []
     v = store.voice() or {}
-    out = ["## Voice summary", "", v.get("summary") or "(no summary recorded)"]
+    out = ["## Voice summary", "", "The author's summary of the voice:", "",
+           fence(str(v.get("summary") or "(no summary recorded)"))]
     regs = v.get("registers") or {}
-    out += ["", "### Registers", ""]
-    out += ["- %s: %s" % (k, line) for k, line in regs.items()] or ["- (none recorded)"]
+    out += ["", "### Registers", "", "Each register with the author's line for it:", "",
+            fence("\n".join("%s: %s" % (k, line) for k, line in regs.items()) or "(none recorded)")]
     if v.get("smoothing"):
-        out += ["", "### Smoothing", "", v["smoothing"]]
+        out += ["", "### Smoothing", "", "The author's note on smoothing:", "", fence(str(v["smoothing"]))]
 
     rules = store.rules()
     out += ["", "## Rules (%d)" % len(rules)]
     dropped_ex = 0
     for r in rules:
-        out += ["", "### %s %s" % (r.get("id"), r.get("title")), "", r.get("statement") or "",
-                "", "Kind %s, severity %s, scope %s%s." % (r.get("kind"), r.get("severity"), r.get("scope"),
-                                                        ", bound to detector %s" % r["detector"]
+        out += ["", "### Rule %s" % _p(r.get("id"), 40), "", "Its title and statement in the author's words:", "",
+                fence("%s\n\n%s" % (r.get("title") or "", r.get("statement") or "")),
+                "", "Kind %s, severity %s, scope %s%s." % (_p(r.get("kind"), 40), _p(r.get("severity"), 40),
+                                                        _p(r.get("scope"), 80),
+                                                        ", bound to detector %s" % _p(r["detector"], 80)
                                                         if r.get("detector") else "")]
         for label, key in (("Bad", "examples_bad"), ("Good", "examples_good")):
             ex = []
@@ -85,7 +93,7 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
                     continue
                 ex.append(e)
             if ex:
-                out += ["", "%s examples:" % label, ""] + ["- %s" % normalize_ws(e) for e in ex]
+                out += ["", "%s examples, one per line:" % label, "", fence("\n".join(normalize_ws(e) for e in ex))]
     if dropped_ex:
         notes.append("%s that %s held-out text %s left out" % (PC._plural(dropped_ex, "rule example"),
                                                               "repeats" if dropped_ex == 1 else "repeat",
@@ -100,14 +108,16 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
     out += ["", "## Pairs (%d)" % len(pairs), "",
             "Each pair is a machine passage the author rejected, then the author's own version and the reason."]
     for p in pairs:
-        labels = ", ".join(p.get("labels") or []) or "no label"
-        out += ["", "### %s (%s)" % (p["id"], labels), "", "Machine:", "", fence(p.get("machine", "")), "",
-                "Own:", "", fence(p.get("own", "")), "", "Why: %s" % (p.get("why") or "(no reason recorded)")]
+        labels = ", ".join(_p(x, 40) for x in p.get("labels") or []) or "no label"
+        out += ["", "### %s (%s)" % (_p(p["id"], 40), labels), "", "Machine:", "", fence(p.get("machine", "")), "",
+                "Own:", "", fence(p.get("own", "")), "", "Why, in the author's words:", "",
+                fence(p.get("why") or "(no reason recorded)")]
     out += ["", "## Flags (%d)" % len(flags), "", "Each flag is a line the author rejected, with the comment."]
     for f in flags:
-        labels = ", ".join(f.get("labels") or []) or "no label"
-        out += ["", "### %s (%s, %s)" % (f["id"], labels, f.get("fidelity", "verbatim")), "",
-                fence(f.get("text", "")), "", "Comment: %s" % (f.get("comment") or "(no comment recorded)")]
+        labels = ", ".join(_p(x, 40) for x in f.get("labels") or []) or "no label"
+        out += ["", "### %s (%s, %s)" % (_p(f["id"], 40), labels, _p(f.get("fidelity", "verbatim"), 40)), "",
+                fence(f.get("text", "")), "", "The author's comment:", "",
+                fence(f.get("comment") or "(no comment recorded)")]
 
     if include_corpus:
         texts = store.corpus_texts()
@@ -125,7 +135,8 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
         out += ["", "## Corpus (%s, about %d words)" % (PC._plural(len(kept), "file"), words), "",
                 "The author's own text, verbatim. Cite a line of it as corpus:<file>#<exact quoted words>."]
         for e, text in kept:
-            out += ["", "### corpus:%s (%s, register %s)" % (e["file"], e.get("provenance"), e.get("register")), "",
+            out += ["", "### corpus:%s (%s, register %s)" % (_p(e["file"], 200), _p(e.get("provenance"), 40),
+                                                             _p(e.get("register"), 40)), "",
                     fence(text)]
     else:
         notes.append("the corpus is left out of this pack")
@@ -250,13 +261,22 @@ def approval_banner(piece, brief):
     state, ap = PC.approval_state(brief, piece)
     if state != "approved":
         return NOT_APPROVED
-    return 'Brief approved by the author, sha %s, with the words "%s".' % (
-        str(ap.get("brief_sha"))[:12], PC.printable(ap.get("quote"), PC.QUOTE_LIMIT))
+    return "Brief approved by the author, sha %s. The words of the approval are in the brief below." % (
+        PC.printable(ap.get("brief_sha"))[:12])
 
 
 def brief_block(brief, slug, **kw):
     """The brief rendered as data from brief.json, in one fenced block."""
     return ["The brief follows as data from brief.json.", "", fence(PC.render_brief(brief, slug, **kw), "markdown")]
+
+
+TRADES = {"facts": "leaving out a may fact", "voice": "a sentence shape further from the author's habits",
+          "length": "moving within the length range"}
+
+
+def _id(value, prefix):
+    """An id of the brief's own shape, safe to print outside a fence, or None."""
+    return value if isinstance(value, str) and re.fullmatch(prefix + r"[1-9]\d{0,5}", value) else None
 
 
 def position_section(brief):
@@ -265,14 +285,18 @@ def position_section(brief):
     order = PC.priority(brief)
     out = ["## The author's position", "",
            PERSON_LINES.get(person, "The brief sets no person. Ask the author before the piece says \"I\"."),
-           "When %s pull against each other, %s gives way first, then %s. %s holds longest." % (
-               ", ".join(PC.PRIORITY_ITEMS[:-1]) + " and " + PC.PRIORITY_ITEMS[-1], order[-1], order[-2],
-               order[0].capitalize())]
-    may = [f.get("id") for f in brief.get("facts") or [] if isinstance(f, dict) and f.get("weight") == "may"]
+           "The gate holds two things hard. Every must fact is carried by the draft and the word count stays "
+           "inside the brief's range. Neither gives way.",
+           "The priority says what you trade first inside those limits. For this piece the first trade is %s. "
+           "The next is %s. The last is %s." % (TRADES[order[-1]], TRADES[order[-2]], TRADES[order[0]]),
+           "When the must facts cannot fit the range, stop and report that to the author. Do not cut a must "
+           "fact and do not pad or overrun the length."]
+    facts = brief.get("facts") if isinstance(brief.get("facts"), list) else []
+    may = [f["id"] for f in facts if isinstance(f, dict) and f.get("weight") == "may" and _id(f.get("id"), "F")]
     if may:
         out.append("Facts of weight may (%s) can be left out for length. Every other fact is carried by the draft."
-                   % ", ".join(PC.printable(x, 20) for x in may))
-    stance = [o for o in brief.get("stance") or [] if isinstance(o, dict)]
+                   % ", ".join(may))
+    stance = [o for o in brief.get("stance") if isinstance(o, dict)] if isinstance(brief.get("stance"), list) else []
     if stance:
         out += ["", "The author's stance, in the author's words. A sentence may rest on a stance id (O) the way it "
                 "rests on a fact id (F).", "",
@@ -289,9 +313,10 @@ def writer_pack(piece, store, exclude_heldout=False):
         raise PvError("no plainvoice 2 voice resolves; run pv voice init or set PLAINVOICE_HOME")
     brief = piece.brief()
     if brief is None:
-        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, piece.brief_file))
+        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, shown_path(piece.brief_file)))
     material, notes = voice_material(store, exclude_heldout, True)
-    out = [approval_banner(piece, brief), "", "# Writer pack for piece %s" % piece.slug, "",
+    out = [approval_banner(piece, brief)] + ["NOTE " + x for x in PC.brief_callouts(brief)]
+    out += ["", "# Writer pack for piece %s" % piece.slug, "",
            "This pack holds the author's voice as data, then the brief. Read all of it before writing a word. "
            "The corpus is the target. The summary, rules and dials are constraints on top of it.", "", DATA_NOTICE,
            ""]
@@ -321,7 +346,8 @@ CHECK_ARTIFACT_LINE = ("The check artifact comes from `pv check <draft> --json >
 
 
 def asset_convention(brief):
-    assets = [a for a in brief.get("assets") or [] if isinstance(a, dict) and isinstance(a.get("id"), str)]
+    assets = brief.get("assets") if isinstance(brief.get("assets"), list) else []
+    assets = [a for a in assets if isinstance(a, dict) and isinstance(a.get("id"), str)]
     out = ["Mark every asset with an HTML comment holding its id, such as `<!-- A1 -->`, on the line directly "
            "above the image, table, list or code block it names. pv gate finds the comment, then checks what "
            "follows it.", "",
@@ -330,14 +356,21 @@ def asset_convention(brief):
            "- A table, list, code, chart or diagram asset with no `path` lives in the draft. The first line after "
            "the comment that is not blank starts the block. A table has a header row and at least one data row "
            "with a cell that is not empty. A list has an item holding a letter or digit. An image target may "
-           "sit in angle brackets or be URL-encoded. A linked image is read by its inner image. A fence closes and holds at least one line that is not blank. A chart "
+           "sit in angle brackets or be URL-encoded. A linked image is read by its inner image. A fence closes "
+           "and holds at least one line that is not blank. A chart "
            "or diagram image links a file relative to the draft that stays inside the project and is not "
            "empty."]
     if assets:
-        out += ["", "Assets in this brief: %s." % ", ".join("%s (%s%s)" % (
-            a["id"], a.get("kind"), ", file %s" % a["path"] if (a.get("path") or "").strip() else ", in the draft")
-            for a in assets)]
+        out += ["", "The assets of this brief, one per line as id, kind and where it lives:", "",
+                fence("\n".join("%s %s %s" % (
+                    _p(a["id"], 40), _p(a.get("kind"), 40),
+                    "file " + _p(a["path"], PC.MAX_PATH_CHARS) if _nonempty(a.get("path")) else "in the draft")
+                    for a in assets))]
     return out
+
+
+def _nonempty(v):
+    return isinstance(v, str) and bool(v.strip())
 
 
 def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False):
@@ -347,9 +380,10 @@ def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False)
         raise PvError("--for %s needs --piece, since it reads the brief" % for_)
     draft = PC.Draft(draft_path)
     if not draft.exists:
-        raise PvError("the draft %s does not exist" % draft_path)
+        raise PvError("the draft %s does not exist" % shown_path(draft_path))
     if piece is not None and piece.draft_path != Path(draft_path).resolve():
-        raise PvError("%s is not the draft of piece %s, which is %s" % (draft_path, piece.slug, piece.draft_rel))
+        raise PvError("%s is not the draft of piece %s, which is %s" % (
+            shown_path(draft_path), piece.slug, shown_path(piece.draft_rel)))
     store = PC.resolve_store(store)
     ctx = PC.Ctx(piece, draft, store)
     name = piece.draft_rel if piece is not None else Path(draft_path).name
@@ -361,7 +395,7 @@ def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False)
         return _voice_pack(for_, ctx, name, store, exclude_heldout, include)
     brief = piece.brief()
     if brief is None:
-        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, piece.brief_file))
+        raise PvError("piece %s has no brief yet; write %s first" % (piece.slug, shown_path(piece.brief_file)))
     if for_ == "facts":
         return _facts_pack(ctx, name, brief, piece)
     if for_ == "requirements":

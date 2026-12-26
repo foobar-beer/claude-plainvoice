@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import check as C
 from . import evalx, metrics as M
-from .safetext import printable
+from .safetext import printable, shown_path
 from .segment import segment
 from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, resolve_path
 
@@ -56,9 +56,10 @@ def store_for(args, must_exist=True):
     path = Path(args.voice) if getattr(args, "voice", None) else resolve_path()
     s = Store(path)
     if must_exist and not s.exists():
-        raise PvError("no voice at %s; run pv voice init or pass --voice" % path)
+        raise PvError("no voice at %s; run pv voice init or pass --voice" % shown_path(path))
     if must_exist and not s.is_v2():
-        raise PvError("%s does not hold a plainvoice 2 voice (voice.json schema %s)" % (path, "plainvoice.voice.v1"))
+        raise PvError("%s does not hold a plainvoice 2 voice (voice.json schema %s)" % (
+            shown_path(path), "plainvoice.voice.v1"))
     return s
 
 
@@ -66,7 +67,8 @@ def _require_valid(s):
     errors, _ = s.validate()
     if errors:
         more = " and %d more" % (len(errors) - 1) if len(errors) > 1 else ""
-        raise PvError("the voice at %s is invalid (%s%s); run pv voice validate" % (s.path, errors[0], more))
+        raise PvError("the voice at %s is invalid (%s%s); run pv voice validate" % (
+            shown_path(s.path), errors[0], more))
     return s
 
 
@@ -680,7 +682,7 @@ def main(argv=None):
         err("pv: permission denied%s" % (" for %s" % where if where else ""))
         return 2
     except OSError as e:
-        err("pv: %s%s" % (e.strerror or e, " (%s)" % e.filename if e.filename else ""))
+        err("pv: %s%s" % (e.strerror or e, " (%s)" % shown_path(e.filename) if e.filename else ""))
         return 2
     except ValueError as e:
         # JSON that does not parse, a regex that does not compile, a value out of range.

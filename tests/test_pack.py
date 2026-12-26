@@ -186,7 +186,7 @@ class Packs(unittest.TestCase):
             self.assertIn(header, text)
         self.assertIn(norm(K.CORPUS_B), norm(text))
         self.assertIn("Machine:", text)
-        self.assertIn("Why: No journeys.", text)
+        self.assertIn("Why, in the author's words:\n\n```text\nNo journeys.\n```", text)
         self.assertIn('floor.long_dash = "block"', text)
         self.assertIn("I soak it ten minutes first or it glazes and stops cutting.", text)
         self.assertNoPrivate(text)
@@ -213,7 +213,8 @@ class Packs(unittest.TestCase):
         self.assertIn("## How the gate reads assets", text)
         self.assertIn("Mark every asset with an HTML comment holding its id, such as `<!-- A1 -->`, on the line "
                       "directly above the image, table, list or code block it names.", text)
-        self.assertIn("Assets in this brief: A1 (table, in the draft), A2 (screenshot, file img/angle.png).", text)
+        self.assertIn("The assets of this brief, one per line as id, kind and where it lives:\n\n```text\n"
+                      "A1 table in the draft\nA2 screenshot file img/angle.png\n```", text)
         self.assertIn("needs 80 to 600", text)
 
     def test_packs_say_how_the_check_artifact_is_made(self):
