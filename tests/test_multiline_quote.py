@@ -89,5 +89,13 @@ class NineLineQuote(unittest.TestCase):
                                                          "character (U+001B)")], errs)
 
 
+class Block(unittest.TestCase):
+    def test_line_ends_and_hidden_characters(self):
+        from plainvoice.safetext import printable_block
+        self.assertEqual(printable_block("a\r\nb\rc\nd"), "a\nb\nc\nd")
+        self.assertEqual(printable_block("  key:\tvalue  \n\x1b[2Jx\u202e\n\n"), "  key:\tvalue\n [2Jx")
+        self.assertEqual(printable_block(None), "")
+
+
 if __name__ == "__main__":
     unittest.main()
