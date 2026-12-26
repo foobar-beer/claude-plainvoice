@@ -100,14 +100,6 @@ class Opt:
         self.vword = index if vword is None else vword
 
 
-def label_of(spec, key):
-    """How to name an option in a reason, its short form when it has one."""
-    for c, (_, k) in spec.short.items():
-        if k == key:
-            return "-" + c
-    return "--" + key
-
-
 def parse(spec, words, start, ctx, permute=True):
     """(options, operand indexes) of words[start:], the GNU getopt way.
 
@@ -189,12 +181,27 @@ def parse(spec, words, start, ctx, permute=True):
     return opts, operands
 
 
+class Why(str):
+    """A reason phrase that remembers the path the option writes (value) or that it edits in place."""
+
+    value = None
+    inplace = False
+
+    def __mod__(self, args):
+        out = Why(str.__mod__(self, args))
+        out.value, out.inplace = self.value, self.inplace
+        return out
+
+
 def _first_write(spec, opts):
     """A reason template for the first option that writes or runs a program, else None."""
     for o in opts:
         what = spec.writes.get(o.key)
         if what:
-            return "`%%s %s` %s" % (o.label, what)
+            out = Why("`%%s %s` %s" % (o.label, what))
+            out.inplace = "in place" in what
+            out.value = None if out.inplace else o.value
+            return out
     return None
 
 
@@ -206,14 +213,15 @@ PURE = {"cat", "head", "tail", "ls", "grep", "egrep", "fgrep", "wc", "sha1sum", 
         "cut", "tac", "column", "od", "hexdump", "strings", "rev", "paste", "comm", "more", "fold", "fmt",
         "expand", "unexpand", "pr", "tr", "join", "seq", "zcat", "printenv", "id", "uname", "date", "whoami",
         "hostname", "which", "basename", "dirname", "realpath", "readlink", "pwd", "true", "false", "sleep",
-        "echo", "printf", "test", "["}
+        "echo", "printf", "test", "[", "ps", "df", "uptime", "free", "nproc", "tty", "groups", "locale",
+        "arch", "logname", "users"}
 
 
 # Readers that can write ----------------------------------------------------------
 
 SED = Spec("-n,--quiet,--silent -e=,--expression= -f=,--file= -l=,--line-length= -i?,--in-place? "
            "-E,-r,--regexp-extended -s,--separate -u,--unbuffered -z,--null-data,--zero-terminated "
-           "--debug --posix --sandbox --follow-symlinks --help --version",
+           "--debug --posix --sandbox --follow-symlinks -b,--binary --help --version",
            writes={"in-place": "edits the files it reads in place",
                    "file": "runs a sed script from a file the guard cannot read"})
 
@@ -309,6 +317,7 @@ LESS = Spec("-a,--search-skip-screen -A,--SEARCH-SKIP-SCREEN -b=,--buffers= -B,-
             "-x=,--tabs= -X,--no-init -y=,--max-forw-scroll= -z=,--window= -~,--tilde -#=,--shift= "
             "-k=,--lesskey-file= --follow-name --incsearch --line-num-width= --mouse --no-keypad --no-histdups "
             "--rscroll= --save-marks --status-col-width= --use-backslash --use-color --wordwrap --header= "
+            "-D=,--color= "
             "--exit-follow-on-close --redraw-on-quit --help",
             writes={"log-file": "writes what it shows to a log file",
                     "LOG-FILE": "writes what it shows to a log file",
@@ -457,6 +466,9 @@ FIND_WRITES = {"-delete": "deletes what it finds", "-exec": "runs a command on w
                "-fprint0": "writes its list to a file", "-fprintf": "writes its list to a file",
                "-fls": "writes its list to a file"}
 _NEWER_XY = re.compile(r"-newer[aBcmt][aBcmt]$")
+# Pure readers find -exec and -execdir may run. The command's own words are checked as a command too.
+FIND_EXEC_READERS = {"wc", "cat", "head", "tail", "grep", "egrep", "fgrep", "stat", "file", "md5sum", "sha1sum",
+                     "sha256sum", "sha512sum", "b2sum", "cksum", "ls", "jq", "nl", "od", "strings", "du"}
 
 
 def check_find(words, i, ctx):
@@ -475,6 +487,14 @@ def check_find(words, i, ctx):
         expr = True
         if not ctx.option_safe(w):
             raise Dynamic(t)
+        if t == "-exec" and k + 1 < n:
+            cmd = words[k + 1]
+            if not cmd.dynamic and cmd.text in FIND_EXEC_READERS:
+                end = next((j for j in range(k + 2, n) if words[j].text in (";", "+")), None)
+                if end is None:
+                    raise Unknown(t)
+                k = end + 1
+                continue
         if t in FIND_WRITES:
             return "`find %s` %s" % (t, FIND_WRITES[t])
         if t in FIND_ZERO:
@@ -558,43 +578,107 @@ def sed_script_writes(sc):
 _AWK_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
+AWK_QUIET_FILES = {"/dev/stderr", "/dev/stdout", "/dev/null"}
+
+
+def _awk_string_end(prog, i):
+    """The index after the string that opens at i."""
+    j, n = i + 1, len(prog)
+    while j < n and prog[j] != '"' and prog[j] != "\n":
+        j += 2 if prog[j] == "\\" else 1
+    return min(j + 1, n)
+
+
+def _awk_regex_end(prog, i):
+    """The index after the regex literal that opens at i, a / in a bracket expression included."""
+    j, n = i + 1, len(prog)
+    while j < n and prog[j] != "/" and prog[j] != "\n":
+        if prog[j] == "\\":
+            j += 2
+            continue
+        if prog[j] == "[":
+            j += 1
+            if j < n and prog[j] == "^":
+                j += 1
+            if j < n and prog[j] == "]":
+                j += 1
+            while j < n and prog[j] != "]" and prog[j] != "\n":
+                j += 2 if prog[j] == "\\" else 1
+        j += 1
+    return min(j + 1, n)
+
+
 def awk_writes(prog):
     """What in an awk program may write a file or run a command, else None.
 
-    A single | (a pipe to or from a command), a call of system, a > at paren
-    depth zero inside a print or printf statement (an output redirect), an
-    @load or @include and a string naming .plainvoice count. Other text inside
-    string literals does not. One forward pass.
+    The program is lexed first, so a | or > inside a string, a regex literal
+    or a # comment is text. Then a single | or |& (a pipe to or from a
+    command), a call of system, a > or >> at paren depth zero inside a print
+    or printf statement (an output redirect, unless it goes to /dev/stderr,
+    /dev/stdout or /dev/null), an @load or @include and a string naming
+    .plainvoice count. A / starts a regex literal where an operand may stand
+    and divides after one. One forward pass.
     """
     i, n = 0, len(prog)
     in_print = False
     depth = 0
+    operand = False  # the last token was a value, so a / divides
     while i < n:
         c = prog[i]
+        if c == "#":
+            j = prog.find("\n", i)
+            i = n if j < 0 else j
+            continue
         if c == '"':
-            j = i + 1
-            while j < n and prog[j] != '"':
-                j += 2 if prog[j] == "\\" else 1
+            j = _awk_string_end(prog, i)
             if ".plainvoice" in prog[i:j]:
                 return "names a plainvoice path inside its program"
-            i = j + 1
+            i, operand = j, True
+            continue
+        if c == "/" and not operand:
+            i, operand = _awk_regex_end(prog, i), True
+            continue
+        if c == "\\" and i + 1 < n and prog[i + 1] == "\n":
+            i += 2
             continue
         if c == "@" and prog.startswith(("@load", "@include"), i):
             return "loads code with %s" % ("@load" if prog.startswith("@load", i) else "@include")
         if c == "|":
             if prog.startswith("||", i):
-                i += 2
+                i, operand = i + 2, False
                 continue
             return "has a pipe in its program, so it can run a command"
         if c == "(":
             depth += 1
         elif c == ")":
             depth = max(0, depth - 1)
+            i, operand = i + 1, True
+            continue
         elif c in ";{}\n":
             in_print = False
             depth = 0
         elif c == ">" and in_print and depth == 0:
+            j = i + (2 if prog.startswith(">>", i) else 1)
+            while j < n and prog[j] in " \t":
+                j += 1
+            if j < n and prog[j] == '"':
+                end = _awk_string_end(prog, j)
+                k = end
+                while k < n and prog[k] in " \t":
+                    k += 1
+                if prog[j + 1:end - 1] in AWK_QUIET_FILES and (k >= n or prog[k] in ";}\n#"):
+                    i, operand = end, True
+                    continue
             return "has an output redirect in its program, so it can write a file"
+        if c == "]" or c == "$":
+            i, operand = i + 1, c == "]"
+            continue
+        if c.isdigit() or c == ".":
+            j = i
+            while j < n and (prog[j].isalnum() or prog[j] == "."):
+                j += 1
+            i, operand = j, True
+            continue
         m = _AWK_WORD.match(prog, i) if (c.isalpha() or c == "_") else None
         if m:
             word = m.group(0)
@@ -604,9 +688,17 @@ def awk_writes(prog):
             elif word == "system":
                 return "calls system() in its program, so it can run a command"
             i = m.end()
+            operand = word not in AWK_KEYWORDS
             continue
+        if c not in " \t\r":
+            operand = False
         i += 1
     return None
+
+
+AWK_KEYWORDS = {"print", "printf", "return", "in", "if", "else", "while", "for", "do", "getline", "case",
+                "BEGIN", "END", "BEGINFILE", "ENDFILE", "delete", "exit", "next", "nextfile", "function",
+                "func", "switch", "default"}
 
 
 CHECKS = {"sed": check_sed, "sort": _plain(SORT, "sort"), "uniq": check_uniq, "base64": _plain(BASE64, "base64"),
@@ -662,6 +754,55 @@ PATCH = Spec("--dry-run -p=,--strip= -i=,--input= -R,--reverse -N,--forward -t,-
              writes={"output": "writes the patched file to a path of its own", "reject-file": "writes a reject file",
                      "ed": "runs ed on the patch", "get": "runs a version control program to get the files",
                      "merge": "writes conflict markers into the files"})
+
+
+# Commands whose effect is bounded by their arguments (coreutils 9.4 --help). The guard lets them
+# run in a script that names a piece when every path they get is written out and lies outside
+# the tree. Options that read a path (touch -r, chmod --reference) take any path.
+SCOPED = {
+    "rm": Spec("-f,--force -i -I --interactive? --one-file-system --no-preserve-root --preserve-root? "
+               "-r,-R,--recursive -d,--dir -v,--verbose --help --version"),
+    "rmdir": Spec("--ignore-fail-on-non-empty -p,--parents -v,--verbose --help --version"),
+    "mv": Spec("--backup? -b --debug -f,--force -i,--interactive -n,--no-clobber --no-copy "
+               "--strip-trailing-slashes -S=,--suffix= -t=,--target-directory= -T,--no-target-directory --update? "
+               "-u -v,--verbose -Z,--context --help --version"),
+    "touch": Spec("-a -c,--no-create -d=,--date= -f -h,--no-dereference -m -r=,--reference= -t= --time= "
+                  "--help --version"),
+    "chmod": Spec("-c,--changes -f,--silent,--quiet -v,--verbose --no-preserve-root --preserve-root "
+                  "--reference= -R,--recursive --help --version"),
+    "mkdir": MKDIR,
+}
+# A chmod mode can look like an option (-x, -rw).
+_CHMOD_MODE = re.compile(r"[-+=][rwxXstugo]*([,][ugoa]*[-+=][rwxXstugo]*)*|[ugoa]*([-+=][rwxXstugo]*)+(,.*)?|[0-7]{1,4}")
+
+
+def scoped_paths(name, words, i, ctx):
+    """(operand word indexes the command changes, the target directory index or None, recursive).
+
+    For mv the last operand is the destination unless -t names one. Raises
+    Unknown or Dynamic like parse.
+    """
+    spec = SCOPED[name]
+    start = i + 1
+    mode_at = None
+    if name == "chmod":
+        rest = []
+        for k in range(start, len(words)):
+            t = words[k].text
+            if mode_at is None and t.startswith("-") and _CHMOD_MODE.fullmatch(t) and not t.startswith("--"):
+                mode_at = k
+                continue
+            rest.append(words[k])
+        opts, operands = parse(spec, rest, 0, ctx)
+        index = [k for k in range(start, len(words)) if k != mode_at]
+        operands = [index[k] for k in operands]
+        if mode_at is None and not any(o.key == "reference" for o in opts):
+            operands = operands[1:]  # the mode
+        return operands, None, any(o.key == "recursive" for o in opts)
+    opts, operands = parse(spec, words, start, ctx)
+    target = next((o.vword for o in opts if o.key == "target-directory"), None)
+    recursive = any(o.key == "recursive" for o in opts) or name == "mv"
+    return operands, target, recursive
 
 
 def copy_targets(name, words, i, ctx):
@@ -729,7 +870,8 @@ _DIFF = ("-p,-u,--patch -s,--no-patch -U=,--unified= --output= --output-indicato
          "--exit-code --quiet --ext-diff --no-ext-diff --textconv --no-textconv --ignore-submodules? "
          "--src-prefix= --dst-prefix= --no-prefix --default-prefix --line-prefix= --ita-invisible-in-index "
          "--ita-visible-in-index -1,--base -2,--ours -3,--theirs -0 --diff-merges= --no-diff-merges "
-         "--combined-all-paths --remerge-diff --cc --dd -m -c -t -h,--help")
+         "--combined-all-paths --remerge-diff --cc --dd -m -c -t -h,--help --no-pager")
+# --no-pager is a git option, not one of diff's. After the command name git rejects it and does nothing.
 _REVS = ("--follow --no-decorate --decorate? --decorate-refs= --decorate-refs-exclude= --clear-decorations --source "
          "--mailmap --no-mailmap --use-mailmap --no-use-mailmap --full-diff --log-size -L= # -n=,--max-count= "
          "--skip= --since=,--after= --since-as-filter= --until=,--before= --author= --committer= --grep-reflog= "
@@ -811,8 +953,95 @@ GIT_SUBS = {
                           "build-fake-ancestor": "writes an index file", "3way": "merges the patch into files",
                           "index": "applies the patch to the index"}),
 }
+# The read forms below come from git 2.43 <command> -h. Each keeps only the options that list or show.
+_DIFF_WRITES = {"output": "writes its output to a file", "ext-diff": "runs an external diff program"}
+_BRANCH_WRITES = ("-t,--track? --no-track -u=,--set-upstream-to= --unset-upstream -d,--delete -D -m,--move -M "
+                  "-c,--copy -C --create-reflog --edit-description -f,--force")
+GIT_SUBS.update({
+    "branch": Spec("-v,--verbose --no-verbose -q,--quiet --no-quiet --color? --no-color -r,--remotes --contains= "
+                   "--no-contains= --abbrev? --no-abbrev -a,--all --omit-empty --no-omit-empty -l,--list "
+                   "--show-current --merged= --no-merged= --column? --no-column --sort= --no-sort --points-at= "
+                   "-i,--ignore-case --no-ignore-case --format= " + _BRANCH_WRITES,
+                   writes={k: "changes branches" for k in ("track", "set-upstream-to", "unset-upstream", "delete",
+                                                         "D", "move", "M", "copy", "C", "create-reflog",
+                                                         "edit-description", "force")}),
+    "tag": Spec("-l,--list -n? --column? --no-column --contains= --no-contains= --merged= --no-merged= "
+                "--omit-empty --sort= --points-at= --format= --color? --no-color -i,--ignore-case "
+                "-d,--delete -v,--verify -a,--annotate -m=,--message= -F=,--file= -e,--edit -s,--sign "
+                "--cleanup= -u=,--local-user= -f,--force --create-reflog",
+                writes={k: "creates, deletes or verifies tags" for k in (
+                    "delete", "verify", "annotate", "message", "file", "edit", "sign", "cleanup", "local-user",
+                    "force", "create-reflog")}),
+    "describe": Spec("--contains --debug --all --tags --long --first-parent --abbrev? --exact-match --candidates= "
+                     "--match= --exclude= --always --dirty? --broken? --no-contains --no-debug --no-all --no-tags "
+                     "--no-long --no-first-parent --no-abbrev --no-exact-match --no-always --no-dirty --no-broken"),
+    "show-ref": Spec("--tags --heads --exists --verify --head -d,--dereference -s?,--hash? --abbrev? -q,--quiet "
+                     "--exclude-existing? --no-tags --no-heads --no-dereference --no-hash --no-abbrev --no-quiet"),
+    "for-each-ref": Spec("-s,--shell -p,--perl --python --tcl --omit-empty --count= --format= --color? --no-color "
+                         "--exclude= --sort= --points-at= --merged= --no-merged= --contains= --no-contains= "
+                         "--ignore-case --stdin"),
+    "merge-base": Spec("-a,--all --octopus --independent --is-ancestor --fork-point"),
+    "name-rev": Spec("--name-only --tags --refs= --exclude= --all --annotate-stdin --undefined --always "
+                     "--no-name-only --no-tags --no-undefined --no-always"),
+    "symbolic-ref": Spec("-q,--quiet --short --recurse --no-recurse -d,--delete -m=",
+                         writes={"delete": "deletes a symbolic ref", "m": "changes a symbolic ref"}),
+    "count-objects": Spec("-v,--verbose -H,--human-readable"),
+    "show-branch": Spec("-a,--all -r,--remotes --color? --no-color --more? --list --no-name --current --sha1-name "
+                        "--merge-base --independent --topo-order --topics --sparse --date-order -g?,--reflog?"),
+    "rev-list": Spec(_REVS + " --max-age= --min-age= --objects --objects-edge --objects-edge-aggressive "
+                     "--disk-usage? --unpacked --header --object-names --no-object-names --no-abbrev --abbrev= "
+                     "--bisect --bisect-vars --bisect-all --in-commit-order --timestamp --indexed-objects "
+                     "--use-bitmap-index --filter= --missing= --exclude-promisor-objects"),
+    "diff-tree": Spec(_DIFF + " -r --root --merge-base --stdin -v --no-commit-id --pretty? --format= --always "
+                      "--combined-all-paths --encoding= --notes?", writes=_DIFF_WRITES),
+    "whatchanged": Spec(_DIFF + " " + _REVS, writes=_DIFF_WRITES),
+    "var": Spec("-l"),
+    "ls-remote": Spec("-q,--quiet -t,--tags -h,--heads --refs --get-url --sort= --symref --exit-code "
+                      "--upload-pack=", writes={"upload-pack": "runs a program of its choice on the other side"}),
+    "config": Spec("--global --system --local --worktree -f=,--file= --blob= --get --get-all --get-regexp "
+                   "--get-urlmatch -l,--list --fixed-value --get-color --get-colorbool -t=,--type= --bool --int "
+                   "--bool-or-int --bool-or-str --path --expiry-date -z,--null --name-only --includes "
+                   "--no-includes --show-origin --show-scope --default= --replace-all --add --unset --unset-all "
+                   "--rename-section --remove-section -e,--edit",
+                   writes={k: "changes git config" for k in ("replace-all", "add", "unset", "unset-all",
+                                                            "rename-section", "remove-section", "edit")}),
+})
 GIT_SUBS["show"].number = True
-GIT_LIST = "log, show, diff, status, add, commit, blame, grep, ls-files and the like"
+GIT_SUBS["whatchanged"].number = True
+GIT_SUBS["rev-list"].number = True
+# Commands with a second word that picks what they do. Only the forms that list or show are read here.
+GIT_ACTIONS = {
+    "stash": {"list": Spec(_DIFF + " " + _REVS, writes=_DIFF_WRITES),
+              "show": Spec(_DIFF + " -u,--include-untracked --no-include-untracked --only-untracked",
+                           writes=_DIFF_WRITES)},
+    "worktree": {"list": Spec("--porcelain --no-porcelain -v,--verbose --no-verbose --expire= --no-expire -z")},
+    "reflog": {"show": Spec(_DIFF + " " + _REVS, writes=_DIFF_WRITES), "exists": Spec("")},
+    "remote": {"get-url": Spec("--push --no-push --all --no-all")},
+}
+GIT_ACTION_DEFAULT = {"reflog": "show", "stash": None, "worktree": None}
+GIT_LIST = ("log, show, diff, status, add, commit, blame, grep, ls-files, branch and tag listing, stash list, "
+            "rev-list, config --get and the like")
+
+
+def _git_form_why(sub, opts, operands, words):
+    """Why a parsed call of a read-capable git command would change something, else None."""
+    keys = {o.key for o in opts}
+    if sub == "branch" and operands and not keys & {"list", "contains", "no-contains", "merged", "no-merged",
+                                                   "points-at"}:
+        return "`git branch <name>` creates a branch"
+    if sub == "tag" and operands and "list" not in keys and "n" not in keys:
+        return "`git tag <name>` creates a tag"
+    if sub == "symbolic-ref" and len(operands) != 1:
+        return "`git symbolic-ref` with two names changes a symbolic ref"
+    if sub == "config":
+        reads = {"get", "get-all", "get-regexp", "get-urlmatch", "list", "get-color", "get-colorbool"}
+        if not keys & reads:
+            return "`git config` without --get or --list sets a value"
+    if sub == "var" and len(operands) > 1:
+        return "`git var` takes one name"
+    if sub == "ls-remote" and operands and ("::" in words[operands[0]].text or words[operands[0]].dynamic):
+        return "`git ls-remote %s` may name a remote helper, which runs a program" % words[operands[0]].text
+    return None
 
 # git -c keys that never make git run a program or write a file of their own.
 _GIT_SAFE_KEY = re.compile(r"(color\.[\w.-]+|core\.quotepath|log\.\w+|i18n\.\w+|grep\.\w+|status\.\w+|"
@@ -909,16 +1138,35 @@ def check_git(words, i, ctx):
         raise Dynamic(words[k].text)
     sub = words[k].text
     spec = GIT_SUBS.get(sub)
+    label = sub
+    if sub in GIT_ACTIONS:
+        nxt = words[k + 1] if k + 1 < n else None
+        if nxt is not None and (not ctx.option_safe(nxt) or ctx.unknown(nxt)):
+            raise Dynamic(nxt.text)
+        action = nxt.text if nxt is not None and nxt.text in GIT_ACTIONS[sub] else None
+        if action is not None:
+            k += 1
+        elif sub == "remote" and (nxt is None or nxt.text in ("-v", "--verbose")):
+            return None if k + 2 >= n else "`git remote %s` is not a form of git remote pv trusts" % words[k + 2].text
+        else:
+            action = GIT_ACTION_DEFAULT.get(sub)
+            changes = sub == "reflog" and nxt is not None and nxt.text in ("expire", "delete")
+            if action is None or changes or (nxt is not None and not nxt.text.startswith("-") and sub != "reflog"):
+                return ("`git %s %s` is not a form of git %s pv trusts in a script that names a plainvoice piece "
+                        "(only %s)" % (sub, nxt.text if nxt is not None else "", sub,
+                                       ", ".join(sorted(GIT_ACTIONS[sub]))))
+        spec = GIT_ACTIONS[sub][action]
+        label = sub + " " + action
     if spec is None:
         return "`git %s` is not one of the git commands pv trusts in a script that names a plainvoice piece (%s)" \
                % (sub, GIT_LIST)
-    opts, _ = parse(spec, words, k + 1, ctx)
+    opts, operands = parse(spec, words, k + 1, ctx)
     w = _first_write(spec, opts)
     if w:
-        return w % ("git " + sub)
+        return w % ("git " + label)
     if sub == "apply" and not any(o.key in ("check", "stat", "numstat", "summary") for o in opts):
         return "`git apply` changes the files its patch names"
-    return None
+    return _git_form_why(sub, opts, operands, words)
 
 
 # Words the shell will expand ----------------------------------------------------------
@@ -945,13 +1193,17 @@ def brace_words(text, cap=64):
             return out
 
 
-def glob_names(text, bases):
-    """The names a glob expands to in each base directory, at most GLOB_CAP of them."""
+def glob_names(text, bases, iglob=None):
+    """The names a glob expands to in each base directory, at most GLOB_CAP of them.
+
+    iglob, when given, replaces glob.iglob, so the caller can count the work.
+    """
     out = []
     for base in bases:
         if base is None:
             return None
         pattern = text if os.path.isabs(text) else os.path.join(base, text)
-        for m in itertools.islice(glob.iglob(pattern), GLOB_CAP):
+        found = iglob(pattern) if iglob else itertools.islice(glob.iglob(pattern), GLOB_CAP)
+        for m in found:
             out.append(m if os.path.isabs(text) else os.path.relpath(m, base))
     return out

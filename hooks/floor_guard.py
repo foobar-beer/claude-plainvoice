@@ -17,13 +17,14 @@ is read for the floor. Any internal error there lets the call through.
 
 The piece record. Write and Edit may not touch a piece's audits directory,
 its log.jsonl or a waivers.json (piece.is_protected_path), including through
-a symlink. A Bash script that names the .plainvoice tree, or runs from
-inside it, may only read (see bashguard). Every command in it, loop bodies,
-pipelines, substitutions and bash -c bodies included, has to be one the
-guard trusts: pv, a builtin that changes no file, a reader whose options
-are parsed and checked, a git read, python3 or node code that passes the
-write scan, or a copy out of the tree. Anything else is refused by name,
-so a writer nobody listed is refused too. This part fails closed. A script
+a symlink. In a Bash script that names the .plainvoice tree, or runs from
+inside it, every command, loop bodies, pipelines, substitutions and bash -c
+bodies included, has to be one the guard trusts (see bashguard): pv, a
+builtin that changes no file, a reader whose options are parsed and
+checked, a git read, python3 or node code that passes the scan, a copy out
+of the tree, or rm, mv, rmdir, touch, chmod, mkdir and sed -i on paths
+written out in full outside the tree. Anything else is refused by name, so
+a writer nobody listed is refused too. This part fails closed. A script
 that names the tree and cannot be read safely is denied. The draft and
 brief.json are still edited with Write and Edit. Path words resolve through
 symlinks and globs, so a link into a piece is caught even when the command
@@ -32,6 +33,15 @@ tree without naming it: git checkout ., git reset --hard, git clean, git
 stash pop, rm -rf . and a find from the project root. So are a move, copy,
 sync or archive extraction onto the project root. So are patch and git
 apply run outside the tree, whose targets sit inside the patch.
+
+The deadline. The whole hook runs under a hard deadline of DEADLINE
+seconds, well under the 20 the harness allows (see pvhook). Past it, or on
+an internal error, the fallback answers from the raw input. It denies a
+Bash command whose text names .plainvoice or that runs inside the tree,
+puts one that names pv with waive or approve to the author and allows the
+rest. A Write or Edit of a piece's audit record is denied and any other is
+allowed. A link into the tree that the command never spells is the one
+case the fallback cannot see.
 
 Author decisions. pv waive and pv brief approve, when a command would run
 them (bare, by path, as python3 <path>/pv, python3 -m plainvoice.cli or
@@ -45,15 +55,28 @@ indirection (a command name built from variables), encoded text such as
 base64 piped into a shell and a script written first and run later.
 """
 
+import time
+
+START = time.monotonic()  # the deadline counts from here, before the imports
+
 import fnmatch
+import json
 import os
 import re
 import secrets
 import shlex
+import sys
 from pathlib import Path
 
-import bashguard
-import pvhook
+# A failed import must not let a command through, so the fallback below can still answer.
+try:
+    import pvhook
+except Exception:  # noqa: BLE001
+    pvhook = None
+try:
+    import bashguard
+except Exception:  # noqa: BLE001
+    bashguard = None
 
 EVENT = "PreToolUse"
 MAX_HITS = 12
@@ -996,7 +1019,82 @@ def guard_bash_command(data, cmd):
         decide_author(data, decisions, unreadable)
 
 
+# The deadline and the fallback ---------------------------------------------------
+
+DEADLINE = 5  # seconds, against the 20 the harness gives the hook in hooks.json
+FALLBACK_TIMEOUT = "the guard could not read this command in %g seconds"
+FALLBACK_ERROR = "the guard failed while reading this command (the error is in hook-errors.log in the plainvoice cache)"
+FALLBACK_DENY = ("plainvoice refused this command. %s. It %s. Run it as plain, shorter commands or use the pv "
+                 "command that does the job.")
+FALLBACK_ASK = ("AUTHOR DECISION possibly made by this command. %s. It names pv with waive or approve, so the "
+                "guard cannot tell what it would record.")
+
+
+def _in_tree(path):
+    try:
+        return ".plainvoice" in os.path.realpath(path).split(os.sep)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def fallback(data, why):
+    """The decision when the full check fails or runs past DEADLINE. Plain string tests only.
+
+    A Bash command is denied when its text names .plainvoice or it runs
+    inside the tree. One that names pv with waive or approve goes to the
+    author. Any other is allowed. A Write or Edit is denied when it would
+    touch a piece's audit record and allowed otherwise.
+    """
+    secs = pvhook.shorter_deadline(DEADLINE) if pvhook is not None else DEADLINE
+    head = FALLBACK_TIMEOUT % secs if why == "timeout" else FALLBACK_ERROR
+    head = head[:1].upper() + head[1:]
+    tool = data.get("tool_name")
+    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    if tool == "Bash":
+        cmd = tin.get("command")
+        if not isinstance(cmd, str):
+            return None
+        cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+        if ".plainvoice" in cmd or (cwd and _in_tree(cwd)):
+            what = "names the .plainvoice tree" if ".plainvoice" in cmd else "runs inside the .plainvoice tree"
+            return _decision("deny", FALLBACK_DENY % (head, what))
+        flat = cmd.lower()
+        if ("pv" in flat or "plainvoice" in flat) and ("waive" in flat or "approve" in flat):
+            if data.get("permission_mode") == "bypassPermissions":
+                return _decision("deny", (FALLBACK_ASK % head) + " Only the author may make this decision. This "
+                                 "session skips permission prompts. Do not run it. Ask the author to run the "
+                                 "command themselves with the ! prefix.")
+            return _decision("ask", (FALLBACK_ASK % head) + " " + AUTHOR_ONLY_TAIL)
+        return None
+    if tool in ("Write", "Edit"):
+        path = tin.get("file_path")
+        if isinstance(path, str) and path:
+            for p in (path, os.path.realpath(os.path.expanduser(path))):
+                if _protected_here(p):
+                    return _decision("deny", PROTECTED_REASON % (tool, path, piece_slug(p)))
+    return None
+
+
+def _decision(kind, reason):
+    return {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": kind,
+                                   "permissionDecisionReason": reason}}
+
+
+def _bare_fallback():
+    """Answer with the fallback when pvhook itself cannot be imported."""
+    try:
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        obj = fallback(data, "error") if isinstance(data, dict) else None
+        if obj is not None:
+            sys.stdout.write(json.dumps(obj))
+    except Exception:  # noqa: BLE001
+        pass
+    sys.exit(0)
+
+
 def main():
+    if bashguard is None:
+        raise ImportError("bashguard could not be imported")
     data = pvhook.read_input()
     tool = data.get("tool_name")
     tin = data.get("tool_input") or {}
@@ -1020,4 +1118,6 @@ def main():
 
 
 if __name__ == "__main__":
-    pvhook.run("floor_guard", main)
+    if pvhook is None:
+        _bare_fallback()
+    pvhook.run("floor_guard", main, deadline=DEADLINE, started=START, fallback=fallback)

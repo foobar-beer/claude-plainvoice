@@ -7,6 +7,7 @@ the machine can leak in. The sandbox is removed when the run ends. The long
 dashes are written as escapes so this file stays clean.
 """
 
+import atexit
 import json
 import os
 import shutil
@@ -32,6 +33,157 @@ CLEAN = ("We moved the parser into its own module last spring because the old la
          "the release build.")
 LONG = ("The new layout puts every format behind one small interface, which made the tests far easier "
         "to read and run.")
+
+
+# How a test starts a hook. "fork" (the default) asks a helper process to fork a child for each run.
+# The helper is a fresh python3 that imported the hooks and the library once and never ran a hook,
+# so each child starts from the state python3 hook.py reaches after its imports, without paying for
+# the interpreter start and the imports again. The child runs the hook file as __main__ with the
+# test's stdin, environment and working directory. "subprocess" runs python3 on the file, as Claude
+# Code does. A test that copies the hooks to plant a change always runs the copy as a subprocess.
+# PLAINVOICE_HOOK_RUNNER=subprocess runs the whole suite the slow way.
+RUNNER = os.environ.get("PLAINVOICE_HOOK_RUNNER", "fork")
+if RUNNER not in ("fork", "subprocess"):
+    raise SystemExit("PLAINVOICE_HOOK_RUNNER is fork or subprocess, not %r" % RUNNER)
+PARALLEL = min(8, os.cpu_count() or 1)  # hook runs at once in run_many
+
+# The helper. It reads one JSON request per line on stdin and answers one JSON line per finished run.
+FORK_HELPER = r"""
+import builtins, json, os, select, signal, sys, tempfile, time, traceback, types
+hooks, lib = sys.argv[1], sys.argv[2]
+sys.path[:0] = [hooks, lib]
+import pvhook, bashguard, readers, codescan, shellparse  # noqa: F401 (what the hooks import first)
+for name in sorted(os.listdir(os.path.join(lib, "plainvoice"))):
+    if name.endswith(".py"):
+        __import__("plainvoice." + name[:-3] if name != "__init__.py" else "plainvoice")
+codes = {}
+running = {}
+buf = b""
+out = sys.stdout.buffer
+
+def start(req):
+    script = req["script"]
+    if script not in codes:
+        with open(script, "rb") as fh:
+            codes[script] = compile(fh.read(), script, "exec")
+    files = [tempfile.TemporaryFile() for _ in range(3)]
+    files[0].write(req["stdin"].encode("utf-8"))
+    files[0].seek(0)
+    out.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            for fd, f in enumerate(files):
+                os.dup2(f.fileno(), fd)
+            os.chdir(req["cwd"])
+            os.environ.clear()
+            os.environ.update(req["env"])
+            tempfile.tempdir = None
+            sys.stdin = open(0, "r", encoding="utf-8", closefd=False)
+            sys.stdout = open(1, "w", encoding="utf-8", closefd=False)
+            sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
+            sys.argv = [script]
+            sys.path[0] = os.path.dirname(script)
+            main = types.ModuleType("__main__")
+            main.__file__ = script
+            main.__builtins__ = builtins
+            sys.modules["__main__"] = main
+            try:
+                exec(codes[script], main.__dict__)
+                code = 0
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            except BaseException:
+                traceback.print_exc()
+                code = 1
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(code)
+    files[0].close()
+    running[pid] = (req["id"], files[1], files[2], time.monotonic() + req["timeout"])
+
+def answer(rid, status, fout, ferr, killed=False):
+    texts = []
+    for f in (fout, ferr):
+        f.seek(0)
+        texts.append(f.read().decode("utf-8"))
+        f.close()
+    code = os.waitstatus_to_exitcode(status) if status is not None else -9
+    out.write((json.dumps({"id": rid, "code": code, "out": texts[0], "err": texts[1], "killed": killed}) + "\n")
+              .encode("utf-8"))
+    out.flush()
+
+closed = False
+while not closed or running:
+    ready, _, _ = select.select([] if closed else [0], [], [], 0.002 if running else None)
+    if ready:
+        chunk = os.read(0, 1 << 20)
+        if not chunk:
+            closed = True
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            start(json.loads(line))
+    while running:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if not pid:
+            break
+        rid, fout, ferr, _ = running.pop(pid)
+        answer(rid, status, fout, ferr)
+    now = time.monotonic()
+    for pid, (rid, fout, ferr, end) in list(running.items()):
+        if now > end:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            running.pop(pid)
+            answer(rid, None, fout, ferr, killed=True)
+"""
+_helper = []
+
+
+def _stop_helper():
+    for h in _helper:
+        h.stdin.close()
+        h.wait(30)
+        h.stdout.close()
+
+
+atexit.register(_stop_helper)
+
+
+def _fork_helper():
+    if not _helper or _helper[0].poll() is not None:
+        env = dict(os.environ)
+        env.update({"PYTHONIOENCODING": "utf-8", "TMPDIR": str(helpers.SANDBOX)})
+        _helper[:] = [subprocess.Popen([sys.executable, "-c", FORK_HELPER, str(ROOT / "hooks"), str(ROOT / "lib")],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=str(helpers.SANDBOX))]
+    return _helper[0]
+
+
+def _forked_runs(data, env, cwd, timeout=120):
+    """Run each (script, stdin bytes) in a child of the helper. Returns (returncode, stdout, stderr) for each."""
+    helper = _fork_helper()
+    results, sent, done = [None] * len(data), 0, 0
+    while done < len(data):
+        while sent < len(data) and sent - done < PARALLEL:
+            script, body = data[sent]
+            req = {"id": sent, "script": str(script), "stdin": body.decode("utf-8"), "env": env, "cwd": cwd,
+                   "timeout": timeout}
+            helper.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+            helper.stdin.flush()
+            sent += 1
+        line = helper.stdout.readline()
+        if not line:
+            raise RuntimeError("the hook fork helper exited (code %s)" % helper.poll())
+        got = json.loads(line)
+        if got["killed"]:
+            raise subprocess.TimeoutExpired([str(data[got["id"]][0])], timeout)
+        results[got["id"]] = (got["code"], got["out"], got["err"])
+        done += 1
+    return results
 
 
 class HookCase(unittest.TestCase):
@@ -97,10 +249,26 @@ class HookCase(unittest.TestCase):
         return e
 
     def run_hook(self, name, payload=None, raw=None):
-        data = raw if raw is not None else json.dumps(payload)
-        r = subprocess.run([sys.executable, str(HOOKS / ("%s.py" % name))], input=data.encode("utf-8"),
-                           capture_output=True, env=self.env(), cwd=str(self.proj), timeout=120)
-        return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
+        return self.run_many([(name, payload, raw)])[0]
+
+    def run_many(self, jobs):
+        """Run the hook for each (name, payload, raw) at once. Returns (returncode, stdout, stderr) for each."""
+        env, cwd = self.env(), str(self.proj)
+        data = [(HOOKS / ("%s.py" % name), (raw if raw is not None else json.dumps(payload)).encode("utf-8"))
+                for name, payload, raw in jobs]
+        if RUNNER == "fork" and HOOKS == ROOT / "hooks":
+            return _forked_runs(data, env, cwd)
+
+        def one(item):
+            script, body = item
+            r = subprocess.run([sys.executable, str(script)], input=body, capture_output=True, env=env, cwd=cwd,
+                               timeout=120)
+            return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
+        if len(data) == 1:
+            return [one(data[0])]
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(PARALLEL) as ex:
+            return list(ex.map(one, data))
 
     def payload(self, event, tool=None, tool_input=None, **extra):
         p = {"session_id": "sess-0001", "transcript_path": str(self.home / "t.jsonl"), "cwd": str(self.proj),

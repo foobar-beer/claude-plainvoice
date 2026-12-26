@@ -19,6 +19,10 @@ rule is that prose put in a blockquote is not checked. The voice reader is
 where a misused quote gets caught.
 """
 
+import time
+
+START = time.monotonic()  # the deadline counts from here, before the imports
+
 from collections import Counter
 from pathlib import Path
 
@@ -86,7 +90,7 @@ def render(display, slug, voice_note, res, touched=frozenset()):
     warns = [f for f in acted if f["severity"] == "warn" and f not in mine]
     cands = [f for f in res.findings if f["severity"] == "candidate"]
     head = "plainvoice check of %s (piece %s, %s): %d block, %d warn, %d candidate, %d units read." % (
-        display, slug, voice_note, counts["block"], counts["warn"], counts["candidate"], len(res.doc.units))
+        display, slug, voice_note, counts["block"], counts["warn"], counts["candidate"], res.units_read)
     if not blocks and not warns:
         return "%s No block or warn findings. %s" % (head, candidate_line(cands))
     tail = [candidate_line(cands), CLOSING]
@@ -122,6 +126,10 @@ def render(display, slug, voice_note, res, touched=frozenset()):
     return "\n".join(lines + tail)
 
 
+DEADLINE = 45  # seconds, against the 60 the harness gives the hook in hooks.json. Past it, no context.
+READ_SECONDS = 30  # the most the check itself may take, leaving room for the voice to load
+
+
 def main():
     data = pvhook.read_input()
     if data.get("tool_name") not in ("Write", "Edit"):
@@ -138,7 +146,7 @@ def main():
     p = Path(path)
     if not p.is_file():
         return
-    from plainvoice.check import check_with_voice, read_draft
+    from plainvoice.check import check_seconds, check_with_voice, read_draft
     # pv check reads the draft this way too, line endings kept, so lines and excerpts match it.
     text, _ = read_draft(p)
     store = pvhook.resolve_voice(cwd)
@@ -146,14 +154,15 @@ def main():
         display = piece.draft_rel
     except Exception:
         display = path
-    # This call moves to the time-bounded check entry point of the core library once it lands
-    # (the check runs in a child process with a wall-clock budget), so the hook can never hang.
-    # Until then the 60 second timeout on this hook in hooks.json is the only bound.
-    res = check_with_voice(text, store, path=display)
+    # The read runs in a child process the core stops after limits.check_seconds. It reports a
+    # U-TIMEOUT block finding then, so a draft too slow to read fails rather than passing unread.
+    # The budget is held under this hook's own deadline (see pvhook), so the finding gets back.
+    seconds = min(check_seconds(store.dials_override() if store else None), READ_SECONDS)
+    res = check_with_voice(text, store, path=display, bounded=True, seconds=seconds)
     note = "voice %s" % store.voice().get("name", store.path) if store else "no voice, shipped defaults"
     touched = touched_lines(text, tin) if data.get("tool_name") == "Edit" else set()
     pvhook.emit_context(EVENT, render(display, piece.slug, note, res, touched))
 
 
 if __name__ == "__main__":
-    pvhook.run("draft_check", main)
+    pvhook.run("draft_check", main, deadline=DEADLINE, started=START)

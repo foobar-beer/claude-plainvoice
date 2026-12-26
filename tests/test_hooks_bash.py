@@ -30,11 +30,32 @@ class BashCase(HookCase):
         (self.proj / "docs").mkdir()
 
     def bash(self, cmd, mode="default", cwd=None):
+        ready = getattr(self, "_ready", {}).get((cmd, mode, str(cwd)))
+        if ready:
+            return ready.pop(0)
         payload = self.payload("PreToolUse", "Bash", {"command": cmd, "description": "run it"},
                                permission_mode=mode)
         if cwd is not None:
             payload["cwd"] = str(cwd)
         return self.run_hook("floor_guard", payload)
+
+    def prefetch(self, calls):
+        """Run the hook for each (cmd, mode, cwd) at once, so the calls that follow read the results.
+
+        Each result is used once, in order, so a test that changes the world
+        between two equal calls still gets a fresh run for the second.
+        """
+        calls = [(c, m, None if w is None else w) for c, m, w in calls]
+        jobs = []
+        for c, m, w in calls:
+            payload = self.payload("PreToolUse", "Bash", {"command": c, "description": "run it"}, permission_mode=m)
+            if w is not None:
+                payload["cwd"] = str(w)
+            jobs.append(("floor_guard", payload, None))
+        results = self.run_many(jobs)
+        self._ready = {}
+        for (c, m, w), r in zip(calls, results):
+            self._ready.setdefault((c, m, str(w)), []).append(r)
 
     def decision(self, result):
         code, out, err = result
@@ -46,6 +67,7 @@ class BashCase(HookCase):
         return hso["permissionDecision"], hso["permissionDecisionReason"]
 
     def each_mode(self, cases, expect, needle=None, cwd=None):
+        self.prefetch([(cmd, mode, cwd) for cmd in cases for mode in MODES])
         for cmd in cases:
             for mode in MODES:
                 with self.subTest(cmd=cmd, mode=mode):
@@ -102,7 +124,9 @@ class TestRecordDenied(BashCase):
         # The directory moves for that one command only.
         self.each_mode(["env -C %s cat log.jsonl; echo done > notes.md" % REC], None)
         # Every command of a script that names the tree must be one pv trusts, wherever it points.
-        self.each_mode(["env -C %s cat log.jsonl; rm -f build/a.o" % REC], "deny", "`rm -f` is not a command pv trusts")
+        self.each_mode(["env -C %s cat log.jsonl; npm test" % REC], "deny", "`npm` is not a command pv trusts")
+        # rm on a written-out path outside the tree is bounded by its arguments, so it may run beside a read.
+        self.each_mode(["env -C %s cat log.jsonl; rm -f build/a.o" % REC], None)
 
     def test_find_that_writes(self):
         self.each_mode(["find %s -delete" % REC, "find %s -name '*.json' -exec rm {} +" % REC,
@@ -259,7 +283,7 @@ class TestDailyUse(BashCase):
                        None)
         # A reader's flag that writes is refused wherever it points, once the script names the tree.
         self.each_mode(["tree -o /tmp/tree.txt %s" % REC, "sort -o /tmp/sorted %s/log.jsonl" % REC],
-                       "deny", "to a file. A script that names a plainvoice piece may only read")
+                       "deny", "to a file. It names")
         self.each_mode(["sed -i s/a/b/ %s/log.jsonl" % REC, "sed -ni p %s/log.jsonl" % REC,
                         "sed --in-place=.bak s/a/b/ %s/log.jsonl" % REC, "sed 's/a/b/w out.txt' %s/log.jsonl" % REC,
                         "sed -e p -e 'w copy.txt' %s/log.jsonl" % REC, "sed 1e %s/log.jsonl" % REC,
@@ -323,11 +347,9 @@ class TestDailyUse(BashCase):
     def test_reasons_speak_of_this_command(self):
         cases = {"sed -i s/a/b/ %s/log.jsonl" % REC: "`sed -i` edits the files it reads in place",
                  "echo x >> %s/log.jsonl" % REC: "`>>` writes to a plainvoice piece",
-                 "rm -rf %s" % REC: "`rm -rf` is not a command pv trusts in a script that names a plainvoice "
-                                    "piece. It deletes files",
+                 "rm -rf %s" % REC: "`rm -rf` deletes a path in the plainvoice tree",
                  "frobnicate %s/log.jsonl" % REC: "`frobnicate` is not a command pv trusts in a script that names "
-                                                   "a plainvoice piece. If it only reads, read the piece with cat, "
-                                                   "jq, grep, sed -n or pv",
+                                                   "a plainvoice piece. It names %s/log.jsonl" % REC,
                  "git checkout -- %s/log.jsonl" % REC: "`git checkout` is not one of the git commands pv trusts",
                  "find %s -delete" % REC: "`find -delete` deletes what it finds",
                  "cp a.json %s/" % REC: "`cp` copies into a plainvoice piece",
@@ -336,6 +358,7 @@ class TestDailyUse(BashCase):
                  "python3 script.py %s/log.jsonl" % REC: "`python3 script.py` runs a script the guard cannot read",
                  "ln -s x %s/link" % REC: "`ln -s` is not a command pv trusts in a script that names a plainvoice "
                                           "piece. It makes links"}
+        self.prefetch([(c, "default", None) for c in cases])
         for cmd, needle in cases.items():
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd))
@@ -396,6 +419,7 @@ class TestOnlyTrustedCommands(BashCase):
                  "sponge %s" % self.LOG: "`sponge` is not a command pv trusts",
                  "python3 fix.py %s" % self.LOG: "`python3 fix.py` runs a script the guard cannot read",
                  "sed -i s/a/b/ %s" % self.LOG: "`sed -i` edits the files it reads in place"}
+        self.prefetch([(c, "default", None) for c in cases])
         for cmd, needle in cases.items():
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd))
@@ -470,10 +494,10 @@ class TestOnlyTrustedCommands(BashCase):
         self.each_mode(["[[ %s -nt x ]] && echo newer" % self.LOG, "(( 1 + 2 )) && cat %s" % self.LOG], None)
 
     def test_variable_targets_and_xargs(self):
-        cannot_see = "the guard cannot see where `$OUT` points; write the path out or run the read on its own"
+        cannot_see = "The guard cannot see where `$OUT` points; write the path out or run the read on its own."
         self.deny_with(["cat %s > $OUT" % self.LOG, "cat %s | tee $OUT" % self.LOG,
                         "cat %s | tee \"$OUT\"" % self.LOG], cannot_see)
-        self.deny_with(["ls %s | xargs -I{} cp {} /tmp" % REC], "the guard cannot see where `xargs cp` writes")
+        self.deny_with(["ls %s | xargs -I{} cp {} /tmp" % REC], "The guard cannot see where `xargs cp` writes")
         self.deny_with(["ls %s | xargs sh -c 'echo $0'" % REC, "ls %s | xargs python3 -c 'print(1)'" % REC,
                         "ls %s | xargs sed -n 1p" % REC, "ls %s | xargs rm" % REC])
         self.each_mode(["ls %s | xargs cat" % REC, "ls %s | xargs -n1 wc -l" % REC,
@@ -596,6 +620,7 @@ class TestWritersAreAlwaysDenied(BashCase):
                         counts["readers through xargs denied"] += reason is not None
         print("\nproperty test: %s" % ", ".join("%s %d" % kv for kv in counts.items()), end="")
         # The hook itself agrees on a sample of the corpus.
+        self.prefetch([(c, "default", None) for c, _, _ in scripts[:12]])
         for cmd, writes, xargs_ok in scripts[:12]:
             with self.subTest(hook=cmd):
                 got, _ = self.decision(self.bash(cmd))
@@ -655,6 +680,7 @@ class TestAuthorDecisionCalls(BashCase):
              "p\"v\" wa'ive' v:v1"]
 
     def test_calls_ask(self):
+        self.prefetch([(c, "default", None) for c in self.CALLS])
         for cmd in self.CALLS:
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd))
@@ -663,6 +689,7 @@ class TestAuthorDecisionCalls(BashCase):
                 self.assertIn("Only the author may make this decision", reason)
 
     def test_calls_denied_in_bypass(self):
+        self.prefetch([(c, "bypassPermissions", None) for c in self.CALLS])
         for cmd in self.CALLS:
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd, "bypassPermissions"))

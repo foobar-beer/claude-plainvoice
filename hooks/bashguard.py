@@ -8,17 +8,27 @@ holds a .plainvoice path component, a path that resolves into the tree
 through a symlink or a glob, or a working directory inside the tree. A
 script that does not name the tree runs, whatever it does.
 
-A script that names the tree may only read. Every simple command in it,
-the bodies of loops, pipelines, substitutions, bash -c and eval included,
-has to be one the guard trusts: pv itself, a shell builtin that changes no
-file (cd, echo, printf, test, read, set, export and the like), a reader
-(cat, jq, grep and the rest of readers.PURE, or one of readers.CHECKS with
-its options parsed and checked), one of the git commands in
-readers.GIT_SUBS, python3 or node code that passes the write scan in
-codescan, or cp, rsync, mkdir or tee writing outside the tree. Anything else
-is refused by name. So is an output redirect into the tree or to a path the
-guard cannot see. This part fails closed: a script that names the tree and
-cannot be read safely is refused.
+Once a script names the tree, every simple command in it, the bodies of
+loops, pipelines, substitutions, bash -c and eval included, has to be one
+the guard trusts. These are pv itself, a shell builtin that changes no file
+(cd, echo, printf, test, read, set, export and the like) and a reader. A
+reader is cat, jq, grep and the rest of readers.PURE, or one of
+readers.CHECKS with its options parsed and checked. The git commands in
+readers.GIT_SUBS and readers.GIT_ACTIONS count, in their list and show
+forms. So does python3 or node code that passes the scan in codescan. So
+do cp, rsync and tee writing outside the tree. rm, mv, rmdir, touch, chmod,
+mkdir and sed -i run too when every path they change is written out in
+full and leads outside the tree, through symlinks as well, holds no tree
+and is no directory above one (see _check_scoped). Anything else is
+refused by name, with the advice to run it in a Bash call of its own. An
+output redirect into the tree or to a path the guard cannot see is refused
+as well. This part fails closed: a script that names the tree and cannot
+be read safely is refused. The words of a commit message, a gh body, a sed
+program that writes nothing and an echo whose output only reaches the
+terminal do not count as naming the tree.
+
+One check resolves at most WORK_BUDGET paths and glob matches. Past that it
+refuses the command, so a script of thousands of glob words stays fast.
 
 author_decisions finds the pv waive and pv brief approve calls a command
 would actually run. It looks only at command position, so a word that only
@@ -46,7 +56,12 @@ NAVIGATE = {"cd", "pushd", "popd"}
 BUILTINS = {"echo", "printf", "true", "false", "test", "[", "[[", "read", "set", "export", "local", "declare",
             "typeset", "readonly", "shift", "break", "continue", "return", "exit", "wait", "sleep", ":", "unset",
             "pwd", "getopts", "shopt", "umask", "mapfile", "readarray", "dirs", "times", "jobs", "type"}
-COPY_OUT = {"cp", "rsync", "mkdir", "tee"}
+COPY_OUT = {"cp", "rsync", "tee"}
+# Commands bounded by their arguments. They run in a script that names the tree when every path they
+# change is written out and lies outside the tree (see _check_scoped).
+SCOPED = {"rm", "rmdir", "mv", "touch", "chmod", "mkdir"}
+# Commands that can make a link, after which a path outside the tree may lead into it.
+LINK_MAKERS = {"ln", "link", "tar", "bsdtar", "unzip", "rsync", "git", "cpio", "pax", "7z", "ditto"}
 # What a writer does, for the reason the model reads.
 WRITER_VERBS = {"rm": "deletes files", "rmdir": "deletes directories", "unlink": "deletes a file",
                 "mv": "moves files", "truncate": "empties files", "touch": "creates or changes files",
@@ -59,7 +74,8 @@ WRITER_VERBS = {"rm": "deletes files", "rmdir": "deletes directories", "unlink":
                 "perl": "runs a program", "ruby": "runs a program", "php": "runs a program", "deno": "runs a program",
                 "bun": "runs a program", "npx": "runs a program", "npm": "runs a program", "make": "runs a program",
                 "gzip": "replaces files", "gunzip": "replaces files", "bzip2": "replaces files", "xz": "replaces files",
-                "zstd": "writes files", "curl": "writes files", "wget": "writes files", "shuf": "writes files",
+                "zstd": "writes files", "curl": "fetches a URL and can save it to a file",
+                "wget": "downloads files", "shuf": "writes files",
                 "iconv": "writes files", "mktemp": "creates files", "source": "runs a script", ".": "runs a script",
                 "trap": "runs code later", "alias": "defines commands", "let": "evaluates arithmetic",
                 "hash": "changes which program a name runs", "enable": "changes the shell's builtins",
@@ -98,6 +114,7 @@ WRAPPERS = {
 WRAPPER_POSITIONALS = {"timeout": 1}
 TRUSTED_WRAPPERS = {"env", "nice", "nohup", "command", "builtin", "exec", "stdbuf", "timeout", "ionice", "xargs"}
 PY_VALUE_OPTS = {"-W", "-X", "--check-hash-based-pycs"}
+PY_WARNING_ACTIONS = {"ignore", "default", "error", "always", "module", "once", "all"}
 SSH_VALUE_OPTS = {"-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O", "-Q",
                   "-S", "-W", "-w", "-E", "-B", "-I"}
 PV_VALUE_OPTS = {"--quote", "--draft", "--piece", "--voice", "--lines", "--only", "--out", "--key"}
@@ -105,13 +122,22 @@ PV_VALUE_OPTS = {"--quote", "--draft", "--piece", "--voice", "--lines", "--only"
 UNSAFE = ("plainvoice refused this command. It touches a plainvoice piece and could not be read safely "
           "(%s). Run it as plain commands the guard can read, or use the pv command that does the job.")
 REFUSED = "plainvoice refused this command. %s."
+EXHAUSTED = ("plainvoice refused this command. It names more paths and globs than the guard resolves in one "
+             "command (%d), so the guard cannot tell whether one of them leads into a plainvoice piece. "
+             "Split it into smaller commands.")
 NAMES = " It names %s, which is %s."
 TAIL = (" Only pv writes the audit record (pv audit ingest, pv waive and pv external run), so it shows what the "
         "instruments and the author did. The draft and brief.json are changed with the Write and Edit tools.")
 SCRIPT = "a script that names a plainvoice piece"
 NOT_TRUSTED = "`%s` is not a command pv trusts in " + SCRIPT
-READ_HINT = ". If it only reads, read the piece with cat, jq, grep, sed -n or pv"
-ONLY_READ = ". A script that names a plainvoice piece may only read"
+READ_HINT = " If it only reads, read the piece with cat, jq, grep, sed -n or pv."
+READ_INSTEAD = " Read the piece with cat, jq, grep, sed -n or pv instead."
+SED_INSTEAD = " Use sed -i for an edit like this, since the guard reads sed programs."
+# Where a word names the tree as text, such as a program, rather than as a path.
+LEXICAL = "text the guard cannot tell from a path"
+# What to do when the refused command does not name the tree itself.
+APART = " Run `%s` in its own Bash call, apart from the commands that read `.plainvoice`."
+APART_IN_TREE = " Run `%s` in its own Bash call, after a cd out of `.plainvoice`."
 CANNOT_SEE = "the guard cannot see where `%s` points; write the path out or run the read on its own"
 
 # A .plainvoice path component, also right after an attached short option such as -C.plainvoice.
@@ -148,12 +174,61 @@ def under_plainvoice(real):
     return ".plainvoice" in _parts(real)
 
 
+class Exhausted(Exception):
+    """The command asks for more path resolution than one check may do."""
+
+
+# One check may resolve this many paths and glob matches (a glob costs 5). Past it the guard refuses
+# the command, so a script of thousands of glob words costs well under a second and never slips
+# through.
+WORK_BUDGET = 6000
+_work = [WORK_BUDGET]
+_memo = {}
+
+
+def _reset_work():
+    _work[0] = WORK_BUDGET
+    _memo.clear()
+
+
+def _spend(n=1):
+    _work[0] -= n
+    if _work[0] < 0:
+        raise Exhausted()
+
+
+def _memoized(kind, text, base, fn):
+    key = (kind, text, base)
+    if key not in _memo:
+        _memo[key] = fn()
+    return _memo[key]
+
+
+def _iglob(pattern):
+    """glob.iglob that spends budget on every match and stops at GLOB_CAP. A bad pattern matches nothing.
+
+    A glob reads a directory, which costs about as much as five path resolutions.
+    """
+    _spend(5)
+    try:
+        for m in itertools.islice(glob.iglob(pattern), GLOB_CAP):
+            _spend()
+            yield m
+    except (ValueError, OSError):
+        return
+
+
 def resolve(text, base):
     """The resolved absolute path a path word names, or None when it cannot be known.
 
     A word with a glob character names the directory it sits in. Symlinks
     resolve with realpath, as far as they exist.
     """
+    return _memoized("resolve", text, base, lambda: _resolve(text, base))
+
+
+def _resolve(text, base):
+    _spend()
     t = os.path.expanduser(text) if text.startswith("~") else text
     if t.startswith("~"):
         return None
@@ -164,7 +239,10 @@ def resolve(text, base):
     cut = min((t.find(c) for c in "*?[{" if c in t), default=-1)
     if cut >= 0:
         t = t[:cut].rsplit(os.sep, 1)[0] or os.sep
-    return os.path.realpath(t)
+    try:
+        return os.path.realpath(t)
+    except (ValueError, OSError):  # a NUL byte, or a loop the system refuses to follow
+        return None
 
 
 class Mention:
@@ -232,8 +310,13 @@ def glob_hit(text, base):
     if t.startswith("~") or (not os.path.isabs(t) and base is None):
         return None
     pattern = _BRACES.sub("*", t if os.path.isabs(t) else os.path.join(base, t))
-    for m in itertools.islice(glob.iglob(pattern), GLOB_CAP):
-        where = protected_where(os.path.realpath(m))
+    return _memoized("glob_hit", pattern, None, lambda: _glob_where(pattern))
+
+
+def _glob_where(pattern):
+    for m in _iglob(pattern):
+        real = resolve(m, None)
+        where = protected_where(real) if real else None
         if where:
             return where
     return None
@@ -247,9 +330,8 @@ def _reaches_tree(text, base):
     if any(ch in text for ch in "*?[{") and base is not None:
         t = os.path.expanduser(text) if text.startswith("~") else text
         pattern = _BRACES.sub("*", t if os.path.isabs(t) else os.path.join(base, t))
-        for m in itertools.islice(glob.iglob(pattern), GLOB_CAP):
-            if under_plainvoice(os.path.realpath(m)):
-                return True
+        return _memoized("reaches", pattern, None, lambda: any(
+            (lambda r: r is not None and under_plainvoice(r))(resolve(m, None)) for m in _iglob(pattern)))
     return False
 
 
@@ -429,17 +511,59 @@ def walk(script, depth=0):
 # The record guard -------------------------------------------------------------
 
 class Refusal(Exception):
-    """A command names a protected path in a way only pv may."""
+    """One simple command may not run in a script that names the tree.
+
+    what says what the command does. mention is the tree path it names.
+    write is True when the refusal is about writing into the tree, so the
+    reason tells who writes the record. final is True when what already
+    says what to do. hint is what to do when the command names the tree.
+    simple is the command, filled in where it is checked.
+    """
+
+    def __init__(self, what, mention=None, write=False, final=False, hint=None):
+        super().__init__(what)
+        self.what, self.mention, self.write, self.final, self.hint = what, mention, write, final, hint
+        self.simple = None
+
+    def render(self, in_tree):
+        text = REFUSED % (self.what[:1].upper() + self.what[1:])
+        if self.final:
+            return text
+        named = NAMES % (self.mention.text, self.mention.where) if self.mention is not None else ""
+        if self.write:
+            return text + named + (TAIL if self.mention is not None else "")
+        if self.mention is not None:
+            return text + named + (self.hint or READ_INSTEAD)
+        if self.simple is None:
+            return text + (self.hint or "")
+        return text + ((APART_IN_TREE if in_tree else APART) % command_text(self.simple))
 
 
 class Unsafe(Exception):
     """A command touches the tree and the guard cannot read it safely."""
 
 
-def refuse(what, mention=None, tail=True):
-    """The reason for a refusal: what this command does, the path it names and how to do it instead."""
-    named = NAMES % (mention.text, mention.where) if mention is not None else ""
-    return Refusal((REFUSED % what) + named + (TAIL if tail else ""))
+def refuse(what, mention=None, tail=True, write=False, hint=None):
+    """A Refusal. tail=False marks a reason whose text already says what to do."""
+    return Refusal(what, mention, write=write, final=not tail, hint=hint)
+
+
+_SAFE_WORD = re.compile(r"[\w@%+=:,./-]+")
+COMMAND_TEXT_MAX = 120
+
+
+def command_text(simple):
+    """A simple command written back as shell text, for the reason. Long commands are cut."""
+    out = []
+    for w in simple.words:
+        t = w.text
+        plain = w.dynamic or not w.quoted or _SAFE_WORD.fullmatch(t)
+        out.append(t if plain else "'" + t.replace("'", "'\\''") + "'")
+    for op, w in simple.redirects:
+        if w is not None and op not in ("<<", "<<-"):
+            out.append(op + w.text)
+    text = " ".join(out)
+    return text if len(text) <= COMMAND_TEXT_MAX else text[:COMMAND_TEXT_MAX - 3] + "..."
 
 
 def _unsafe(why):
@@ -451,6 +575,7 @@ def check(cmd, cwd):
 
     A script that names the tree is read fail closed. Any other script runs.
     """
+    _reset_work()
     try:
         base = os.path.realpath(cwd) if cwd else None
     except (OSError, ValueError, TypeError):
@@ -472,9 +597,17 @@ def check(cmd, cwd):
         named = named or _names_tree(script, _State((base,), values))
         if not named:
             return None
-        _run(script, _State((base,), values), 0, _check_simple)
-    except (Refusal, Unsafe) as e:
+        _run(script, _State((base,), values, links=_makes_links(script)), 0, _check_one)
+    except Refusal as e:
+        return e.render(in_tree)
+    except Unsafe as e:
         return str(e)
+    except Exhausted:
+        # Fail closed even when nothing names the tree yet, since an unread glob may reach it.
+        if raw or named:
+            return UNSAFE % ("it names more paths and globs than the guard resolves in one command, "
+                             "%d resolutions" % WORK_BUDGET)
+        return EXHAUSTED % WORK_BUDGET
     except ParseError as e:
         return UNSAFE % ("part of it does not parse: %s" % e) if (raw or named) else None
     except Exception as e:  # noqa: BLE001 (fail closed on anything the analysis did not expect)
@@ -490,13 +623,14 @@ class _State:
     cd that runs only sometimes, in a subshell or in a pipeline still counts.
     """
 
-    def __init__(self, bases, values, funcs=None):
+    def __init__(self, bases, values, funcs=None, links=False):
         self.bases = tuple(bases)
         self.values = values
         self.funcs = {} if funcs is None else funcs  # function name -> the bases its body was read with
+        self.links = links  # the script runs a command that can make a link
 
     def child(self):
-        return _State(self.bases, self.values, dict(self.funcs))
+        return _State(self.bases, self.values, dict(self.funcs), self.links)
 
 
 def _defines(simple):
@@ -648,7 +782,7 @@ class _Ctx:
             if "{" in t and "," in t and any(x.startswith("-") for x in readers.brace_words(t)):
                 return False
             if any(c in t for c in "*?[") and t[:1] in "*?[":
-                names = readers.glob_names(t, self.st.bases)
+                names = _memoized("names", t, self.st.bases, lambda: readers.glob_names(t, self.st.bases, _iglob))
                 return names is not None and not any(os.path.basename(n).startswith("-") or n.startswith("-")
                                                      for n in names)
             return True
@@ -670,12 +804,17 @@ def _names_tree(script, st):
     budget = [TOKEN_BUDGET]
     listings = {}
 
+    plain = _plain_top(script)
+
     def look(simple, st, depth):
         if found:
             return
         words = simple.words
         i, name, _ = command_at(words)
-        skip = _message_text(name, words, i)
+        skip = _message_text(name, words, i) | _program_text(name, words, i, st)
+        if name in ("echo", "printf") and depth == 0 and plain and i == 0 and not simple.redirects \
+                and not any(w.text == "-v" for w in words[1:]):
+            skip = set(range(1, len(words)))  # text that only reaches the terminal
         for k, w in enumerate(words):
             if k not in skip and (_word_names_tree(w, st) or _text_reaches_tree(w.text, st, budget, listings)):
                 found.append(w.text)
@@ -713,6 +852,7 @@ def _text_reaches_tree(text, st, budget, listings):
                 continue
             if not (tok[:1] in "/~" or first in (".", "..")):
                 if b not in listings:
+                    _spend()
                     try:
                         listings[b] = set(os.listdir(b))
                     except OSError:
@@ -743,18 +883,62 @@ def _word_names_tree(w, st):
     return False
 
 
+def _script_mention(simple, st):
+    """The mention and write flag of a refused script run. A script given a tree path may write it."""
+    m = _first_mention(simple, st)
+    return {"mention": m, "write": m is not None and m.where != LEXICAL}
+
+
+def _may_name(text, base):
+    """False for a relative word that names nothing in a base inside the tree.
+
+    Inside the tree every relative word resolves into it, so only an
+    existing path counts as one the command names (npm test names no file).
+    """
+    if not base or not under_plainvoice(base) or text.startswith(("/", "~")):
+        return True
+    return os.path.lexists(os.path.join(base, text))
+
+
 def _first_mention(simple, st):
     """A Mention of the tree in a simple command, for the reason, else None. The command word is not one."""
-    i, _, _ = command_at(simple.words)
-    for k, w in enumerate(simple.words):
-        if k == i:
+    words = simple.words
+    i, name, _ = command_at(words)
+    skip = {i} | _message_text(name, words, i) | _program_text(name, words, i, st)
+    for k, w in enumerate(words):
+        if k in skip:
             continue
         for t in (_values(w, st) or [w.text]):
             for b in st.bases:
+                if not w.dynamic and not _may_name(t, b):
+                    continue
                 ms = mentions_in(t, b, w.dynamic and _values(w, st) is None)
                 if ms:
                     return ms[0]
+    for k, w in enumerate(words):
+        if k in skip or w.dynamic:
+            continue
+        for b in st.bases:
+            if not _may_name(w.text, b):
+                continue
+            real = resolve(w.text, b) if b else None
+            if real is not None and under_plainvoice(real):
+                return Mention(w.text, "inside the .plainvoice tree", real)
+    for k, w in enumerate(words):
+        if k in skip or not (_TREE.search(w.text) or any(_may_name(w.text, b) for b in st.bases)):
+            continue
+        if _word_names_tree(w, st):
+            return Mention(w.text, LEXICAL, None)
+    for text, _ in simple.heredocs:  # code or input given on stdin
+        for m in _TREE_TOKEN.finditer(text):
+            for b in st.bases:
+                real = resolve(m.group(0), b)
+                if real is not None and under_plainvoice(real):
+                    return Mention(m.group(0), protected_where(real) or "inside the .plainvoice tree", real)
     return None
+
+
+_TREE_TOKEN = re.compile(r"[\w./~@+-]*(?<![\w.])\.plainvoice(?![\w.-])[\w./@+-]*")
 
 
 # The allowlist ------------------------------------------------------------------
@@ -767,12 +951,67 @@ def _label(name, words, i):
     return name
 
 
-def _not_trusted(name, words, i):
+def _not_trusted(name, words, i, simple, st):
+    """The Refusal of a command that is not on the allowlist."""
     label = _label(name, words, i)
     verb = WRITER_VERBS.get(name)
+    m = _first_mention(simple, st)
+    lexical = m is not None and m.where == LEXICAL
     if verb:
-        return (NOT_TRUSTED % label) + ". It " + verb
-    return (NOT_TRUSTED % label) + READ_HINT
+        hint = SED_INSTEAD if lexical and name in ("perl", "ruby") else READ_HINT
+        packs = m is not None and _tar_only_reads_tree(name, words, i, st)
+        if packs:
+            hint = " Copy the piece out of the tree with cp -r in one Bash call and pack the copy in another."
+        write = m is not None and not lexical and not packs
+        return refuse((NOT_TRUSTED % label) + ". It " + verb, m, write=write, hint=hint)
+    return refuse(NOT_TRUSTED % label, m, hint=READ_HINT)
+
+
+def _tar_only_reads_tree(name, words, i, st):
+    """True when tar packs an archive written out outside the tree, so the tree is only read.
+
+    Only the reason depends on it. tar stays refused in a script that names
+    the tree, since its options can run programs (-I, --to-command).
+    """
+    if name not in ("tar", "bsdtar"):
+        return False
+    create, archive, k, n = False, None, i + 1, len(words)
+    while k < n:
+        w = words[k]
+        t = w.text
+        if w.dynamic or t == "--remove-files":
+            return False
+        if t in ("--create", "-c"):
+            create = True
+        elif t.startswith("--file="):
+            archive = t[len("--file="):]
+        elif t in ("--file", "-f") and k + 1 < n:
+            archive, k = words[k + 1].text, k + 1
+        elif re.fullmatch(r"-?[A-Za-z]+", t) and (k == i + 1 or t.startswith("-")) and not t.startswith("--"):
+            cluster = t.lstrip("-")
+            create = create or "c" in cluster
+            if "f" in cluster:
+                rest = cluster[cluster.index("f") + 1:]
+                if rest and t.startswith("-"):
+                    archive = rest
+                elif not rest and k + 1 < n:
+                    archive, k = words[k + 1].text, k + 1
+        k += 1
+    if not create or not archive or archive == "-" or any(c in archive for c in "*?[{$`"):
+        return False
+    return all(b is not None and not mentions_in(archive, b) for b in st.bases)
+
+
+def _check_one(simple, st, depth):
+    """_check_simple, with the refused command and the tree path it names filled in on a Refusal."""
+    try:
+        _check_simple(simple, st, depth)
+    except Refusal as e:
+        if e.simple is None:
+            e.simple = simple
+            if e.mention is None and not e.write:
+                e.mention = _first_mention(simple, st)
+        raise
 
 
 def _check_simple(simple, st, depth):
@@ -798,7 +1037,7 @@ def _check_simple(simple, st, depth):
         return  # command -v only looks a name up
     for wname, start, end in via:
         if wname not in TRUSTED_WRAPPERS:
-            raise refuse(_not_trusted(wname, words, start), _first_mention(simple, st))
+            raise _not_trusted(wname, words, start, simple, st)
         _parse_or_refuse(lambda: readers.parse(WRAPPERS[wname], words, start + 1, _Ctx(st), permute=False),
                          wname, words, start)
     if "/" in w0.text and not pv:
@@ -816,25 +1055,29 @@ def _check_simple(simple, st, depth):
                          _first_mention(simple, st))
     if any(n == "xargs" for n, _, _ in via):
         _check_xargs(name, words, i, simple, st, pv)
-    if pv or name in NAVIGATE or name == "eval":
+    if pv:
+        return _check_pv(_pv_args(words, i), st, bases)
+    if name in NAVIGATE or name == "eval":
         return
     ctx = _Ctx(st)
     if name in BUILTINS or name in readers.PURE:
         if name in ("mapfile", "readarray") and any(_short_has(w, "C") for w in words[i + 1:]):
             raise refuse("`%s -C` runs a callback the guard cannot check" % name)
         return
+    if name == "sed" and _check_sed_inplace(simple, words, i, st, bases):
+        return
     if name in readers.CHECKS:
         why = _parse_or_refuse(lambda: readers.CHECKS[name](words, i, ctx), name, words, i)
         if why:
-            raise refuse(why + ONLY_READ, _first_mention(simple, st))
+            raise _reader_refusal(why, simple, st)
         return
     if name == "git":
         why = _parse_or_refuse(lambda: readers.check_git(words, i, ctx), name, words, i)
         if why:
-            config = why.startswith("`git -c")
-            raise refuse(why + (". Drop the setting or use --no-pager" if "pager" in why
-                                else ". Drop the setting" if config else ONLY_READ),
-                         None if config else _first_mention(simple, st), tail=not config)
+            if why.startswith("`git -c"):
+                raise refuse(why + (". Drop the setting or use --no-pager" if "pager" in why else
+                                    ". Drop the setting"), tail=False)
+            raise _reader_refusal(why, simple, st)
         return
     if re.fullmatch(r"python[0-9.]*", name):
         return _check_python(name, simple, words, i, st)
@@ -842,6 +1085,8 @@ def _check_simple(simple, st, depth):
         return _check_node(simple, words, i, st)
     if name in SHELLS:
         return _check_shell(name, simple, words, i, st)
+    if name in SCOPED:
+        return _check_scoped(name, simple, words, i, st, bases)
     if name in COPY_OUT:
         return _check_copy(name, simple, words, i, st, bases)
     if name == "patch":
@@ -849,7 +1094,30 @@ def _check_simple(simple, st, depth):
         if why:
             raise refuse(why, _first_mention(simple, st))
         return
-    raise refuse(_not_trusted(name, words, i), _first_mention(simple, st))
+    raise _not_trusted(name, words, i, simple, st)
+
+
+def _reader_refusal(why, simple, st):
+    """The Refusal for a reader option that writes or runs a program.
+
+    It is about a write into the tree when the option edits the files read
+    and one of them is in the tree, or when the file it writes is in the
+    tree. Otherwise the hint says how to get the output without it.
+    """
+    m = _first_mention(simple, st)
+    if getattr(why, "inplace", False):
+        if m is not None and m.real is None and str(why).startswith("`sed"):
+            return refuse(str(why) + ". A sed program may name .plainvoice only when every file it edits is a "
+                          "path written out in full outside the tree", tail=False)
+        return refuse(str(why), m, write=m is not None and m.where != LEXICAL,
+                      hint=" Read the piece without editing it.")
+    value = getattr(why, "value", None)
+    if value:
+        for b in st.bases:
+            for t in mentions_in(value, b):
+                return refuse(str(why), t, write=True)
+    return refuse(str(why), m, hint=" Send the output to a file outside .plainvoice with > instead, or drop the "
+                                    "option.")
 
 
 def _parse_or_refuse(fn, name, words, i):
@@ -857,11 +1125,11 @@ def _parse_or_refuse(fn, name, words, i):
     try:
         return fn()
     except Unknown as e:
-        raise refuse("`%s %s` is not an option the guard knows for %s, so it cannot tell whether it writes. Run "
-                     "the read without it" % (name, e, name))
+        raise refuse("`%s %s` is not an option the guard knows for %s, so it cannot tell whether it writes"
+                     % (name, e, name), hint=" Run the read without it.")
     except Dynamic as e:
         raise refuse("the guard cannot see what `%s` holds. %s has options that write, so a word it cannot "
-                     "read may be one of them. Write the value out" % (e, name))
+                     "read may be one of them" % (e, name), hint=" Write the value out.")
 
 
 def _wrapper_bases(words, via, st):
@@ -898,7 +1166,7 @@ def _check_target(text, word, st, bases, what, label):
     if word.dynamic:
         vals = _values(word, st)
         if vals is None:
-            raise refuse(CANNOT_SEE % text)
+            raise refuse(CANNOT_SEE % text, write=True)
         prefix = word.text[:len(word.text) - len(text)] if word.text.endswith(text) else ""
         texts = [v[len(prefix):] for v in vals if v.startswith(prefix)]
     for t in texts:
@@ -908,14 +1176,15 @@ def _check_target(text, word, st, bases, what, label):
             real = resolve(t, b)
             if real is None:
                 if t.startswith("~"):
-                    raise refuse(what, Mention(t, "a path the guard cannot resolve", None))
+                    raise refuse(what, Mention(t, "a path the guard cannot resolve", None), write=True)
                 raise _unsafe("%s writes to `%s`, a relative path after a cd the guard cannot follow" % (label, t))
             if under_plainvoice(real):
-                raise refuse(what, Mention(t, protected_where(real) or "inside the .plainvoice tree", real))
+                raise refuse(what, Mention(t, protected_where(real) or "inside the .plainvoice tree", real),
+                             write=True)
             if any(c in t for c in "*?[{"):
                 hit = glob_hit(t, b)
                 if hit:
-                    raise refuse(what, Mention(t, hit, real))
+                    raise refuse(what, Mention(t, hit, real), write=True)
 
 
 def _check_redirects(simple, st):
@@ -1005,13 +1274,13 @@ def _check_xargs(name, words, i, simple, st, pv):
     m = _first_mention(simple, st)
     if name in COPY_OUT:
         raise refuse("the guard cannot see where `xargs %s` writes; write the paths out or run %s on its own"
-                     % (name, name), m)
+                     % (name, name), m, tail=False)
     if name in readers.CHECKS or name == "git":
         raise refuse("`xargs %s` hands %s words from its input, which can be options that write. Name the "
                      "files in the command instead" % (name, name), m)
     if name in SHELLS or name in OTHER_SHELLS or name in ("eval", "node") or re.fullmatch(r"python[0-9.]*", name):
         raise refuse("`xargs %s` runs code made from its input, which the guard cannot see" % name, m)
-    raise refuse(_not_trusted(name, words, i), m)
+    raise _not_trusted(name, words, i, simple, st)
 
 
 PY_SPEC = "bBdEhiIOPqsSuvVx"
@@ -1048,9 +1317,16 @@ def _check_python(name, simple, words, i, st):
                     module, k = val, nk
                 stop = True
                 break
-            if c in "XW":
+            if c == "X":
+                raise refuse("`%s -X` sets an interpreter option the guard does not read (some write files, "
+                             "such as pycache_prefix)" % name)
+            if c == "W":
+                val = t[j + 1:] if j + 1 < len(t) else (words[k + 1].text if k + 1 < len(words) else "")
                 if j + 1 >= len(t):
                     k += 1
+                if val not in PY_WARNING_ACTIONS:
+                    raise refuse("`%s -W %s` names a warning category, which makes python import a module"
+                                 % (name, val))
                 break
             if c == "i":
                 raise refuse("`%s -i` goes on to read code from its input, which the guard cannot see" % name)
@@ -1065,8 +1341,10 @@ def _check_python(name, simple, words, i, st):
         if module == "json.tool":
             pos = [w for w in args if not w.text.startswith("-") or w.text == "-"]
             if len(pos) >= 2:
-                raise refuse("`%s -m json.tool` writes its output to the file named second (`%s`)%s"
-                             % (name, pos[1].text, ONLY_READ), _first_mention(simple, st))
+                into = [m for b in st.bases for m in mentions_in(pos[1].text, b, pos[1].dynamic)]
+                raise refuse("`%s -m json.tool` writes its output to the file named second (`%s`)"
+                             % (name, pos[1].text), into[0] if into else _first_mention(simple, st),
+                             write=bool(into), hint=" Send the output to a file with > instead.")
             if any(w.dynamic for w in args):
                 raise refuse("the guard cannot see what `%s` gives json.tool" % next(w.text for w in args if w.dynamic))
             return
@@ -1074,12 +1352,13 @@ def _check_python(name, simple, words, i, st):
                      % (name, module, SCRIPT), _first_mention(simple, st))
     if body is None and script is not None and script != "-":
         raise refuse("`%s %s` runs a script the guard cannot read. It is not a command pv trusts in %s"
-                     % (name, words[script].text, SCRIPT), _first_mention(simple, st))
+                     % (name, words[script].text, SCRIPT), **_script_mention(simple, st))
+    flag = "-c"
     if body is None:
-        body = _stdin_code(simple)
+        body, flag = _stdin_code(simple), "code on stdin"
         if body is None:
             raise refuse("`%s` reads code from its input, which the guard cannot see" % name)
-    _scan_body(name, "-c", codescan.python_writes(body), codescan.reads_argv(body), args, simple, st)
+    _scan_body(name, flag, codescan.python_writes(body), codescan.reads_argv(body), args, simple, st)
 
 
 NODE_FLAGS = {"-c", "--check", "--no-warnings", "--no-deprecation", "--trace-warnings", "--trace-deprecation",
@@ -1129,14 +1408,16 @@ def _check_node(simple, words, i, st):
                          "loads code" % t)
         if body is None and t != "-":
             raise refuse("`node %s` runs a script the guard cannot read. It is not a command pv trusts in %s"
-                         % (t, SCRIPT), _first_mention(simple, st))
+                         % (t, SCRIPT), **_script_mention(simple, st))
         args = words[k + (1 if t == "-" else 0):]
         break
     if body is None:
-        body = _stdin_code(simple)
+        body, flag = _stdin_code(simple), "code on stdin"
         if body is None:
             raise refuse("`node` reads code from its input, which the guard cannot see")
-    _scan_body("node", "-e", codescan.node_writes(body), codescan.reads_argv(body, node=True), args, simple, st)
+    else:
+        flag = "-e"
+    _scan_body("node", flag, codescan.node_writes(body), codescan.reads_argv(body, node=True), args, simple, st)
 
 
 def _stdin_code(simple):
@@ -1147,8 +1428,10 @@ def _stdin_code(simple):
 
 def _scan_body(name, flag, why, argv, args, simple, st):
     if why:
-        raise refuse("`%s %s` code may write a file or run a program (it holds %s)%s" % (name, flag, why, ONLY_READ),
-                     _first_mention(simple, st))
+        m = _first_mention(simple, st)
+        who = ("`%s %s` code" % (name, flag)) if flag.startswith("-") else ("`%s` %s" % (name, flag))
+        raise refuse("%s may write a file or run a program (it holds %s)" % (who, why), m,
+                     write=m is not None and m.where != LEXICAL)
     if argv and any(_word_names_tree(w, st) or (w.dynamic and _values(w, st) is None) for w in args):
         raise refuse("`%s %s` code reads its arguments. One of them is a plainvoice path or a word the guard "
                      "cannot see, so put the path in the code" % (name, flag))
@@ -1168,21 +1451,204 @@ def _check_shell(name, simple, words, i, st):
         return
     if operands and not any(o.key == "s" for o in opts):
         raise refuse("`%s %s` runs a script the guard cannot read. It is not a command pv trusts in %s"
-                     % (name, words[operands[0]].text, SCRIPT), _first_mention(simple, st))
+                     % (name, words[operands[0]].text, SCRIPT), **_script_mention(simple, st))
     if _stdin_code(simple) is None:
         raise refuse("`%s` reads commands from its input, which the guard cannot see" % name)
 
 
+def _makes_links(script):
+    """True when some command of the script can make a link (ln, tar, unzip, rsync, git, cp -s or cp -l)."""
+    for simple, _ in walk(script):
+        i, name, _ = command_at(simple.words)
+        if name in LINK_MAKERS:
+            return True
+        if name == "cp":
+            for w in simple.words[i + 1:]:
+                t = w.text
+                if t in ("--link", "--symbolic-link") or (t.startswith("-") and not t.startswith("--")
+                                                         and ("s" in t[1:] or "l" in t[1:])):
+                    return True
+    return False
+
+
+def _tree_roots(bases):
+    """The .plainvoice directories the guard knows of: beside each base and its parents and the project's."""
+    roots = set()
+    starts = [b for b in bases if b]
+    proj = os.environ.get("CLAUDE_PROJECT_DIR")
+    if proj:
+        starts.append(proj)
+    for b in starts:
+        d = resolve(b, None) or b
+        while True:
+            cand = os.path.join(d, ".plainvoice")
+            _spend()
+            if os.path.isdir(cand):
+                roots.add(resolve(cand, None) or cand)
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+    return roots
+
+
+WALK_CAP = 5000
+
+
+def _holds_tree(path):
+    """True when a directory has a .plainvoice directory somewhere below it, or is too big to tell."""
+    seen = 0
+    for top, dirs, _ in os.walk(path):
+        if ".plainvoice" in dirs:
+            return True
+        seen += len(dirs) + 1
+        _spend()
+        if seen > WALK_CAP:
+            return True
+    return False
+
+
+SCOPED_LITERAL = ("`%s` gets `%s`, which is not a path written out. In a script that names a plainvoice piece "
+                  "rm, mv, rmdir, touch, chmod, mkdir and sed -i run only on paths written out in full")
+
+
+def _check_scoped(name, simple, words, i, st, bases):
+    """rm, mv, rmdir, touch, chmod and mkdir on written-out paths that stay clear of the tree.
+
+    Every path the command changes must be a literal (no variable, glob,
+    substitution or brace) that resolves outside the tree, through
+    symlinks too. It may not hold a tree either. The script may run no
+    command that makes links. Every directory the command may run in is
+    known and outside the tree.
+    """
+    _scoped_preamble(name, st, bases)
+    try:
+        operands, target, recursive = readers.scoped_paths(name, words, i, _Ctx(st))
+    except Dynamic as e:
+        raise refuse(SCOPED_LITERAL % (name, e))
+    except Unknown as e:
+        raise refuse("`%s %s` is not an option the guard knows for %s" % (name, e, name))
+    paths = [words[k] for k in operands] + ([words[target]] if target is not None else [])
+    if name == "mv":
+        _check_suffix(name, words, i, st)
+    dest_dir = None
+    if name == "mv":
+        dest_dir = words[target].text if target is not None else (paths[-1].text if len(paths) >= 2 else None)
+    _check_scoped_paths(_label(name, words, i), paths, bases, recursive, dest_dir, SCOPED_VERBS[name])
+
+
+SCOPED_VERBS = {"rm": "deletes", "rmdir": "removes", "mv": "moves", "touch": "changes the times of",
+                "chmod": "changes the mode of", "mkdir": "creates", "sed -i": "edits in place"}
+
+
+def _check_sed_inplace(simple, words, i, st, bases):
+    """True when sed -i edits only written-out files outside the tree and its program writes nothing else.
+
+    The same rule as rm and the others. sed -i replaces each file it is
+    given. With --follow-symlinks it writes through a symlink instead, so
+    every file must resolve outside the tree on both readings.
+    """
+    try:
+        opts, operands = readers.parse(readers.SED, words, i + 1, _Ctx(st))
+    except (Unknown, Dynamic):
+        return False
+    if not any(o.key == "in-place" for o in opts) or any(o.key == "file" for o in opts):
+        return False
+    if any(o.key == "in-place" and o.value and ("/" in o.value or "*" in o.value) for o in opts):
+        raise refuse("`sed -i` gets a backup suffix with a / or * in it, which names a path of its own")
+    progs = [o.vword for o in opts if o.key == "expression"]
+    if not progs:
+        if not operands:
+            return False
+        progs, operands = [operands[0]], operands[1:]
+    for k in progs:
+        if k is None or words[k].dynamic or readers.sed_script_writes(words[k].text):
+            return False
+    if not operands:
+        return False
+    _scoped_preamble("sed -i", st, bases)
+    _check_scoped_paths("sed -i", [words[k] for k in operands], bases, False, None, SCOPED_VERBS["sed -i"])
+    return True
+
+
+def _scoped_preamble(name, st, bases):
+    if st.links:
+        raise refuse("`%s` runs in a script that can also make links (ln, tar, unzip, rsync, git, cp -s or cp -l), "
+                     "so a path outside the tree may lead into it" % name)
+    if any(b is None for b in bases):
+        raise refuse("`%s` runs after a cd the guard cannot follow, so it cannot tell where its paths point" % name)
+    inside = next((b for b in bases if under_plainvoice(b)), None)
+    if inside is not None:
+        raise refuse("`%s` runs inside the .plainvoice tree" % name, write=True,
+                     mention=Mention(inside, protected_where(inside) or "inside the .plainvoice tree", inside))
+
+
+def _check_scoped_paths(name, paths, bases, recursive, dest_dir, verb="changes"):
+    """Refuses unless every path is written out and leads outside the tree, holding none of it.
+
+    name labels the call in the reason (rm -rf) and verb says what it does
+    to a path (deletes).
+    """
+    if not paths:
+        return
+    roots = _tree_roots(bases)
+    for w in paths:
+        t = w.text
+        if w.dynamic or w.subs or any(c in t for c in "*?[{") or (t.startswith("~") and resolve(t, None) is None):
+            raise refuse(SCOPED_LITERAL % (name, t))
+    for w in paths:
+        t = w.text
+        for b in bases:
+            texts = [t]
+            if name == "mv" and dest_dir is not None and t != dest_dir:
+                # A moved file lands in the destination directory under its own name.
+                d = resolve(dest_dir, b)
+                if d and os.path.isdir(d):
+                    texts.append(os.path.join(dest_dir, os.path.basename(t.rstrip("/")) or t))
+            for x in texts:
+                full = os.path.normpath(os.path.join(b, os.path.expanduser(x)))
+                real = resolve(x, b)
+                for p in {full, real}:
+                    if p is None:
+                        raise refuse(SCOPED_LITERAL % (name, x))
+                    if under_plainvoice(p):
+                        what = ("`sed -i` edits the files it reads in place" if name == "sed -i" else
+                                "`%s` %s a path in the plainvoice tree" % (name, verb))
+                        raise refuse(what,
+                                     Mention(x, protected_where(p) or "inside the .plainvoice tree", p), write=True)
+                    if any(r == p or r.startswith(p.rstrip(os.sep) + os.sep) for r in roots):
+                        raise refuse("`%s` %s a directory that holds the plainvoice tree" % (name, verb),
+                                     Mention(x, "a directory that holds the .plainvoice tree", p), write=True)
+                    if recursive and os.path.isdir(p) and not os.path.islink(full) and _holds_tree(p):
+                        raise refuse("`%s` %s a directory that holds a .plainvoice tree or is too big to search"
+                                     % (name, verb), Mention(x, "a directory that holds a .plainvoice tree", p),
+                                     write=True)
+
+
+def _check_suffix(name, words, i, st):
+    """Refuses a backup suffix (mv and cp -S) with a / in it, since the backup then lands on a path of its own."""
+    spec = readers.CP if name == "cp" else readers.SCOPED["mv"]
+    try:
+        opts, _ = readers.parse(spec, words, i + 1, _Ctx(st))
+    except (Unknown, Dynamic):
+        return  # the parse that follows refuses what it cannot read
+    for o in opts:
+        if o.key == "suffix" and o.value is not None and "/" in o.value:
+            raise refuse("`%s` gets a backup suffix with a / in it, which names a path of its own" % name)
+
+
 def _check_copy(name, simple, words, i, st, bases):
+    if name == "cp":
+        _check_suffix(name, words, i, st)
     try:
         why, targets = _parse_or_refuse(lambda: readers.copy_targets(name, words, i, _Ctx(st)), name, words, i)
     except Refusal:
         dyn = next((w for w in words[i + 1:] if w.dynamic and not _Ctx(st).option_safe(w)), None)
         if dyn is None:
             raise
-        raise refuse(CANNOT_SEE % dyn.text)
+        raise refuse(CANNOT_SEE % dyn.text, tail=False)
     if why:
-        raise refuse(why + ONLY_READ, _first_mention(simple, st))
+        raise refuse(why, _first_mention(simple, st))
     what = {"cp": "`cp` copies into a plainvoice piece", "rsync": "`rsync` copies into a plainvoice piece",
             "mkdir": "`mkdir` creates a directory in the plainvoice tree",
             "tee": "`tee` writes to a plainvoice piece"}[name]
@@ -1191,24 +1657,140 @@ def _check_copy(name, simple, words, i, st, bases):
 
 
 GIT_TEXT_OPTS = {"-m", "--message", "--trailer"}
+# The git commands whose -m is a message. Elsewhere -m is a number (grep, revert) or a mode.
+GIT_MESSAGE_SUBS = {"commit", "tag", "merge", "notes", "stash"}
+# Short options of those commands that take no value, so they may share a cluster with m (-am, -sm).
+_GIT_CLUSTER = re.compile(r"-[asvqnepfi]*m.*")
 GH_TEXT_OPTS = {"-t", "--title", "-b", "--body", "--notes", "-n"}
+# Words that open or close a compound command. Output of one can go to a pipe or a file.
+_COMPOUND = {"{", "}", "for", "while", "until", "do", "done", "if", "then", "else", "elif", "fi", "case",
+             "esac", "select", "function", "coproc", "exec", "!", "time"}
+
+
+def _plain_top(script):
+    """True when a script is a plain list of commands: no pipe, subshell, group, loop, function or exec.
+
+    In such a script the output of echo reaches only the terminal or a
+    redirect of its own.
+    """
+    for simple in script:
+        if simple.sep in ("|", "|&", "(", ")") or simple.funcdef:
+            return False
+        if any(w.text in _COMPOUND and not w.quoted for w in simple.words[:1]):
+            return False
+    return True
 
 
 def _message_text(name, words, i):
-    """Indexes of words that are message text for git or gh, never a path."""
+    """Indexes of words that are message text for git or gh, never a path.
+
+    Only git commit, tag, merge, notes and stash have one, found after the
+    global options. A cluster of short options that ends in m (-am, -sm)
+    takes the next word as its message. One with m inside (-mfix) holds it.
+    """
     opts = GIT_TEXT_OPTS if name == "git" else GH_TEXT_OPTS if name == "gh" else None
     out = set()
     if not opts:
         return out
-    for k in range(i + 1, len(words)):
+    start = i + 1
+    if name == "git":
+        start = _git_sub_index(words, i)
+        if start is None or words[start].text not in GIT_MESSAGE_SUBS:
+            return out
+    for k in range(start + 1 if name == "git" else start, len(words)):
         t = words[k].text
         if t in opts:
             out.add(k + 1)
         elif "=" in t and t.split("=", 1)[0] in opts:
             out.add(k)
-        elif name == "git" and t.startswith("-m") and not t.startswith("--") and len(t) > 2:
-            out.add(k)
+        elif name == "git" and _GIT_CLUSTER.fullmatch(t):
+            out.add(k + 1 if t.endswith("m") and "m" not in t[1:-1] else k)
     return out
+
+
+def _git_sub_index(words, i):
+    """The index of git's subcommand after its global options, or None when the guard cannot tell."""
+    k, n = i + 1, len(words)
+    while k < n and words[k].text.startswith("-"):
+        t = words[k].text
+        if words[k].dynamic:
+            return None
+        if t in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"):
+            k += 1
+        k += 1
+    return k if k < n and not words[k].dynamic else None
+
+
+def _program_text(name, words, i, st):
+    """Indexes of sed program words that name the tree only as text.
+
+    Applies when the program writes no file and runs nothing (no w, W or e)
+    and every file operand is a written-out path outside the tree.
+    """
+    if name != "sed":
+        return set()
+    try:
+        opts, operands = readers.parse(readers.SED, words, i + 1, _Ctx(st))
+    except (Unknown, Dynamic):
+        return set()
+    if any(o.key == "file" for o in opts):
+        return set()
+    progs = [o.vword for o in opts if o.key == "expression"]
+    if not progs:
+        if not operands:
+            return set()
+        progs, operands = [operands[0]], operands[1:]
+    for k in progs:
+        if k is None or words[k].dynamic or readers.sed_script_writes(words[k].text):
+            return set()
+    for k in operands:
+        w = words[k]
+        if w.dynamic or w.subs or any(c in w.text for c in "*?[{"):
+            return set()
+        for b in st.bases:
+            real = resolve(w.text, b) if b else None
+            if real is None or under_plainvoice(real) or _word_names_tree(w, st):
+                return set()
+    return set(progs)
+
+
+# The pv arguments that name a path pv writes to. pv writes everything else it writes inside the
+# piece it is told about, which is its job. A path given here must not lead into a piece.
+#   subcommand          flag      what pv writes there
+#   eval reader-doc     --out     the blind test document
+#   eval reader-doc     --key     the key of the test document
+#   (every subcommand)  --voice   the voice store: corpus, rules, teach items, dials, metrics.json and
+#                                 the habit cache that any command that reads the voice may refresh
+PV_PATH_WRITES = (
+    (("eval", "reader-doc"), "--out", "the blind test document"),
+    (("eval", "reader-doc"), "--key", "the key of the test document"),
+    ((), "--voice", "the voice store and its caches"),
+)
+
+
+def _check_pv(args, st, bases):
+    """Refuses a pv call that would write a path given on its command line into a piece."""
+    pos = [args[k].text for k in _positional_indexes(args, 0, PV_VALUE_OPTS)]
+    for sub, flag, what in PV_PATH_WRITES:
+        if tuple(pos[:len(sub)]) != sub:
+            continue
+        for k, w in enumerate(args):
+            if w.text == flag and k + 1 < len(args):
+                value = args[k + 1]
+                text = value.text
+            elif w.text.startswith(flag + "="):
+                value, text = w, w.text[len(flag) + 1:]
+            else:
+                continue
+            if value.dynamic or value.subs:
+                raise refuse("`pv %s %s` writes %s to `%s`, a path the guard cannot see. Write the path out"
+                             % (" ".join(sub) or "...", flag, what, value.text), tail=False)
+            for b in bases:
+                real = resolve(text, b) if b else None
+                where = protected_where(real) if real else "a path the guard cannot resolve"
+                if where:
+                    raise refuse("`pv %s` writes %s to `%s`, which is %s. Give it a path outside the piece"
+                                 % (" ".join(sub + (flag,)), what, text, where), tail=False)
 
 
 def _is_pv(words, i):
@@ -1292,6 +1874,11 @@ def _decision_of(simple):
     args = _pv_args(words, i)
     if args is None:
         return None
+    for w in args:
+        if w.text == "--":
+            break
+        if w.text in ("-h", "--help") and not w.dynamic:
+            return None  # argparse prints the help and stops before it does anything
     pos = [args[k] for k in _positional_indexes(args, 0, PV_VALUE_OPTS)]
     texts = [w.text for w in pos]
     quote = _opt(args, "--quote")

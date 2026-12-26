@@ -22,8 +22,10 @@ class ParseError(Exception):
     """The command could not be read."""
 
 
-_WS = re.compile(r"[ \t\r]+")
-_PLAIN = re.compile(r"[^\s'\"\\$`<>|;&()]+")
+# Bash splits words on space, tab and newline only. Every other character, a carriage return, a
+# no-break space or a control character included, is part of a word.
+_WS = re.compile(r"[ \t]+")
+_PLAIN = re.compile(r"[^ \t\n'\"\\$`<>|;&()]+")
 _DQ_PLAIN = re.compile(r"[^\"\\$`]+")
 _BQ_PLAIN = re.compile(r"[^`\\]+")
 _ANSI_PLAIN = re.compile(r"[^'\\]+")
@@ -75,7 +77,7 @@ class Simple:
 
 
 _EMPTY_PARENS = re.compile(r"\([ \t]*\)")
-_FUNC_NAME = re.compile(r"[^\s$`'\"\\<>|&;()=]+")
+_FUNC_NAME = re.compile(r"[^ \t\n$`'\"\\<>|&;()=]+")
 
 
 def _function_head(cur):
@@ -140,7 +142,12 @@ class _Parser:
         expect = None
         at_word_start = True
         in_test = False  # inside [[ ]], where < > && || ( ) are part of the test
+        last = -1
         while self.i < n:
+            if self.i <= last:
+                # Every pass of this loop consumes text. One that does not is a bug, never a hang.
+                raise ParseError("the reader made no progress at offset %d" % self.i)
+            last = self.i
             c = s[self.i]
             if in_test and c in "<>&|()":
                 op = s[self.i:self.i + 2] if s.startswith(("&&", "||"), self.i) else c
@@ -150,7 +157,7 @@ class _Parser:
                 cur.words.append(tw)
                 at_word_start = True
                 continue
-            if c in " \t\r":
+            if c in " \t":
                 self.i = _WS.match(s, self.i).end()
                 at_word_start = True
                 continue
@@ -278,6 +285,7 @@ class _Parser:
         s, n = self.s, self.n
         w = Word()
         parts = []
+        start = self.i
         while self.i < n:
             c = s[self.i]
             m = _PLAIN.match(s, self.i)
@@ -319,6 +327,8 @@ class _Parser:
                 w.split = True
                 continue
             break
+        if self.i == start:
+            raise ParseError("the reader cannot start a word at offset %d (%r)" % (start, s[start:start + 1]))
         w.text = "".join(parts)
         if not w.quoted and w.text.startswith("~"):
             w.dynamic = w.dynamic or not re.fullmatch(r"~(?:/.*)?", w.text, re.S)
@@ -445,7 +455,9 @@ class _Parser:
                 continue
             if s[i] == "'":
                 return i + 1, "".join(out)
-            c = s[i + 1] if i + 1 < n else ""
+            if i + 1 >= n:
+                raise ParseError("a $' is never closed")
+            c = s[i + 1]
             i += 2
             if c in _ANSI:
                 out.append(_ANSI[c])

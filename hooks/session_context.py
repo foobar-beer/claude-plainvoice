@@ -7,6 +7,10 @@ pieces with their gate state and the standing order to run the teach skill
 on every correction. No voice, no output.
 """
 
+import time
+
+START = time.monotonic()  # the deadline counts from here, before the imports
+
 import pvhook
 
 EVENT = "SessionStart"
@@ -127,6 +131,9 @@ def build(store, cwd):
     return text if len(text) < CAP else text[:CAP - 4].rstrip() + "..."
 
 
+DEADLINE = 20  # seconds, against the 30 the harness gives the hook in hooks.json. Past it, no context.
+
+
 def main():
     data = pvhook.read_input()
     cwd = pvhook.enter_cwd(data)
@@ -137,4 +144,4 @@ def main():
 
 
 if __name__ == "__main__":
-    pvhook.run("session_context", main)
+    pvhook.run("session_context", main, deadline=DEADLINE, started=START)
