@@ -613,7 +613,7 @@ class SpecialPaths(_Base):
     def cover(self, name, matrix, n):
         """A sample of matrix with every special path and every command in it at least once."""
         by_path = K.sample(name + ", by path", matrix, n, strata=lambda c: c[0])
-        by_command = K.sample(name + ", by command", matrix, 1, strata=lambda c: " ".join(map(str, c[2][:2])))
+        by_command = K.sample(name + ", by command", matrix, 1, strata=lambda c: c[3])
         return by_path + [c for c in by_command if c not in by_path]
 
     def test_every_special_path_through_every_command(self):
@@ -624,29 +624,29 @@ class SpecialPaths(_Base):
         d, s = str(k.draft), "whetstone"
         specials = self.specials()
         bad, runs = [], 0
-        matrix = [(name, x, argv) for name, x in specials.items() for argv in (
+        matrix = [(name, x, argv, ci) for name, x in specials.items() for ci, argv in enumerate((
             ["audit", "ingest", "facts", x, "--draft", d], ["audit", "ingest", "check", x, "--draft", d],
             ["gate", "--draft", x], ["audit", "status", "--draft", x], ["findings", "--draft", x],
             ["waive", "voice:v001", "--quote", "That reads fine to me as it is.", "--draft", x],
             ["pack", "reader", "--piece", s, "--draft", x, "--for", "facts"], ["piece", "find", x],
             ["piece", "new", "zz", "--draft", x], ["external", "run", "--piece", s, "--draft", x],
-            ["check", x], ["segment", x], ["metrics", x])]
-        for name, x, argv in self.cover("special paths as an argument", matrix, 80):
+            ["check", x], ["segment", x], ["metrics", x]))]
+        for name, x, argv, _ in self.cover("special paths as an argument", matrix, 80):
             runs += 1
             code, out = self.run_bounded(argv)
             if code not in (0, 1, 2) or "internal error" in out or "Traceback" in out:
                 bad.append("%s | %s: %s %s" % (name, " ".join(map(str, argv[:3])), code, out.strip()[-160:]))
         art = k.tmp / "r.json"
-        refs = [(name, x, argv) for name, x in specials.items() for argv in (
+        refs = [(name, x, argv, ci) for name, x in specials.items() for ci, argv in enumerate((
             ["brief", "validate", "--piece", s], ["brief", "approve", "--piece", s, "--quote",
                                                   "Yes that is exactly the piece I want."],
             ["gate", "--draft", d], ["pack", "writer", "--piece", s],
             ["pack", "reader", "--piece", s, "--draft", d, "--for", "facts"],
             ["pack", "reader", "--piece", s, "--draft", d, "--for", "requirements"], ["piece", "list"],
             ["audit", "status", "--draft", d], ["findings", "--draft", d], ["brief", "show", "--piece", s],
-            ["audit", "ingest", "requirements", art, "--draft", d])]
+            ["audit", "ingest", "requirements", art, "--draft", d]))]
         base = json.loads(k.piece.brief_file.read_text(encoding="utf-8"))
-        for name, x, argv in self.cover("special paths in the brief", refs, 50):
+        for name, x, argv, _ in self.cover("special paths in the brief", refs, 50):
             b = json.loads(json.dumps(base))
             b["approval"] = None
             rel = str(x)
