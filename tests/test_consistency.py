@@ -11,7 +11,7 @@ import re
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import cli
 from plainvoice import pack as PK
 from plainvoice import piece as PC
@@ -151,17 +151,17 @@ class ExternalOverall(_Base):
         self.ext(answer="no", confidence="high", reasons=["The steps read like a manual."])
         c = self.conds()[AGREE]
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "the two voice readers disagree (voice yes with confidence medium, external no "
-                                   "with confidence high); the author settles it in the draft or with pv waive "
-                                   "external:disagree")
+        self.assertEqual(c.detail, "voice yes with confidence medium, external no with confidence high; settle it "
+                                   "in the draft or run pv waive external:disagree")
         r = self.pv("gate", "--draft", k.draft)
-        self.assertIn("FAIL  the two voice readers agree (the two voice readers disagree", r.stdout)
+        self.assertIn("FAIL  the two voice readers agree (voice yes with confidence medium, external no", r.stdout)
         r = self.pv("waive", "external:disagree", "--quote", "I read it and it is mine.", "--draft", k.draft)
         self.assertEqual(r.returncode, 0, r.stderr)
         res = PC.evaluate(k.piece)
         c = {x.name: x for x in res.conds}[AGREE]
         self.assertTrue(c.ok, c.detail)
-        self.assertIn('waived by the author with the words "I read it and it is mine."', c.detail)
+        self.assertEqual('waived by the author: voice yes, external no, with the words "I read it and it is mine."',
+                         c.detail)
         self.assertIn("external:disagree", [w["id"] for w in res.waivers])
         with self.assertRaises(PvError):
             PC.waive("external:disagree", "I read it and it is mine.", str(k.draft))
@@ -537,6 +537,7 @@ class PlantedPayload(unittest.TestCase):
                      ["brief", "approve", "--piece", "whetstone", "--quote", "Yes, that is the brief."]]
             paths = list(string_paths(base))
             self.assertGreater(len(paths), 50)
+            paths = K.sample("a planted payload in every brief field", paths, 12)
             failures, reached = [], {}
             for path in paths:
                 b = copy.deepcopy(base)

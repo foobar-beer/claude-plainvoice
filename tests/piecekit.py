@@ -12,6 +12,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import random
+
 import helpers  # puts lib/ on sys.path and sets the hermetic environment
 from plainvoice import piece as PC
 from plainvoice.voice import Store
@@ -125,20 +127,198 @@ def brief():
     }
 
 
+# The default run reads a fixed sample of each big sweep; PV_TEST_FULL=1 reads all of it. The seed never changes,
+# so two default runs read the same cases and a failure found once is found again.
+FULL = os.environ.get("PV_TEST_FULL") == "1"
+SAMPLE_SEED = 20261226
+# name -> (cases read, cases in the sweep), written to PV_SAMPLE_COUNTS when that names a file.
+SAMPLED = {}
+
+
+def sample(name, items, n, strata=None):
+    """items itself under PV_TEST_FULL=1, else n of them chosen by SAMPLE_SEED, in their first order. With strata,
+    a function of an item, every stratum keeps at least one item, so no value or field drops out of the sample."""
+    items = list(items)
+    if FULL or len(items) <= n:
+        chosen = items
+    else:
+        rng = random.Random("%s:%s" % (SAMPLE_SEED, name))
+        idx = set()
+        if strata is not None:
+            groups = {}
+            for i, it in enumerate(items):
+                groups.setdefault(strata(it), []).append(i)
+            for key in sorted(groups, key=repr):
+                idx.add(rng.choice(groups[key]))
+        rest = [i for i in range(len(items)) if i not in idx]
+        idx.update(rng.sample(rest, max(0, n - len(idx))))
+        chosen = [items[i] for i in sorted(idx)]
+    SAMPLED[name] = (len(chosen), len(items))
+    if os.environ.get("PV_SAMPLE_COUNTS"):
+        with open(os.environ["PV_SAMPLE_COUNTS"], "w", encoding="utf-8") as fh:
+            json.dump({k: {"read": a, "of": b} for k, (a, b) in sorted(SAMPLED.items())}, fh, indent=2)
+    return chosen
+
+
+# Spawn bin/pv for every command run, as a user's shell does. The full run spawns; the default run calls
+# cli.main in this process, which reads the same code without the cost of a new interpreter for each command.
+SPAWN = FULL or os.environ.get("PV_TEST_SPAWN") == "1"
+
+
+def run_pv(*args, env=None, cwd=None, input=None):
+    """helpers.run_pv, in this process unless SPAWN: the same hermetic environment with the overrides in env (None
+    removes a key), the same working directory and stdin. It returns the exit code and both output streams."""
+    if SPAWN:
+        return helpers.run_pv(*args, env=env, cwd=cwd, input=input)
+    import contextlib
+    import io
+    import subprocess
+    import sys
+    from plainvoice import cli
+    argv = [str(a) for a in args]
+    saved_env, saved_cwd, saved_in = dict(os.environ), os.getcwd(), sys.stdin
+    os.environ.pop("CLAUDE_PROJECT_DIR", None)
+    os.environ.update(helpers.HERMETIC_ENV)
+    for k, v in (env or {}).items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        if cwd is not None:
+            os.chdir(cwd)
+        sys.stdin = io.StringIO(input or "")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = cli.main(argv)
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+                if isinstance(e.code, str):
+                    err.write(e.code + "\n")
+    finally:
+        sys.stdin = saved_in
+        os.chdir(saved_cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+    return subprocess.CompletedProcess([sys.executable, str(helpers.PV)] + argv, code, out.getvalue(),
+                                       err.getvalue())
+
+
+# The default kit is built once per process and copied for each test after that, which reads the same bytes in
+# a fraction of the time. A copy goes to one fixed place per process, so every path recorded inside the kit stays
+# what it was when the template was built. The full run builds every kit from nothing.
+TEMPLATE = not FULL and os.environ.get("PV_TEST_NO_TEMPLATE") != "1"
+_TEMPLATES = {}    # pid -> {"fresh", "digest", "ingested", "attrs"}
+_SLOT_BUSY = set()  # pids whose fixed place holds an open kit
+ATTRS = ("held_pair", "dev_pair", "held_flag", "dev_flag")
+
+
+def tree_digest(root):
+    """A digest of every path, symlink target and file under root, to tell a kit nobody has touched."""
+    import hashlib
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in sorted(os.walk(root)):
+        dirnames.sort()
+        h.update(b"dir:" + os.path.relpath(dirpath, root).encode("utf-8", "surrogatepass") + b"\0")
+        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
+            full = os.path.join(dirpath, name)
+            h.update(os.path.relpath(full, root).encode("utf-8", "surrogatepass") + b"\0")
+            if os.path.islink(full):
+                h.update(b"link:" + os.readlink(full).encode("utf-8", "surrogatepass"))
+            elif os.path.isfile(full):
+                with open(full, "rb") as fh:
+                    h.update(fh.read())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+# The default run reads pv check of the same draft, brief and voice once per process. A changed voice store, a
+# changed draft or a test that replaces the detectors or the check reads afresh. The full run never keeps one.
+_REAL_PIECE_CHECK = PC.piece_check
+_CHECK_MEMO = {}
+
+
+def _memo_piece_check(draft, store, brief, **kw):
+    from plainvoice import check as C
+    if C.check_with_voice is not _REAL_CHECK_WITH_VOICE or C.run_detectors is not _REAL_RUN_DETECTORS:
+        return _REAL_PIECE_CHECK(draft, store, brief, **kw)
+    sp = getattr(store, "path", None)
+    key = (PC.check_text_for(draft, brief), str(draft.path), draft.sha,
+           tree_digest(sp) if sp is not None and os.path.isdir(sp) else None, repr(sorted(kw.items())))
+    hit = _CHECK_MEMO.get(key)
+    if hit is None:
+        hit = _REAL_PIECE_CHECK(draft, store, brief, **kw)
+        if getattr(hit, "timed_out", False):
+            return hit
+        _CHECK_MEMO[key] = hit
+    return copy.deepcopy(hit)
+
+
+def _quiet_argparse():
+    """argparse looks up a translation for every help string of every parser it builds. pv has no catalog, so in
+    the default run the lookup is the identity, without a search of the locale directories."""
+    import argparse
+    argparse._ = lambda message: message
+    argparse.ngettext = lambda singular, plural, n: singular if n == 1 else plural
+
+
+if TEMPLATE:
+    from plainvoice import check as _C
+    _REAL_CHECK_WITH_VOICE, _REAL_RUN_DETECTORS = _C.check_with_voice, _C.run_detectors
+    PC.piece_check = _memo_piece_check
+    _quiet_argparse()
+
+
 class Kit:
     """A temporary project with a voice, a draft and a piece directory ready for a brief."""
 
     def __init__(self, with_piece=True, approve=True, external=None):
-        # Inside the suite's hermetic sandbox, so nothing reaches a real home, voice or cache.
-        self.tmp = Path(tempfile.mkdtemp(prefix="pv-piece-test-", dir=str(helpers.SANDBOX)))
+        pid = os.getpid()
+        self._slot = TEMPLATE and with_piece and approve and external is None and pid not in _SLOT_BUSY
+        if self._slot:
+            _SLOT_BUSY.add(pid)
+            self.tmp = helpers.SANDBOX / ("kit-%d" % pid)
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            t = _TEMPLATES.get(pid)
+            if t is not None:
+                shutil.copytree(t["fresh"], self.tmp, symlinks=True)
+                self._attach(t["attrs"])
+                return
+            self.tmp.mkdir()
+        else:
+            # Inside the suite's hermetic sandbox, so nothing reaches a real home, voice or cache.
+            self.tmp = Path(tempfile.mkdtemp(prefix="pv-piece-test-", dir=str(helpers.SANDBOX)))
+        self._build(with_piece, approve, external)
+        if self._slot:
+            tdir = helpers.SANDBOX / ("kit-template-%d" % pid)
+            shutil.rmtree(tdir, ignore_errors=True)
+            shutil.copytree(self.tmp, tdir, symlinks=True)
+            _TEMPLATES[pid] = {"fresh": tdir, "digest": tree_digest(self.tmp), "ingested": None,
+                               "attrs": {a: copy.deepcopy(getattr(self, a)) for a in ATTRS}}
+
+    def _paths(self):
         self.root = self.tmp / "proj"
-        (self.root / ".git").mkdir(parents=True)
         self.voice_dir = self.root / ".plainvoice" / "voice"
         self.env = {"CLAUDE_PROJECT_DIR": str(self.root), "PLAINVOICE_HOME": str(self.voice_dir)}
         self._saved = {k: os.environ.get(k) for k in list(self.env) + ["XAI_API_KEY"]}
         os.environ.update(self.env)
         self.cwd = os.getcwd()
         os.chdir(self.root)
+
+    def _attach(self, attrs):
+        """Take up a copy of the template: the same paths, the same store and piece, nothing rebuilt."""
+        self._paths()
+        self.store = Store(self.voice_dir)
+        for a in ATTRS:
+            setattr(self, a, copy.deepcopy(attrs[a]))
+        self.draft = self.root / "drafts" / "whetstone.md"
+        self.piece = PC.Piece(self.root, "whetstone")
+
+    def _build(self, with_piece, approve, external):
+        self.root = self.tmp / "proj"
+        (self.root / ".git").mkdir(parents=True)
+        self._paths()
         self.store = Store(self.voice_dir)
         self.store.init("Synthetic Cook", summary="Plain kitchen talk with the reason joined to the step.",
                         registers={"workshop": "how-to notes for other home cooks"})
@@ -191,6 +371,9 @@ class Kit:
             else:
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
+        if self._slot:
+            _SLOT_BUSY.discard(os.getpid())
+            self._slot = False
 
     # Artifacts -----------------------------------------------------------
 
@@ -225,7 +408,7 @@ class Kit:
                               "evidence": []} for c in ctx.candidates()]
         a["paragraphs"] = [{"para": p, "read": True, "would_author_write_it": "yes", "compared_with": list(cw),
                             "why": "Both passages join the reason to the step the same way."}
-                           for p in ctx.draft.voice_paragraphs()]
+                           for p in ctx.draft.voice_paragraphs(ctx.brief)]
         a["overall"] = {"answer": "yes", "confidence": "medium",
                         "reasons": ["The steps carry their reasons the way the sink-stone notes do."], "corpus_gap": ""}
         if inst == "external":
@@ -276,13 +459,29 @@ class Kit:
 
     def check_json(self):
         from plainvoice import check as C
-        text, sha = C.read_draft(self.draft)  # as pv check --json reads it
+        if self.piece is not None:
+            # As pv check --json reads a draft of a piece: the way the gate reads it.
+            return PC.check_for_cli(str(self.draft), self.store).to_json()
+        text, sha = C.read_draft(self.draft)
         return C.check_with_voice(text, self.store, path=str(self.draft), source_sha=sha).to_json()
 
     def ingest_all(self):
+        t = _TEMPLATES.get(os.getpid()) if self._slot else None
+        pristine = t is not None and tree_digest(self.tmp) == t["digest"]
+        if pristine and t["ingested"] is not None:
+            # The same bytes in, so the same bytes out: take the copy of the template with everything ingested.
+            shutil.rmtree(self.tmp)
+            shutil.copytree(t["ingested"], self.tmp, symlinks=True)
+            os.chdir(self.root)
+            return
         PC.ingest("check", self.check_json(), str(self.draft))
         for inst in PC.READERS:
             PC.ingest(inst, self.artifact(inst), str(self.draft))
+        if pristine:
+            tdir = helpers.SANDBOX / ("kit-ingested-%d" % os.getpid())
+            shutil.rmtree(tdir, ignore_errors=True)
+            shutil.copytree(self.tmp, tdir, symlinks=True)
+            t["ingested"] = tdir
 
     def ingest_external(self, art):
         """Validate and store an external artifact the way pv external run does after a reply."""

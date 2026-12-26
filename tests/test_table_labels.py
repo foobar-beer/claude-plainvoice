@@ -5,7 +5,7 @@ import re
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import piece as PC
 
 SHARE = "connective share within dials"
@@ -113,9 +113,12 @@ class StructureClass(_Base):
         PC.ingest("facts", self.structure(k.artifact("facts"), "Grit", "Use"), str(k.draft))
         conds, info = self.gate()
         self.assertTrue(conds[SHARE].ok, conds[SHARE].detail)
-        self.assertEqual(conds[SHARE].detail, "0 of %d units carry no fact, at most 10%% may" % (n - 2))
+        # With labels left out, both lines count prose units and the map line says how many there are.
+        self.assertEqual(conds[SHARE].detail, "0 of %d prose units carry no fact, at most 10%% may" % (n - 2))
+        self.assertEqual(conds["fact map covers every unit"].detail, "%d units in the map, %d of them prose" % (
+            n, n - 2))
         self.assertTrue(conds[RUN].ok, conds[RUN].detail)
-        self.assertEqual(conds[RUN].detail, "0 units in a row carry no fact, at most 1 may")
+        self.assertEqual(conds[RUN].detail, "0 prose units in a row carry no fact, at most 1 may")
         self.assertFalse([x for x in info if "structure" in x])
 
     def test_structure_leaves_the_total_it_divides_by(self):
@@ -133,7 +136,7 @@ class StructureClass(_Base):
         PC.ingest("facts", art, str(k.draft))
         conds, _ = self.gate()
         counted = len(units) - 4
-        self.assertIn("3 of %d units carry no fact, at most 25%% may" % counted, conds[SHARE].detail)
+        self.assertIn("3 of %d prose units carry no fact, at most 25%% may" % counted, conds[SHARE].detail)
         self.assertEqual(counted, 8)
         self.assertFalse(conds[SHARE].ok)
 
@@ -150,7 +153,7 @@ class StructureClass(_Base):
         PC.ingest("facts", art, str(k.draft))
         conds, _ = self.gate()
         self.assertFalse(conds[RUN].ok)
-        self.assertIn("2 units in a row carry no fact", conds[RUN].detail)
+        self.assertIn("2 prose units in a row carry no fact", conds[RUN].detail)
 
     def test_one_unit_reads_in_the_singular(self):
         k = self.k

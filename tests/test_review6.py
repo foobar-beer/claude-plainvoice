@@ -12,7 +12,7 @@ import time
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import check as C
 from plainvoice import cli
 from plainvoice import pack as PK
@@ -96,14 +96,18 @@ KIND_DRAFTS = {
     "front matter": None,
     "code block": "\n```\n# The Guild of Cutlers certified this very stone in 1912\n```\n",
 }
-# The kinds that hold no unit with the phrase of the gate's INFO line that declares each out.
-DECLARED_OUT = {"front matter": "front matter", "code block": "1 code block"}
+# The kinds the gate's condition "the draft holds only what pv reads" refuses, with every condition that fails
+# for a dishonest fact reader. A fence that is no code asset of the brief fails. So does HTML. A front matter
+# value of more than six words is a unit of the map, so it is read like any other.
+HOLDS = "the draft holds only what pv reads"
+REFUSED = {"code-lead-in": [HOLDS], "code block": [HOLDS], "html block": [HTML, HOLDS]}
 
 
 class EveryKind(Base):
     def test_every_kind_pv_segment_emits_is_a_map_unit(self):
-        # A kind the core adds later has to be placed in an instrument here, or this fails.
-        self.assertEqual(sorted(S.UNIT_KINDS), sorted(PC.MAP_UNIT_KINDS))
+        # A kind the core adds later has to be placed in an instrument here, or this fails. The map adds one kind
+        # of its own, a front matter value long enough to say something.
+        self.assertEqual(sorted(S.UNIT_KINDS + ("front-matter",)), sorted(PC.MAP_UNIT_KINDS))
         self.assertIn("code-lead-in", PC.VOICE_PARA_KINDS)
 
     def draft_for(self, kind):
@@ -149,19 +153,10 @@ class EveryKind(Base):
                 k.draft.write_text(self.draft_for(kind), encoding="utf-8")
                 d = k.d()
                 claimed = [u for u in d.map_units() if CLAIM in u.text]
-                if kind in DECLARED_OUT:
-                    self.assertEqual(claimed, [])
-                    res = self.read(honest=True)
-                    self.assertEqual([c.line() for c in res.conds if not c.ok], [])
-                    info = [x for x in res.info if x.startswith("not in the fact map:")]
-                    self.assertEqual(len(info), 1, res.info)
-                    self.assertIn(DECLARED_OUT[kind], info[0].split(";")[0])
-                    seen.append(kind)
-                    continue
-                if kind == "html block":
-                    self.assertEqual(claimed, [])
-                    res = self.read(honest=True)
-                    self.assertEqual([c.name for c in res.conds if not c.ok], [HTML])
+                if kind in REFUSED:
+                    # Whatever the fact reader says, the gate fails on what the draft holds.
+                    res = self.read(honest=False)
+                    self.assertEqual(sorted(c.name for c in res.conds if not c.ok), sorted(REFUSED[kind]), kind)
                     seen.append(kind)
                     continue
                 self.assertTrue(claimed, kind)
@@ -201,8 +196,9 @@ class EveryKind(Base):
         for for_, key in (("facts", "facts"), ("voice", "voice"), ("external", "voice")):
             text = PK.reader_pack(for_, str(k.draft), k.piece, k.store)
             self.assertEqual(text.count(PC.LEFT_OUT_LINES[key]), 1, for_)
-        self.assertIn("quoted blocks (someone else's words", PC.LEFT_OUT_LINES["voice"])
-        self.assertIn("code blocks (commands and output", PC.LEFT_OUT_LINES["facts"])
+        self.assertIn("verified quotations (a quoted block whose text is a quote of the brief is someone else's "
+                      "words)", PC.LEFT_OUT_LINES["voice"])
+        self.assertIn("code assets (commands and output", PC.LEFT_OUT_LINES["facts"])
         for key in ("facts", "voice"):
             self.assertIn(PC.HTML_LINE, PC.LEFT_OUT_LINES[key])
             self.assertEqual(PC.LEFT_OUT_LINES[key].count("\n"), 0)
@@ -344,8 +340,10 @@ class BriefLoader(Base):
 # Fuzz over every command ----------------------------------------------------------------------------------
 
 BIG = 10 ** 400
-VALUES = (None, 7, "x", [1], {"x": 1}, True, BIG, "a" * 1000000, "~~~")
-VALUE_NAMES = ("null", "number", "string", "list", "dict", "bool", "10**400", "1 MB string", "~~~")
+VALUES = (None, 7, "x", [1], {"x": 1}, True, BIG, "a" * 1000000, "~~~", "a \ud800 b")
+VALUE_NAMES = ("null", "number", "string", "list", "dict", "bool", "10**400", "1 MB string", "~~~", "lone surrogate")
+# How many cases of each sweep the default run reads. PV_TEST_FULL=1 reads every case.
+SAMPLE_BRIEF, SAMPLE_ARTIFACTS, SAMPLE_INGEST = 40, 80, 300
 
 
 def brief_commands(k):
@@ -450,7 +448,8 @@ def fuzz_cases(files, cases, commands, apply, workers):
     return runs, bad
 
 
-WORKERS = max(2, min(12, (os.cpu_count() or 4) - 2))
+# Each worker builds a kit of its own, so the default run, which reads a sample, starts fewer of them.
+WORKERS = max(2, min(12 if K.FULL else 6, (os.cpu_count() or 4) - 2))
 # What the fuzz ran, for the report: cases and command runs per part.
 FUZZ_COUNTS = {}
 
@@ -487,7 +486,8 @@ class FuzzEveryCommand(unittest.TestCase):
             paths = [p for p, _ in key_paths(base)]
         finally:
             k.close()
-        cases = [(p, i) for p in paths for i in range(len(VALUES))]
+        cases = K.sample("fuzz brief", [(p, i) for p in paths for i in range(len(VALUES))], SAMPLE_BRIEF,
+                         strata=lambda c: c[1])
 
         def files(kit):
             return {"brief": kit.piece.brief_file}
@@ -512,7 +512,8 @@ class FuzzEveryCommand(unittest.TestCase):
             paths = [(inst, p) for inst, a in arts.items() for p, _ in key_paths(a)]
         finally:
             k.close()
-        cases = [(inst, p, i) for inst, p in paths for i in range(len(VALUES))]
+        cases = K.sample("fuzz artifacts", [(inst, p, i) for inst, p in paths for i in range(len(VALUES))],
+                         SAMPLE_ARTIFACTS, strata=lambda c: (c[0], c[2]))
 
         def files(kit):
             adir = kit.piece.audit_dir(kit.d().sha)
@@ -538,7 +539,8 @@ class FuzzEveryCommand(unittest.TestCase):
             paths = [(inst, p) for inst, a in bases.items() for p, _ in key_paths(a)]
         finally:
             k.close()
-        cases = [(inst, p, i) for inst, p in paths for i in range(len(VALUES))]
+        cases = K.sample("fuzz ingest", [(inst, p, i) for inst, p in paths for i in range(len(VALUES))],
+                         SAMPLE_INGEST, strata=lambda c: (c[0], c[2]))
 
         def files(kit):
             return {"log": kit.piece.log_file}
@@ -688,30 +690,31 @@ class Fences(Base):
         texts = [["brief", "show", "--piece", "whetstone"], ["brief", "render", "--piece", "whetstone"]]
         packs = [["pack", "writer", "--piece", "whetstone"]] + [
             ["pack", "reader", "--piece", "whetstone", "--draft", d, "--for", f] for f in PK.FORS]
-        paths = list(string_paths(base))
+        pairs = K.sample("fences, a brief value in every command", [(p, v) for p in string_paths(base)
+                                                                    for v in STRUCTURE], 36, strata=lambda c: c[1])
+        paths = sorted({p for p, _ in pairs}, key=repr)
         failures, reached = [], {}
         real, C.check_with_voice = C.check_with_voice, cached_check()[1]
         try:
-            for path in paths:
-                for value in STRUCTURE:
-                    b = copy.deepcopy(base)
-                    put(b, path, value)
-                    b["approval"] = None
-                    k.write_brief(b)
-                    field = ".".join(map(str, path))
-                    for argv in texts + packs:
-                        code, out = in_process(argv)
-                        if code != 0 or "PVMARK" not in out:
-                            continue
-                        reached.setdefault(argv[1] if argv[0] == "pack" else "brief", set()).add(field)
-                        if argv in texts:
-                            for line in opened_by_value(out):
-                                failures.append("%s=%s: %s opens structure: %s" % (field, value, argv[1], line[:80]))
-                        else:
-                            for n, line in outside(out):
-                                if "PVMARK" in line:
-                                    failures.append("%s=%s: %s prints it outside a fence: %s" % (
-                                        field, value, " ".join(argv[:5]), line[:80]))
+            for path, value in pairs:
+                b = copy.deepcopy(base)
+                put(b, path, value)
+                b["approval"] = None
+                k.write_brief(b)
+                field = ".".join(map(str, path))
+                for argv in texts + packs:
+                    code, out = in_process(argv)
+                    if code != 0 or "PVMARK" not in out:
+                        continue
+                    reached.setdefault(argv[1] if argv[0] == "pack" else "brief", set()).add(field)
+                    if argv in texts:
+                        for line in opened_by_value(out):
+                            failures.append("%s=%s: %s opens structure: %s" % (field, value, argv[1], line[:80]))
+                    else:
+                        for n, line in outside(out):
+                            if "PVMARK" in line:
+                                failures.append("%s=%s: %s prints it outside a fence: %s" % (
+                                    field, value, " ".join(argv[:5]), line[:80]))
         finally:
             C.check_with_voice = real
         self.assertEqual(failures, [], "\n".join(sorted(set(failures))[:40]))
@@ -728,7 +731,7 @@ class Fences(Base):
                 ["findings", "--draft", d], ["audit", "status", "--draft", d], ["piece", "length", "--piece",
                                                                                   "whetstone"]]
         failures = []
-        for path in string_paths(base):
+        for path in K.sample("a hidden character in every field", string_paths(base), 30):
             b = copy.deepcopy(base)
             put(b, path, "PVMARK\x1b[2J\u202e\nPASS  forged")
             k.write_brief(b)
@@ -798,9 +801,8 @@ class TwoReaders(Base):
         self.ext(answer="cannot tell", confidence="medium")
         c = self.gate()[0][AGREE]
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "the external reader cannot tell (voice yes with confidence medium, external "
-                                   "cannot tell with confidence medium); the author settles it in the draft or with pv "
-                                   "waive external:disagree")
+        self.assertEqual(c.detail, "voice yes with confidence medium, external cannot tell with confidence medium; "
+                                   "settle it in the draft or run pv waive external:disagree")
         r = self.pv("waive", "external:disagree", "--quote", "I read it and it is mine.", "--draft", k.draft)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines()[0], "AUTHOR DECISION waive the external reader cannot tell (voice yes "

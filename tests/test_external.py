@@ -7,7 +7,7 @@ import time
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import external as X
 from plainvoice import piece as PC
 

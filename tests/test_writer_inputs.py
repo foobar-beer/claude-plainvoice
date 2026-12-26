@@ -5,7 +5,7 @@ import json
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import pack as PK
 from plainvoice import piece as PC
 
@@ -255,8 +255,9 @@ class Stance(_Base):
         self.assertIn("Two limits are fixed. Every must fact is carried by the draft and the word count stays "
                       "inside the brief's range.", section)
         self.assertNotIn("Neither gives way", section)
-        self.assertIn("For this piece you first give up the length you aimed for inside the range, then a sentence "
-                      "shape closer to the author's habits and last of all a may fact you could leave out.", section)
+        self.assertIn("When voice, facts and length pull against each other in this piece, first write longer or "
+                      "shorter, anywhere inside the brief's length range, then accept a sentence shape further from "
+                      "the author's habits and only then leave out a may fact.", section)
         self.assertIn("When the must facts cannot fit the range, stop and report that to the author.", section)
         self.assertIn("Facts of weight may (F4) can be left out for length.", section)
         self.assertIn('O1 A pull-through sharpener ruins a good knife.\n  the author said: "those pull-through things '

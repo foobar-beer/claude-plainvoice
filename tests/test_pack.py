@@ -5,7 +5,7 @@ import re
 import unittest
 
 import piecekit as K
-from helpers import run_pv
+from piecekit import run_pv
 from plainvoice import pack as PK
 from plainvoice import piece as PC
 
@@ -220,8 +220,8 @@ class Packs(unittest.TestCase):
 
     def test_packs_say_how_the_check_artifact_is_made(self):
         line = ("The check artifact comes from `pv check <draft> --json > <file>` followed by "
-                "`pv audit ingest check <file> --draft <draft>`. A caption counts as a unit and as a paragraph "
-                "of its own.")
+                "`pv audit ingest check <file> --draft <draft>`. A caption is a unit of the fact map. It gets no "
+                "voice question, as the paragraph list below says.")
         self.assertIn(line, self.pack("writer", "--piece", "whetstone"))
         self.assertIn(line, self.reader("voice"))
         self.assertNotIn("pv check <draft> --json", self.reader("external"), "the outside reader runs nothing")

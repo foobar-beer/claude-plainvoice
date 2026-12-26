@@ -20,7 +20,8 @@ class DialCaps(unittest.TestCase):
         return validate_dials(deep_merge(default_dials(), {"facts": facts}))[0]
 
     def test_caps(self):
-        self.assertEqual(DIAL_CAPS, {("facts", "connective_max_share"): 0.25, ("facts", "connective_max_run"): 2})
+        self.assertEqual(DIAL_CAPS, {("facts", "connective_max_share"): 0.25, ("facts", "connective_max_run"): 2,
+                                     ("piece", "max_quoted_share"): 0.5})
 
     def test_at_the_cap_is_valid(self):
         self.assertEqual(self.errors(connective_max_share=0.25, connective_max_run=2), [])
