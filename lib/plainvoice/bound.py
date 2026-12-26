@@ -160,6 +160,7 @@ class _State:
         self.quiet = 0
         self.expired = False
         self.failures = []
+        self.left_out = []
         self.timer = timer
 
     def next_fire(self, now):
@@ -279,11 +280,16 @@ class Read:
     reached. The command's limit is not caught here; it stops the command.
     Outside a worker a Read does nothing (check.check_text_bounded gives a
     library caller a worker of its own).
+
+    mark is a path for the watching process to write when this read cannot
+    be stopped and the worker has to be killed for it (see write_mark), so
+    the next command can leave the input out instead of dying on it again.
     """
 
-    def __init__(self, label, seconds=None):
+    def __init__(self, label, seconds=None, mark=None):
         self.label = label
         self.seconds = seconds
+        self.mark = mark
         self.timed_out = False
         self.line = 0
         self.token = None
@@ -300,7 +306,10 @@ class Read:
             self.token = object()
             w.stack.append((self.token, time.monotonic() + self.seconds, self.seconds, self.label))
             _set_line(0)
-            w.emit({"t": "read", "label": self.label, "seconds": self.seconds, "at": time.monotonic()})
+            msg = {"t": "read", "label": self.label, "seconds": self.seconds, "at": time.monotonic()}
+            if self.mark:
+                msg["mark"] = str(self.mark)
+            w.emit(msg)
             w.arm()
         return self
 
@@ -328,6 +337,12 @@ class Read:
             self.timed_out = True
             self.line = ev.line or line
             return True
+        if isinstance(ev, MemoryError) and not hasattr(ev, "pv_label"):
+            # The innermost read names what pv was reading when memory ran out (see cli.dispatch).
+            try:
+                ev.pv_label, ev.pv_line = self.label, line
+            except AttributeError:
+                pass
         return False
 
     def stop_message(self):
@@ -384,6 +399,50 @@ def note_failure(message):
 
 def failures():
     return list(_W.failures) if _W is not None else []
+
+
+def note_left_out(message):
+    """Record that the command left an input out (a corpus file it could not read), said once as a warning.
+
+    Unlike note_failure this does not change the exit code. What the command
+    reports holds for what it did read. The warning says what it left out.
+    """
+    if _W is not None and message not in _W.left_out:
+        _W.left_out.append(message)
+
+
+def left_out():
+    return list(_W.left_out) if _W is not None else []
+
+
+MARK_DAYS = 1
+
+
+def write_mark(path, label, seconds):
+    """Record at path that the read of label could not be stopped in seconds and its worker was killed."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(str(path)) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"label": label, "seconds": seconds, "at": time.time()}, fh)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_mark(path):
+    """The record write_mark left at path when it is less than MARK_DAYS old, else None."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(m, dict) or not isinstance(m.get("at"), (int, float)):
+        return None
+    return m if time.time() - m["at"] < MARK_DAYS * 86400 else None
 
 
 def _die_with_parent(parent, fl):
@@ -482,7 +541,9 @@ def serve(job, out_fd, life_fd, record=None):
         use_thread = "thread-timer" in fl or not hasattr(signal, "setitimer")
         timer = _ThreadTimer() if use_thread else _SignalTimer()
         from . import check, segment
-        if record is None and job.get("record"):
+        if record is None and job.get("record_fd") is not None:
+            record = _open_record_fd(job["record_fd"])
+        elif record is None and job.get("record"):
             record = _open_record(job["record"])
         if record is not None:
             segment.PROGRESS = memoryview(record).cast("i")
@@ -502,7 +563,8 @@ def serve(job, out_fd, life_fd, record=None):
         except Stopped as s:
             # A limit that reached the top of a job with no handler of its own.
             with quiet():
-                emit({"t": "stopped", "kind": s.kind, "message": s.message(), "label": s.label, "line": s.line})
+                emit({"t": "stopped", "kind": s.kind, "message": s.message(), "label": s.label, "line": s.line,
+                      "seconds": s.seconds})
             result = 2
         except BaseException:  # noqa: BLE001, reported to the parent, never raised past this point
             with quiet():
@@ -521,6 +583,79 @@ def serve(job, out_fd, life_fd, record=None):
 def _open_record(path):
     with open(path, "r+b") as fh:
         return mmap.mmap(fh.fileno(), RECORD_SIZE)
+
+
+def _open_record_fd(fd):
+    try:
+        return mmap.mmap(fd, RECORD_SIZE)
+    finally:
+        os.close(fd)
+
+
+RECORD_PREFIX = "pv-read-"
+RECORD_DAYS = 1
+
+
+def _make_record(fork):
+    """(record, path, fd): the memory the reader writes its line into, shared with the watching process.
+
+    A fork shares anonymous memory, so no file is made. A fresh interpreter
+    on a POSIX system gets the descriptor of a file that is unlinked at once,
+    so nothing is left behind however pv ends. Elsewhere the reader opens
+    the file by name. The watching process removes it when the command ends
+    and sweep_records removes the ones a killed pv left.
+    """
+    sweep_records()
+    if fork:
+        return mmap.mmap(-1, RECORD_SIZE), None, None
+    fd, path = tempfile.mkstemp(prefix=RECORD_PREFIX)
+    try:
+        os.write(fd, b"\0" * RECORD_SIZE)
+        record = mmap.mmap(fd, RECORD_SIZE)
+    except BaseException:
+        os.close(fd)
+        os.unlink(path)
+        raise
+    if os.name == "posix":
+        os.unlink(path)
+        return record, None, fd
+    os.close(fd)
+    return record, path, None
+
+
+def sweep_records(now=None, force=False):
+    """Remove this user's record files more than RECORD_DAYS old, which only a killed pv left.
+
+    The temporary directory can hold many thousands of entries, so the sweep
+    runs once a day, as the time of a stamp file beside them says.
+    """
+    now = time.time() if now is None else now
+    cutoff = now - RECORD_DAYS * 86400
+    stamp = os.path.join(tempfile.gettempdir(), "pv-reads-swept-%s" % (os.getuid() if hasattr(os, "getuid") else 0))
+    try:
+        if not force and os.stat(stamp).st_mtime >= cutoff:
+            return
+    except OSError:
+        pass
+    try:
+        with open(stamp, "a"):
+            pass
+        os.utime(stamp, (now, now))
+    except OSError:
+        pass
+    try:
+        with os.scandir(tempfile.gettempdir()) as it:
+            for e in it:
+                if e.name.startswith(RECORD_PREFIX):
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                        mine = not hasattr(os, "getuid") or st.st_uid == os.getuid()
+                        if st.st_mtime < cutoff and mine and e.is_file(follow_symlinks=False):
+                            os.unlink(e.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
 
 
 # The watching side -------------------------------------------------------
@@ -564,14 +699,14 @@ def forks():
 
 
 class _Child:
-    def __init__(self, job, record_path, record):
+    def __init__(self, job, record_path, record, record_fd=None, fork=None):
         self.pid = None
         self.proc = None
         self.returncode = None
-        if forks():
+        if forks() if fork is None else fork:
             self._fork(job, record)
         else:
-            self._spawn(job, record_path)
+            self._spawn(job, record_path, record_fd)
 
     def _fork(self, job, record):
         r, w = os.pipe()
@@ -605,16 +740,20 @@ class _Child:
         os.close(life_r)
         self.pid, self.out_fd, self.life_fd = pid, r, life_w
 
-    def _spawn(self, job, record_path):
+    def _spawn(self, job, record_path, record_fd=None):
         if not sys.executable:
             raise RuntimeError("pv cannot find its Python interpreter to start a reader")
         env = dict(os.environ)
         env["PYTHONPATH"] = LIB + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         wire = dict(job)
         wire.pop("args", None)
-        wire["record"] = record_path
+        if record_fd is not None:
+            wire["record_fd"] = record_fd
+        else:
+            wire["record"] = record_path
         self.proc = subprocess.Popen([sys.executable, "-m", "plainvoice._worker"], stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, env=env, close_fds=True)
+                                     stdout=subprocess.PIPE, env=env, close_fds=True,
+                                     pass_fds=(record_fd,) if record_fd is not None else ())
         self.out_fd = self.proc.stdout.fileno()
         try:
             self.proc.stdin.write((json.dumps(wire) + "\n").encode("ascii"))
@@ -702,12 +841,8 @@ def run_job(job, on_message, seconds, check_seconds, signals=False, started=None
         started = time.monotonic()
     job.update(seconds=seconds, check_seconds=check_seconds, parent=os.getpid(), flags=sorted(flags()),
                deadline=started + seconds, sent=time.monotonic(), spent=time.monotonic() - started)
-    fd, record_path = tempfile.mkstemp(prefix="pv-read-")
-    try:
-        os.write(fd, b"\0" * RECORD_SIZE)
-        record = mmap.mmap(fd, RECORD_SIZE)
-    finally:
-        os.close(fd)
+    fork = forks()
+    record, record_path, record_fd = _make_record(fork)
     view = memoryview(record).cast("i")
     out = Outcome()
     old = {}
@@ -718,7 +853,10 @@ def run_job(job, on_message, seconds, check_seconds, signals=False, started=None
                 s = getattr(signal, name, None)
                 if s is not None:
                     old[s] = signal.signal(s, _raise_signalled)
-        child = _Child(job, record_path, record)
+        child = _Child(job, record_path, record, record_fd, fork)
+        if record_fd is not None:
+            os.close(record_fd)  # the reader has its own copy now
+            record_fd = None
         q = queue.Queue()
         t = threading.Thread(target=_reader, args=(child.out_fd, q), name="pv-watch", daemon=True)
         t.start()
@@ -758,10 +896,13 @@ def run_job(job, on_message, seconds, check_seconds, signals=False, started=None
             signal.signal(k, v)
         view.release()
         record.close()
-        try:
-            os.unlink(record_path)
-        except OSError:
-            pass
+        if record_fd is not None:
+            os.close(record_fd)
+        if record_path is not None:
+            try:
+                os.unlink(record_path)
+            except OSError:
+                pass
 
 
 def _raise_signalled(signum, frame):
@@ -774,7 +915,7 @@ def _watch(child, q, on_message, out, deadline, seconds, view):
     while True:
         now = time.monotonic()
         limit = deadline + GRACE
-        for _, sec, st in reads:
+        for _, sec, st, _ in reads:
             limit = min(limit, st + sec + GRACE)
         if now >= limit:
             late = [r for r in reads if r[2] + r[1] + GRACE <= now]
@@ -782,6 +923,9 @@ def _watch(child, q, on_message, out, deadline, seconds, view):
                 out.stop = CommandTimeout(seconds, reads[-1][0] if reads else None, view[0] if reads else 0)
             else:
                 out.stop = ReadTimeout(late[0][1], late[0][0], view[0])
+                if late[0][3]:
+                    # The worker could not stop this read itself, so it is killed. The mark comes first.
+                    write_mark(late[0][3], late[0][0], late[0][1])
             out.how = "timeout"
             out.label, out.line = out.stop.label, out.stop.line
             return
@@ -804,7 +948,8 @@ def _watch(child, q, on_message, out, deadline, seconds, view):
                 # The worker's own clock says when the read began, unless that clock is not this one.
                 got = time.monotonic()
                 at = msg.get("at")
-                reads.append((msg["label"], msg["seconds"], at if at is not None and got - 30 <= at <= got else got))
+                reads.append((msg["label"], msg["seconds"], at if at is not None and got - 30 <= at <= got else got,
+                              msg.get("mark")))
                 out.label, out.line = msg["label"], 0
             elif t == "read-end":
                 if reads:

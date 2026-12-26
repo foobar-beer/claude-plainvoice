@@ -49,6 +49,21 @@ def err(text):
     sys.stderr.write(text + "\n")
 
 
+_WARNED = set()
+
+
+def warn(note):
+    """Print 'pv: warning: note' on stderr, once per command."""
+    if note not in _WARNED:
+        _WARNED.add(note)
+        err("pv: warning: %s" % note)
+
+
+def _warn_left_out():
+    for note in bound.left_out():
+        warn(note)
+
+
 def _read(path):
     """A text file as UTF-8, line endings kept, BOM dropped."""
     return C.read_draft(path)[0]
@@ -213,6 +228,8 @@ def cmd_voice_show(args):
             "rules": [r["id"] for r in s.rules()],
             "metrics": "missing" if m is None else ("stale" if stale else "current"),
             "floor": d["floor"], "left_out": [{"file": f, "note": n} for f, n in sorted(left_out.items())]}
+    for f, n in sorted(left_out.items()):
+        warn(n)
     if args.json:
         out(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
@@ -299,10 +316,8 @@ def cmd_corpus_list(args):
         if e["file"] in left_out:
             tags.append("left out of the habits")
         out("%s  %s" % (e["file"], ", ".join(tags)))
-    fresh = bound.failures()
     for f, n in sorted(left_out.items()):
-        if n not in fresh:
-            err("pv: warning: %s" % n)
+        warn(n)
     n_pair = sum(1 for e in idx if e.get("from_pair"))
     out("%d file%s, %d of them the own side of a pair" % (len(idx), "" if len(idx) == 1 else "s", n_pair))
     return 0
@@ -311,9 +326,12 @@ def cmd_corpus_list(args):
 def corpus_words(s, idx=None):
     """({file: words}, {file: note}) for the corpus files in idx (the confirmed ones by default).
 
-    Each file is one read. A file the cached habits left out is named with
-    their note. A file that cannot be counted in time counts as None words
-    and is named too. The command then cannot exit 0.
+    Each file is one read. A file the last read of the habits left out is
+    named with its note. A file that cannot be counted in time counts as
+    None words and is named too, with a warning (bound.note_left_out); the
+    command still exits 0, since the rest of what it shows holds. A count
+    that could not be stopped leaves a mark like a habits read does (see
+    voice.Store.habit_parts), so the next command does not die on it.
     """
     left_out = s.habit_left_out()
     counts = {}
@@ -323,20 +341,25 @@ def corpus_words(s, idx=None):
             counts[e["file"]] = 0
             continue
         counts[e["file"]] = None
+        text = read_utf8(p)
+        mark = s.count_mark(text)
+        killed = bound.read_mark(mark)
         budget = bound.read_budget()
-        if budget == 0:
+        if killed:
+            note = ("corpus file %s was not counted: counting it could not be stopped in %g seconds and ended a "
+                    "command, so pv skips it until it changes, or for a day" % (e["file"], killed.get("seconds") or 0))
+        elif budget == 0:
             note = "corpus file %s was not counted because the command's %g seconds (limits.command_seconds) " \
                    "were nearly spent" % (e["file"], bound.command_seconds())
-            left_out.setdefault(e["file"], note)
-            bound.note_failure(note)
-            continue
-        r = bound.Read("corpus file %s" % e["file"], budget)
-        with r:
-            counts[e["file"]] = segment(read_utf8(p)).word_count()
-        if r.timed_out:
-            note = "corpus file %s could not be read %s" % (e["file"], r.within())
-            left_out.setdefault(e["file"], note)
-            bound.note_failure(note)
+        else:
+            r = bound.Read("corpus file %s" % e["file"], budget, mark=mark)
+            with r:
+                counts[e["file"]] = segment(text).word_count()
+            if not r.timed_out:
+                continue
+            note = "corpus file %s could not be counted %s" % (e["file"], r.within())
+        left_out.setdefault(e["file"], note)
+        bound.note_left_out(note)
     return counts, left_out
 
 
@@ -651,7 +674,7 @@ def cmd_check(args):
     fresh = bound.failures()  # printed once, at the end of the command
     for w in res.warnings:
         if w not in fresh:
-            err("pv: warning: %s" % w)
+            warn(w)
     if args.json:
         payload = res.to_json()
         payload["voice"] = str(store.path) if store else None
@@ -817,11 +840,20 @@ def main(argv=None, started=None):
     check_s, command_s = _limits(args)
     printed = []
     rows = []  # the finished findings of pv check, kept for a report if the worker is stopped
+    closed = []  # set once the reader of standard output has gone, as in 'pv check d.md | head -1'
+
+    def write_out(text):
+        if closed:
+            return
+        try:
+            sys.stdout.write(text)
+        except BrokenPipeError:
+            _drop_stdout(closed)
 
     def relay(m):
         if m["t"] == "out":
             printed.append(True)
-            sys.stdout.write(m["s"])
+            write_out(m["s"])
         elif m["t"] == "err":
             sys.stderr.write(m["s"])
         elif m["t"] == "part":
@@ -829,13 +861,11 @@ def main(argv=None, started=None):
     try:
         o = bound.run_job({"kind": "command", "argv": argv, "args": args}, relay, command_s, check_s,
                           signals=True, started=started)
-        sys.stdout.flush()
-    except BrokenPipeError:
-        try:
-            sys.stdout.close()
-        except OSError:
-            pass
-        return 0
+        if not closed:
+            try:
+                sys.stdout.flush()
+            except BrokenPipeError:
+                _drop_stdout(closed)
     except KeyboardInterrupt:
         err("pv: interrupted")
         return 130
@@ -844,9 +874,17 @@ def main(argv=None, started=None):
         return 2
     if o.trace:
         err(o.trace.rstrip())
-    if o.how == "exit":
+    if o.how == "exit" and not (o.code and o.stopped_msg):
         return o.code
-    if o.how == "timeout":
+    if o.how == "exit":
+        # A limit reached the top of the worker with no handler of its own. It said so before it exited,
+        # and that line is the one the command ends with.
+        sm = o.stopped_msg
+        cls = bound.CommandTimeout if sm.get("kind") == "command" else bound.ReadTimeout
+        o.stop = cls(sm.get("seconds") or 0, sm.get("label"), sm.get("line") or 0)
+        o.label, o.line = o.stop.label, o.stop.line
+        msg, code = sm.get("message") or o.stop.message(), "U-TIMEOUT"
+    elif o.how == "timeout":
         msg, code = o.stop.message(), "U-TIMEOUT"
     elif o.how == "flood":
         msg, code = "pv's reader sent more than pv accepts in one message", "U-ERROR"
@@ -859,6 +897,18 @@ def main(argv=None, started=None):
                                                                                                o.stop.line)
         _stopped_check(args, code, msg, o.label, o.line, rows if o.label == args.draft else ())
     return _stop_code(args)
+
+
+def _drop_stdout(closed):
+    """Point standard output at the null device once its reader has gone, so the command still ends with its
+    own exit code (pv check: by its findings) and Python's last flush at exit does not fail."""
+    closed.append(True)
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, sys.stdout.fileno())
+        os.close(fd)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def run_in_worker(job):
@@ -876,10 +926,23 @@ def dispatch(args):
     except bound.Stopped as s:
         for note in bound.failures():
             err("pv: %s" % note)
+        _warn_left_out()
         err("pv: " + s.message())
         if args.func is cmd_check and args.draft:
             msg = _command_finding(s) if s.kind == "command" else C.timeout_message(s.seconds, s.line)
             _stopped_check(args, "U-TIMEOUT", msg, s.label, s.line)
+        return _stop_code(args)
+    except MemoryError as e:
+        # Like any other crash of the reader. The command says so in one line; pv check also gives a U-ERROR
+        # block finding.
+        label, line = getattr(e, "pv_label", None), getattr(e, "pv_line", 0)
+        msg = "pv's reader ran out of memory%s" % ((" while reading " + bound.describe(label, line)) if label else "")
+        for note in bound.failures():
+            err("pv: %s" % note)
+        _warn_left_out()
+        err("pv: " + msg)
+        if args.func is cmd_check and args.draft:
+            _stopped_check(args, "U-ERROR", msg, label, line)
         return _stop_code(args)
     except PvError as e:
         err("pv: %s" % e)
@@ -904,6 +967,7 @@ def dispatch(args):
         return 2
     for note in bound.failures():
         err("pv: %s" % note)
+    _warn_left_out()
     if code == 0 and bound.failures():
         return _stop_code(args)
     return code

@@ -76,17 +76,29 @@ def excerpt_span(doc, h):
         b = max(b, h.end)
     else:
         a, b = u.start, max(u.end, h.end)
-    if b - a <= EXCERPT_MAX:
+    # Lengths are measured with every run of blanks as one character (see segment.Squeeze), so a draft
+    # wrapped at any width gets the excerpt of the same draft on one line.
+    sq = doc.squeeze
+    if sq.at(b) - sq.at(a) <= EXCERPT_MAX:
         return a, b
-    span = h.end - h.start
-    pad = max(0, (EXCERPT_MAX - span) // 2)
-    s = max(a, h.start - pad)
-    e = min(b, max(h.end, s + EXCERPT_MAX))
+    hs, he = sq.at(h.start), sq.at(h.end)
+    pad = max(0, (EXCERPT_MAX - (he - hs)) // 2)
+    s0, e0 = sq.lo(hs - pad), sq.hi(he + pad)
+    s = max(a, s0)
+    e = min(b, max(h.end, sq.hi(sq.at(s) + EXCERPT_MAX)))
     src = doc.source
-    while s > a and not src[s - 1].isspace() and s > h.start - pad - 15:
+    while s > a and not src[s - 1].isspace() and s > s0 - 15:
         s -= 1
-    while e < b and not src[e].isspace() and e < h.end + pad + 15:
+    while e < b and not src[e].isspace() and e < e0 + 15:
         e += 1
+    # A cut never starts or ends inside the markup between two lines of a block, such as a quote's '>'.
+    gaps = doc.gaps
+    i = bisect.bisect_right(gaps, (s, len(src) + 1)) - 1
+    if i >= 0 and gaps[i][0] <= s < gaps[i][1]:
+        s = min(gaps[i][1], e)
+    i = bisect.bisect_left(gaps, (e, -1)) - 1
+    if i >= 0 and gaps[i][0] < e <= gaps[i][1]:
+        e = max(gaps[i][0], s)
     return s, e
 
 
@@ -327,7 +339,7 @@ def _number(parts):
 
 def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
                lexicon=None, habits=None, include_quotes=False, habits_for=None, source_sha=None,
-               max_findings=None, _on_doc=None, _on_part=None):
+               max_findings=None, quotes_as_prose=None, _on_doc=None, _on_part=None):
     """Check text and return a CheckResult. This read has no time bound of its own (see check_text_bounded).
 
     dials are merged over the shipped defaults. rules default to the shipped
@@ -335,10 +347,11 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
     habits is a corpus profile from Store.habit_profile; with it the author's
     own habits are never reported above candidate. max_findings (default
     MAX_FINDINGS) caps the findings; past it the rest are counted and one
-    U-FLOOD block finding says how many were dropped. _on_doc and _on_part
-    let a bounded read stream what it has finished.
+    U-FLOOD block finding says where the read stopped. quotes_as_prose names
+    blockquotes to read as the draft's own prose (see segment.segment). _on_doc
+    and _on_part let a bounded read stream what it has finished.
     """
-    doc = segment(text)
+    doc = segment(text, quotes_as_prose=quotes_as_prose)
     if _on_doc is not None:
         _on_doc(doc)
     merged = deep_merge(default_dials(), dials or {})
@@ -356,8 +369,8 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
     if flood.dropped:
         line = doc.line_of(flood.first_dropped)
         a, b = _line_span(text, line)
-        msg = ("pv kept %s findings and dropped %s more; the first one dropped is at line %d"
-               % (format(cap, ","), format(flood.dropped, ","), line))
+        msg = ("pv kept %s findings and stopped reading at the next one, at line %d; the draft may hold many "
+               "more" % (format(cap, ","), line))
         part = [_stop_row(text, "U-FLOOD", msg, "fix the findings pv listed and check again", line, a, b)]
         parts.extend(part)
         if _on_part is not None:
@@ -456,6 +469,9 @@ def check_text_bounded(text, seconds=None, label=None, **kw):
         seconds = check_seconds(kw.get("dials"))
     label = label or kw.get("path") or "the draft"
     share = kw.pop("_share", False)
+    quotes = kw.get("quotes_as_prose")
+    if quotes and quotes is not True:
+        kw["quotes_as_prose"] = [[int(lo), int(hi)] for lo, hi in quotes]  # a worker gets kw as JSON
     if bound.in_worker():
         return _read_here(text, seconds, label, kw, share)
     return _read_in_worker(text, seconds, label, kw)
@@ -576,11 +592,17 @@ def _read_in_worker(text, seconds, label, kw):
         kept, findings = _number(rows)
         return CheckResult(None, findings, path, kept, sha, text=text, warnings=info["warnings"],
                            units_read=info["units"])
-    if "timeout" in tail or out.how == "timeout":
-        line = tail["timeout"]["line"] if "timeout" in tail else out.line
+    # A reader that starts late (a fresh interpreter on a busy machine) can meet the job's deadline before its
+    # read's own limit. It says so ("stopped") and exits. That too is this read running out of time.
+    stopped = out.how == "exit" and out.stopped_msg is not None
+    if "timeout" in tail or out.how == "timeout" or stopped:
+        if "timeout" in tail:
+            line = tail["timeout"]["line"]
+        else:
+            line = (out.stopped_msg.get("line") if stopped else out.line) or 0
         return stopped_result(text, "U-TIMEOUT", timeout_message(seconds, line), TIMEOUT_FIX, line, rows,
                               info["units"], info["warnings"], path, sha)
-    msg = out.crash_message() if out.how == "crash" else "pv's reader sent more than pv accepts"
+    msg = "pv's reader sent more than pv accepts" if out.how == "flood" else out.crash_message()
     return stopped_result(text, "U-ERROR", msg, "check again; if it stops again, report the draft", out.line,
                           rows, info["units"], info["warnings"], path, sha)
 

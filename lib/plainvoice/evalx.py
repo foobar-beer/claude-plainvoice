@@ -376,7 +376,38 @@ def reader_doc(store, seed=1729, fill=None):
     return doc, key
 
 
+def _key_problem(key):
+    """Why key is not a reader key as reader_doc writes one, or None."""
+    if not isinstance(key, dict):
+        return "the key is not a JSON object"
+    for f in ("planted", "corpus"):
+        if not isinstance(key.get(f), int) or isinstance(key.get(f), bool):
+            return "the key has no whole number under %r" % f
+    if not isinstance(key.get("items"), list):
+        return "the key has no list under 'items'"
+    for n, it in enumerate(key["items"]):
+        where = "item %d of the key" % n
+        if not isinstance(it, dict):
+            return "%s is not a JSON object" % where
+        if it.get("kind") not in ("planted", "corpus"):
+            return "%s has kind %s, not planted or corpus" % (where, json.dumps(it.get("kind"))[:40])
+        for f in ("line", "end_line"):
+            if not isinstance(it.get(f), int) or isinstance(it.get(f), bool) or it[f] < 1:
+                return "%s has no line number under %r" % (where, f)
+        if it["end_line"] < it["line"]:
+            return "%s ends before it starts" % where
+        if it["kind"] == "planted" and not isinstance(it.get("label"), (str, type(None))):
+            return "%s has a label that is not text" % where
+    return None
+
+
 def score_reader(key, artifact):
+    """Score a reader artifact against a key from reader_doc. A key or artifact of another shape is a PvError."""
+    problem = _key_problem(key)
+    if problem:
+        raise PvError("%s; give the key file pv eval reader-doc wrote" % problem)
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("findings", []), (list, type(None))):
+        raise PvError("the artifact is not a JSON object with a list under 'findings'")
     findings = artifact.get("findings") or []
     flagged_lines = set()
     for f in findings:
@@ -393,7 +424,7 @@ def score_reader(key, artifact):
         hit = bool(span & flagged_lines)
         hits[it["kind"]] += hit
         if it["kind"] == "planted":
-            r = per_label.setdefault(it["label"] or NO_LABEL, [0, 0])
+            r = per_label.setdefault(it.get("label") or NO_LABEL, [0, 0])
             r[0] += hit
             r[1] += 1
     stray = sorted(flagged_lines - item_lines)

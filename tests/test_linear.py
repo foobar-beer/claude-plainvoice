@@ -46,21 +46,15 @@ DYNAMIC_OK = {
     # A machine entry of the lexicon, compiled when a draft first needs it and audited through
     # load_lexicon().machine.
     ("detect.py", "Lexicon.machine_rx", 4): "machine entry",
-    # The signpost alternation, audited through load_lexicon().
-    ("detect.py", "Lexicon.__init__", 16): "signposts",
-    # The animate-verb alternation, audited through load_lexicon().
-    ("detect.py", "Lexicon.__init__", 19): "animate verbs",
-    # Animate verbs after an auxiliary, audited through load_lexicon().
-    ("detect.py", "Lexicon.__init__", 22): "animate verbs after an auxiliary",
-    # One pattern per verdict word, audited through load_lexicon().
-    ("detect.py", "Lexicon.__init__", 29): "verdicts",
+    # Every pattern whose spaces read any run of blanks: the signposts, animate verbs and verdicts of the
+    # lexicon, the attribution and split-subject patterns and each voice rule. The shipped ones are all
+    # audited through collect_patterns; an author's own rule runs under check_text_bounded.
+    ("detect.py", "flex_compile", 2): "pattern with flexible spaces",
     # One escaped literal searched without case, which reads the text once.
     ("detect.py", "_copies", 11): "literal copies",
     ("detect.py", "has_any", 4): "literal presence",
     # One escaped phrase of floor.banned_phrases, audited with sample phrases.
     ("detect.py", "banned_pattern", 5): "banned phrase",
-    # A voice rule pattern. The shipped ones are audited; an author's own run under check_text_bounded.
-    ("detect.py", "rule_pattern", 8): "voice rule",
     # Escaped words joined by RE_FIND_SEP, audited with a sample.
     ("segment.py", "find_span", 13): "span finder",
     # Compiles an author's pattern only to report whether it compiles.

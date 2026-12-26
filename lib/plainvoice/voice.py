@@ -199,6 +199,56 @@ def _empty_profile():
             "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
 
 
+# A corpus file whose read failed this many times in a row gets FAIL_HINT in its note.
+FAILS_FOR_HINT = 3
+FAIL_HINT = "raise limits.check_seconds, or remove the file with pv corpus remove"
+_FAILS = "fails-%s.json"   # the failures in a row of the corpus file with that text sha, in the habits cache
+_MARK = ".killed"         # beside a part's name: its read could not be stopped (see bound.write_mark)
+
+
+def _bound():
+    from . import bound
+    return bound
+
+
+def _text_sha(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def _killed_note(label, mark):
+    """The note for a corpus file a fresh mark keeps out (see bound.Read). Reading it again would end the
+    command too, so the note says at once what to do."""
+    return ("%s could not be read in %g seconds and is left out of the habits; that read could not be stopped "
+            "and ended a command, so pv leaves the file out until it, the rules or the dials change, or for a "
+            "day; %s" % (label, mark.get("seconds") or 0, FAIL_HINT))
+
+
+def _fails(cdir, tsha):
+    """(failures in a row, last note) recorded for the corpus file with text sha tsha."""
+    try:
+        rec = json.loads((cdir / (_FAILS % tsha)).read_text(encoding="utf-8"))
+        return int(rec["count"]), str(rec["note"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0, None
+
+
+def _count_fail(cdir, tsha, note):
+    """Add one failure in a row for the file with text sha tsha and return the count."""
+    n = _fails(cdir, tsha)[0] + 1
+    try:
+        atomic_write(cdir / (_FAILS % tsha), json.dumps({"count": n, "note": note}))
+    except OSError:
+        pass
+    return n
+
+
+def _forget_fails(cdir, tsha):
+    try:
+        (cdir / (_FAILS % tsha)).unlink()
+    except OSError:
+        pass
+
+
 def _left_out(note):
     part = _empty_profile()
     part["paras"] = {}
@@ -885,75 +935,97 @@ class Store:
         sentences, for the file and for each of its blocks under "paras" (a
         paragraph, a list item, a quote). Parts add up, so a profile that leaves
         a file or one paragraph out is cheap.
+
         Each file is one read under limits.check_seconds, or what
         bound.read_budget leaves when the command is nearly spent. A file
-        whose read runs out of time or fails adds nothing. Its part says why
-        under "left_out" (habit_notes lists them). So does the part of a file
-        the command had no time left to read.
-        Cached in memory and on disk per file (see cache_dir), keyed on the
-        file's text, the rules, the dials and the code. A change to any of
-        them recomputes that file. A file that ran out of its whole limit or
-        failed costs its time once; one cut short by the command's limit, or
-        not read at all, is read again by the next command.
+        whose read runs out of time or fails adds nothing and is left out of
+        the habits. Its part says why under "left_out" (habit_notes lists
+        them) and the command warns once (bound.note_left_out); what the
+        command reports still holds for the rest of the corpus, so its exit
+        code does not change. Only a read that succeeds is cached, on disk
+        per file (see cache_dir), keyed on the file's text, the rules, the
+        dials and the code. A file that failed is read again by the next
+        command, so a timeout caused by load does not stick. After
+        FAILS_FOR_HINT failures in a row the note says how to fix it. A read
+        that cannot be stopped makes the watching process kill the worker. It
+        writes a mark first (see bound.Read). While the mark is fresh the next
+        commands leave that file out at once, with the same note, instead of
+        dying on it.
         """
         base = self._habit_base()
         key = hashlib.sha256((base + self.corpus_sha()).encode("ascii")).hexdigest()
         if key in _HABIT_CACHE:
             return _HABIT_CACHE[key]
-        from . import bound
         texts = self.corpus_texts()
         cdir = self._habit_dir()
         parts, keys = [], set()
         settings = None
         for e, text in texts:
             fkey = self._habit_key(base, text)
-            keys.add(fkey + ".json")
+            tsha = _text_sha(text)
+            keys.update((fkey + ".json", _FAILS % tsha, fkey + _MARK, "count-%s%s" % (tsha, _MARK)))
             try:
                 part = json.loads((cdir / (fkey + ".json")).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 part = None
-            if not isinstance(part, dict) or "paras" not in part:
+            if not isinstance(part, dict) or "paras" not in part or part.get("left_out"):
                 if settings is None:
                     settings = self._habit_settings()
-                budget = bound.read_budget()
-                if budget == 0:
-                    # Not the file's doing, so not cached; the next command reads it.
-                    part = _left_out("corpus file %s is left out of the habits because the command's %g seconds "
-                                     "(limits.command_seconds) were nearly spent"
-                                     % (e["file"], bound.command_seconds()))
-                    bound.note_failure(part["left_out"])
-                    parts.append((e, text, part))
-                    continue
-                label = "corpus file %s" % e["file"]
-                r = bound.Read(label, budget)
-                try:
-                    with r:
-                        part = self._profile_file(text, *settings)
-                except Exception as ex:  # noqa: BLE001, one bad file must not take the habits down
-                    part = _left_out("corpus file %s could not be read (%s: %s) and is left out of the habits"
-                                     % (e["file"], type(ex).__name__, ex))
-                    bound.note_failure(part["left_out"])
-                keep = True
-                if r.timed_out:
-                    part = _left_out("corpus file %s could not be read %s and is left out of the habits"
-                                     % (e["file"], r.within()))
-                    bound.note_failure(part["left_out"])
-                    # A read cut short by the command's limit may finish with the whole of limits.check_seconds.
-                    keep = budget is None or budget >= bound.check_limit()
-                if keep:
-                    try:
-                        atomic_write(cdir / (fkey + ".json"), json.dumps(part))
-                    except OSError:
-                        pass  # a cache that cannot be written only costs time
+                part = self._read_part(e, text, cdir, fkey, tsha, settings)
             parts.append((e, text, part))
-        _HABIT_CACHE[key] = parts
+        if _bound().in_worker() or not any(p.get("left_out") for _, _, p in parts):
+            # A worker runs one command, so it reads a file once however often the command asks. A longer
+            # process works a profile that left a file out again on the next call.
+            _HABIT_CACHE[key] = parts
         try:
-            for old in cdir.glob("*.json"):
-                if old.name not in keys:
+            for old in cdir.iterdir():
+                if old.name not in keys and not old.name.endswith(".tmp"):
                     old.unlink()
         except OSError:
             pass
         return parts
+
+    def _read_part(self, e, text, cdir, fkey, tsha, settings):
+        """The habit part of one corpus file not in the cache, read now, or a part that says why it is left out."""
+        bound = _bound()
+        label = "corpus file %s" % e["file"]
+        mark = cdir / (fkey + _MARK)
+        killed = bound.read_mark(mark)
+        note, counts = None, True
+        if killed:
+            note, counts = _killed_note(label, killed), False
+        else:
+            budget = bound.read_budget()
+            if budget == 0:
+                # Not the file's doing, so it does not count against it; the next command reads it.
+                note = ("%s is left out of the habits because the command's %g seconds (limits.command_seconds) "
+                        "were nearly spent" % (label, bound.command_seconds()))
+                counts = False
+            else:
+                r = bound.Read(label, budget, mark=mark)
+                part = None
+                try:
+                    with r:
+                        part = self._profile_file(text, *settings)
+                except Exception as ex:  # noqa: BLE001, MemoryError too: one bad file must not take the habits down
+                    note = ("%s could not be read (%s: %s) and is left out of the habits"
+                            % (label, type(ex).__name__, str(ex)[:200] or "no message"))
+                if r.timed_out:
+                    note = "%s could not be read %s and is left out of the habits" % (label, r.within())
+                    # A read cut short by the command's limit may finish with the whole of limits.check_seconds.
+                    counts = budget is None or budget >= bound.check_limit()
+                if note is None:
+                    try:
+                        atomic_write(cdir / (fkey + ".json"), json.dumps(part))
+                    except OSError:
+                        pass  # a cache that cannot be written only costs time
+                    _forget_fails(cdir, tsha)
+                    return part
+        fails = _count_fail(cdir, tsha, note) if counts else _fails(cdir, tsha)[0]
+        if fails >= FAILS_FOR_HINT and not killed:
+            note += "; it failed %d times in a row: %s" % (fails, FAIL_HINT)
+        bound.note_left_out(note)
+        return _left_out(note)
 
     def _habit_base(self):
         h = hashlib.sha256()
@@ -1010,18 +1082,33 @@ class Store:
         """One line for each corpus file left out of the habits, saying why."""
         return [p["left_out"] for _, _, p in self.habit_parts() if p.get("left_out")]
 
+    def count_mark(self, text):
+        """The mark a word count of a corpus file with this text leaves when it cannot be stopped (see bound.Read)."""
+        return self._habit_dir() / ("count-%s%s" % (_text_sha(text), _MARK))
+
     def habit_left_out(self):
-        """{file: note} for the corpus files the cached habits left out, without reading any file."""
+        """{file: note} for the corpus files the last read of the habits left out, without reading any file.
+
+        That is each file whose last read failed and has not been read well
+        since (with the note of that failure) plus each file a fresh mark
+        keeps out (see habit_parts).
+        """
         base = self._habit_base()
         cdir = self._habit_dir()
         out = {}
         for e, text in self.corpus_texts():
-            try:
-                part = json.loads((cdir / (self._habit_key(base, text) + ".json")).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            fkey = self._habit_key(base, text)
+            killed = _bound().read_mark(cdir / (fkey + _MARK))
+            if killed:
+                out[e["file"]] = _killed_note("corpus file %s" % e["file"], killed)
                 continue
-            if isinstance(part, dict) and part.get("left_out"):
-                out[e["file"]] = part["left_out"]
+            if (cdir / (fkey + ".json")).is_file():
+                continue  # read well since
+            n, note = _fails(cdir, _text_sha(text))
+            if note:
+                if n >= FAILS_FOR_HINT and FAIL_HINT not in note:
+                    note += "; it failed %d times in a row: %s" % (n, FAIL_HINT)
+                out[e["file"]] = note
         return out
 
     def habit_profile(self, leave_out=None, leave_para=None):
@@ -1052,10 +1139,12 @@ class Store:
         from .segment import segment
         sw = self.dials().get("rhythm", {}).get("short_words", 8)
         from .bound import run_read
-        docs = [run_read("corpus file %s" % e["file"], segment, text) for e, text in self.corpus_texts()]
-        values = M.compute_docs(docs, sw)
+        # Each file is segmented and measured inside one read, so a file that is slow either way is named.
+        parts = [run_read("corpus file %s" % e["file"], lambda t: M.gather(segment(t), sw), text)
+                 for e, text in self.corpus_texts()]
+        values = M.finish(parts, sw)
         out = {"schema": SCHEMA_METRICS, "corpus_sha": self.corpus_sha(), "computed_at": now(),
-               "n_files": len(docs), "short_words": sw, "metrics": values}
+               "n_files": len(parts), "short_words": sw, "metrics": values}
         if write:
             with Txn(self) as t:
                 t.write(self.metrics_file, _json_bytes(out))
