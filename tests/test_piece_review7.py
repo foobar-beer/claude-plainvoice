@@ -565,6 +565,8 @@ class Files(_Base):
             time.sleep(30)
             return real(*a, **kw)
         self.k.store.dial_set("limits.check_seconds", 2)
+        # The corpus habits are read once and cached; only the read of the draft is meant to be slow here.
+        self.k.store.habit_profile()
         C.run_detectors = slow
         try:
             for f in ("voice", "external"):
@@ -733,6 +735,8 @@ class ReadCodes(_Base):
             time.sleep(30)
             return real(*a, **kw)
         self.k.store.dial_set("limits.check_seconds", 2)
+        # The corpus habits are read once and cached; only the read of the draft is meant to be slow here.
+        self.k.store.habit_profile()
         C.run_detectors = slow
         try:
             conds, _ = self.gate()
