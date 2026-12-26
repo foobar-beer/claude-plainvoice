@@ -15,7 +15,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
   "length": {"min": 900, "max": 1400},
   "audience": {
     "who": "<who reads it>",
-    "knows": "<what they already know>",
+    "knows": "<what they already know>. Does not know: <the terms, tools and modes the piece names that they have never met>",
     "uses_today": "<what they use or do today>",
     "wants": "<what they want from the piece>",
     "acts_when": "<what would make them act>",
@@ -56,11 +56,11 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 
 - `schema` is `plainvoice.brief.v1`. `working_title`, `publication`, `register`, `goal`, `call_to_action` and `angle` are strings that are not empty. When the voice records registers, `register` must be one of them. When it records none, any name is accepted.
 - `length` holds whole numbers `min` and `max`, each between 1 and 100000, with `min` at most `max`. The gate compares it with pv's own word count of the draft, which counts every unit `pv segment` finds and leaves out quoted blocks and code.
-- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `origin` is optional on the audience and counts as `author` when it is left out.
+- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `knows` records what the reader does not know as well, after `Does not know:`, since pv has no field of its own for it and the writer and cold reader read `knows` to decide which terms need introducing. `origin` is optional on the audience and counts as `author` when it is left out.
 - `origin` sits on requirements and the audience only. It is `author` for the author's own words, with no `from`. It is `derived` for an agent's wording of something the author said, with `from` quoting what they said in at least three different words. Approving the brief makes a derived item the author's. A fact carries no `origin`, since its `source` says where it comes from. pv rejects a fact that carries one.
 - `person` is `first`, `second` or `impersonal`. When it is left out, pv warns that the writer cannot tell whether "I" is wanted.
 - `priority` lists `voice`, `facts` and `length` once each. The first holds longest and the last gives way first. Left out, it is `["voice", "facts", "length"]`.
-- `requirements` holds at least one entry, with ids like `Q1` and `Q2` that may leave gaps but never repeat. Each has `text`, a `kind` from the list above and an `origin`.
+- `requirements` holds at least one entry, with ids like `Q1` and `Q2` that may leave gaps but never repeat. Each has `text`, a `kind` from the list above and an `origin`. An instructional piece, one whose call to action asks the reader to carry out steps, carries the derived requirement "a reader can carry out each step with what the article gives them" with kind `content`, once the author confirms it.
 - `stance` is optional. Its ids look like `O1`. Each item has the opinion in `claim` and the author's own words in `quote`, at least three different words, plus an optional `ref` saying where the author said it. A stance item carries no `weight`, since the writer always uses it. pv rejects a stance item that carries one. A sentence of the draft may rest on a stance id the way it rests on a fact id.
 - `facts` holds at least one entry, with ids like `F1`. Each has a `claim`, `verified` as true or false and a `source` with `type`, `ref` and `quote`. `weight` is `must` or `may` and counts as `must` when it is left out. A `may` fact can be left out of the draft for length. The gate fails when a `must` fact is missing from it.
   - A fact of source type `author` always carries the author's own words in `quote`.

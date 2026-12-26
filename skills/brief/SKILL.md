@@ -41,7 +41,7 @@ Ask until you hold at least three such items. When the author has fewer, say pla
 
 Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from, at least three different words.
 
-1. The reader. Who reads the piece (`audience.who`), what they already know (`knows`) and what they use or do today (`uses_today`).
+1. The reader. Who reads the piece (`audience.who`), what they already know and what they do not (`knows`) and what they use or do today (`uses_today`). Ask both halves. Ask which terms, tools, modes and settings the piece will name that this reader already knows. Ask which ones they have never met. Record both in `knows`, the known first and then `Does not know:` with the rest, as in "Copies files to a NAS by hand. Does not know: cron, SSH keys or what a snapshot is." pv has no field of its own for the unknowns yet. The writer and cold reader both read `knows`, so a term listed there as unknown is introduced in the draft or left out of it.
 2. What moves the reader. What they want (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
 3. The purpose. The goal of the piece, the call to action and the angle in one sentence.
 4. The frame. The publication and the length range in words.
@@ -51,6 +51,8 @@ Take these topics in turn, one per exchange. After each answer, state it back in
 ## 4. Requirements
 
 Every time the author says the piece must contain something, must look a certain way or must avoid something, it becomes a numbered requirement (`Q1`, `Q2` and on) in their own words with origin `author`. Ask once what earlier drafts on this topic got wrong and record each answer as a requirement as well. A requirement you word yourself from something the author said carries origin `derived` and a `from` that quotes the author's words it comes from. It goes in only when the author confirms it. A requirement in the author's own words carries origin `author` without a `from`. Read the list back and ask what is missing.
+
+When the piece is instructional, meaning its call to action asks the reader to carry out steps, propose this derived requirement and add it once the author confirms: `{"id": "Q<n>", "text": "a reader can carry out each step with what the article gives them", "kind": "content", "origin": "derived", "from": "<the author's words that ask the reader to do it>"}`. The requirements reader then checks each step against it, which catches a value the draft asks for without saying where it comes from in the reader's setup.
 
 ## 5. Documented facts
 

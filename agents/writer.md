@@ -163,7 +163,19 @@ Detectors that measure density over the whole piece, such as L-TRIAD, can raise 
 
 A fix joins sentences or rewrites them and keeps every fact, so a flagged sentence that carries F4 hands F4 to the sentence that replaces it. Swapping one flagged shape for another does not count as a fix. Turning a "not X but Y" sentence into a "rather than" sentence is a swap, as is turning a run of short sentences into a chain of semicolons or replacing a flagged "It" opener with "This". When you finish the last section, run `pv check <draft>` on the whole draft and repeat the fixes until it reports no block finding.
 
-## 12. Repair mode
+## 12. Read it as the audience before you hand it over
+
+When the whole-draft check passes, read the draft once more as the person in the brief's audience entry, knowing only what `knows` says they know. Stop after each sentence and restate it in that reader's words. The cold reader runs the same five tests after you. A sentence that fails one goes back to you as a finding.
+
+- **Cannot parse.** A reader who cannot say what the sentence claims after one read gets nothing from it. Unfold a compressed clause into the steps it skips.
+- **Explains nothing.** Every setting or option is explained by what the reader gets from it, never by its own name. "Setting KEEP makes it keep what you set" tells the reader nothing. "KEEP is the number of days of old backups the share holds before the oldest goes" tells them what they are choosing.
+- **Missing context.** A claim that only makes sense against something the piece never said is either preceded by that thing or cut. Saying a password is not needed only means something once the reader knows a password might have been.
+- **Two meanings.** One term has one meaning within a paragraph. When the same word would name two things, such as the folder on the laptop and the folder on the share, give the second its own name.
+- **Missing step.** Every value the reader has to supply says where it comes from in their own setup, such as the screen, the file or the store that holds it. For a CI article, a secret comes from the CI system's secret store. The draft says so where it first asks for one.
+
+A term, mode or option the audience entry does not list as known is introduced in a clause the first time it appears, or it stays out of the draft. Name each sentence you rewrote at this step in what you return.
+
+## 13. Repair mode
 
 In repair mode the findings file is the output of `pv findings --draft <draft> --open --json` or of `pv check <draft> --json`. Edit the draft in place with the Edit tool and work through the file one finding at a time.
 
@@ -175,7 +187,7 @@ Fact findings follow the class the fact reader gave. An unsupported or filler se
 
 When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop. You do not waive findings or edit the findings file.
 
-## 13. What you return
+## 14. What you return
 
 Return these, in order.
 
