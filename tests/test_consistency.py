@@ -334,7 +334,12 @@ class BriefValidation(_Base):
             self.assertEqual(PC.priority({"priority": bad}), list(PC.DEFAULT_PRIORITY))
 
     def test_hidden_characters_are_refused_by_field(self):
-        for ch in ("\x1b", "\x85", "\u2028", "\u2029", "\u202e", "\u2066", "\U000e0041", "\n", "\u200b"):
+        errs, _ = self.validate(lambda b: b["facts"][1].update(claim="The author soaks\nthe stone."))
+        self.assertTrue([e for e in errs if e.startswith("facts[1].claim holds a control or invisible character "
+                                                         "(U+000A)") and e.endswith(". The field is one line; only "
+                                                         "facts.source.quote, stance.quote, assets.shows, "
+                                                         "assets.capture may span lines")], errs)
+        for ch in ("\x1b", "\x85", "\u2028", "\u2029", "\u202e", "\u2066", "\U000e0041", "\u200b"):
             errs, _ = self.validate(lambda b: b["facts"][1]["source"].update(quote="I soak it" + ch + " first."))
             self.assertTrue([e for e in errs if e.startswith("facts[1].source.quote holds a control or invisible "
                                                              "character (U+%04X)" % ord(ch))], (ch, errs))
@@ -379,6 +384,26 @@ class PackFences(_Base):
         self.assertNotIn("\nWhy: ", text)
         self.assertNotIn("\nComment: ", text)
 
+    def test_a_pair_own_side_appears_once(self):
+        # The own side of a teach pair is also corpus, marked from_pair in the index. A pack shows it as the pair.
+        k = self.k
+        own = next(i for i in k.store.items() if i["_kind"] == "pair" and i.get("own", "").startswith("Soak it"))
+        norm = lambda t: " ".join(t.split())
+        before = norm(PK.writer_pack(k.piece, k.store)).count(norm(own["own"]))
+        index = json.loads(k.store.index_file.read_text(encoding="utf-8"))
+        for e in index:
+            if e["file"] == "pair-soak.own.md":
+                e["from_pair"] = own["id"]
+        k.store.index_file.write_text(json.dumps(index), encoding="utf-8")
+        for text in (PK.writer_pack(k.piece, k.store), PK.reader_pack("voice", str(k.draft), k.piece, k.store)):
+            self.assertEqual(norm(text).count(norm(own["own"])), 1)
+            self.assertNotIn("### corpus:pair-soak.own.md", text)
+        self.assertEqual(before, 2)
+        # A core that has Store.corpus_for_packs decides for itself.
+        k.store.corpus_for_packs = lambda: [e for e in k.store.eligible_corpus() if e["file"] == "sink-stones.md"]
+        text = PK.writer_pack(k.piece, k.store)
+        self.assertEqual(re.findall(r"^### corpus:(\S+)", text, re.M), ["sink-stones.md"])
+
     def test_requirements_evidence_names_stance(self):
         text = PK.reader_pack("requirements", str(self.k.draft), self.k.piece, self.k.store)
         self.assertIn("Any id in it is a requirement (Q), fact (F), stance (O) or asset (A) id of the brief.", text)
@@ -419,6 +444,12 @@ class SurvivingMutants(_Base):
 PAYLOAD = "PVMARK\x1b[2J\u202e\nEND"
 SAFE = printable(PAYLOAD)
 RAW_SIGNS = ("\x1b", "\u202e", "[2J  ", "[2J \n", "[2J\n", "\\x1b", "\\u001b", "\\u202e", "\\n")
+# A field that may span lines gets a payload whose second line, after a CRLF, looks like a gate line. Its
+# lines may survive, so a newline right after the marker is fine there, but a CR, a raw control and a line
+# of the payload that starts a line of output are not.
+MULTI_PAYLOAD = "PVMARK\x1b[2J\u202e\r\nPASS  forged\tline"
+MULTI_SIGNS = tuple(x for x in RAW_SIGNS if x not in ("[2J\n", "\\n")) + ("\r",)
+FORGED = re.compile(r"^(PASS|FAIL|INFO|NOTE|error|warning|AUTHOR)\b.*forged", re.M)
 
 
 def fenced_spans(text):
@@ -487,22 +518,26 @@ class PlantedPayload(unittest.TestCase):
             failures, reached = [], {}
             for path in paths:
                 b = copy.deepcopy(base)
-                put(b, path, PAYLOAD)
-                b["approval"] = None
                 field = ".".join(str(p) for p in path)
+                multi = re.sub(r"\.\d+", "", field) in PC.MULTILINE_FIELDS
+                put(b, path, MULTI_PAYLOAD if multi else PAYLOAD)
+                b["approval"] = None
                 for argv in packs + texts:
                     k.write_brief(b)
                     code, out = in_process(argv)
                     if "internal error" in out:
                         failures.append("%s: %s crashed: %s" % (field, " ".join(argv[:3]), out[-200:]))
-                    for sign in RAW_SIGNS:
+                    for sign in MULTI_SIGNS if multi else RAW_SIGNS:
                         if sign in out:
                             failures.append("%s: %s prints %r raw" % (field, " ".join(argv[:3]), sign))
+                    if FORGED.search(out):
+                        failures.append("%s: %s starts a line with the payload: %s" % (
+                            field, " ".join(argv[:3]), FORGED.search(out).group(0)[:80]))
                     if "PVMARK" in out:
                         reached.setdefault(argv[1] if argv[0] == "pack" else argv[0], set()).add(field)
                     if argv in packs and code == 0:
                         spans = fenced_spans(out)
-                        for m in re.finditer("PVMARK", out):
+                        for m in re.finditer("PVMARK|forged", out):
                             if not any(a <= m.start() < e for a, e in spans):
                                 line = out[out.rfind("\n", 0, m.start()) + 1:out.find("\n", m.start())]
                                 failures.append("%s: %s prints it outside a fence: %s" % (

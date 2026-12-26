@@ -49,6 +49,27 @@ def control_chars(text, allow=""):
     return sorted({"U+%04X" % ord(ch) for ch in text if ord(ch) in UNPRINTABLE and ch not in allow})
 
 
+def printable_block(text, limit=20000):
+    """Multi-line text safe to print inside a fenced block.
+
+    Lines are kept, so a quoted code step keeps its shape. A CR, alone or
+    before LF, ends a line like LF does. A tab stays. Every other control,
+    separator, bidi or invisible character becomes a space, trailing
+    whitespace goes and the text is cut at limit characters with " ...".
+    """
+    if text is None:
+        return ""
+    t = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = ["".join(" " if ord(ch) in UNPRINTABLE and ch != "\t" else ch for ch in ln).rstrip()
+             for ln in t.split("\n")]
+    while lines and not lines[-1]:
+        lines.pop()
+    t = "\n".join(lines)
+    if limit and len(t) > limit:
+        t = t[:max(1, limit - 4)].rstrip() + " ..."
+    return t
+
+
 def shown_path(path):
     """A path for an error message, printable and cut at PATH_SHOWN characters."""
     return printable(path, PATH_SHOWN)

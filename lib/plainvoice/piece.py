@@ -28,7 +28,7 @@ from pathlib import Path
 
 from . import check as C
 from . import detect
-from .safetext import UNPRINTABLE, control_chars, printable, shown_path
+from .safetext import UNPRINTABLE, control_chars, printable, printable_block, shown_path
 from .segment import RE_TABLE_SEP, find_span, normalize_ws, segment
 from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
@@ -55,6 +55,14 @@ CONFIDENCES = ("high", "medium", "low")
 # Paragraphs that get the voice question: those holding prose. Headings, captions and tables get none.
 VOICE_PARA_KINDS = ("sentence", "list-item")
 FINDING_KINDS = ("register",)
+# Brief fields that quote a source or describe multi-line material, by their path with list positions left
+# out. A newline and a tab are part of such a value: a fact may quote nine lines of a pipeline step and an
+# asset may say what a code block shows line by line. A CR counts as a line end. pv brief show and the packs
+# print these values in a fenced block of their own and keep the lines; one-line places such as gate details
+# and errors print them through printable. Every other field is one line, so a newline there is an error.
+# A derived item's from stays one line too, since it is printed inline after the item it marks.
+MULTILINE_FIELDS = ("facts.source.quote", "stance.quote", "assets.shows", "assets.capture")
+MULTILINE_ALLOW = "\n\t\r"
 # A supported unit cites at most this many ids. More is a list written as a sentence, or padding.
 MAX_UNIT_IDS = 3
 MAX_OVERALL_REASONS = 3
@@ -615,11 +623,13 @@ def validate_brief(brief, root, store=None):
         E("schema must be %s" % SCHEMA_BRIEF)
     # The author approves the view, so the raw text may hold nothing the view hides or reorders.
     for field, text in _strings(brief):
-        bad = control_chars(text)
+        bad = control_chars(text, MULTILINE_ALLOW if _field_kind(field) in MULTILINE_FIELDS else "")
         if bad:
-            E("%s holds %s (%s), which the brief view would hide; remove %s" % (
+            E("%s holds %s (%s), which the brief view would hide; remove %s%s" % (
                 field, "a control or invisible character" if len(bad) == 1 else "control or invisible characters",
-                ", ".join(bad[:4]) + (" and more" if len(bad) > 4 else ""), "it" if len(bad) == 1 else "them"))
+                ", ".join(bad[:4]) + (" and more" if len(bad) > 4 else ""), "it" if len(bad) == 1 else "them",
+                ". The field is one line; only %s may span lines" % ", ".join(MULTILINE_FIELDS)
+                if {"U+000A", "U+000D"} & set(bad) else ""))
     for k in ("working_title", "publication", "register", "goal", "call_to_action", "angle"):
         if not _nonempty(brief.get(k)):
             E("%s must be a non-empty string" % k)
@@ -901,6 +911,11 @@ def priority(brief):
     return list(pr) if _priority_ok(pr) else list(DEFAULT_PRIORITY)
 
 
+def _field_kind(field):
+    """facts[23].source.quote as facts.source.quote, the form MULTILINE_FIELDS lists."""
+    return re.sub(r"\[\d+\]", "", field)
+
+
 def _strings(obj, where=""):
     """(field, text) for every string in a JSON value, the field written as facts[0].source.quote."""
     if isinstance(obj, str):
@@ -1014,6 +1029,17 @@ def _origin_mark(item, approved):
     return ' [derived from "%s"%s]' % (_p(item.get("from")), ", approved by the author" if approved else "")
 
 
+def _multi(value):
+    return isinstance(value, str) and ("\n" in value or "\r" in value)
+
+
+def _fenced(value, indent="    "):
+    """A multi-line brief value as an indented fenced block, so no line of it starts a line of pv's own."""
+    text = printable_block(value)
+    ticks = "`" * max(3, max([len(m) for m in re.findall(r"`+", text)] + [0]) + 1)
+    return [indent + ticks + "text"] + [indent + ln if ln else "" for ln in text.split("\n")] + [indent + ticks]
+
+
 def _p(value):
     """A brief value for one line of rendered text. Brief text is the author's, but it is printed, so it is made
     printable like any other text that reaches a terminal."""
@@ -1095,8 +1121,11 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
             out += ["", "## Stance (the author's opinions and claims)", ""]
             for o in stance:
                 out.append("- %s %s" % (_p(o.get("id")), _p(o.get("claim"))))
-                out.append('  - the author said: "%s"%s' % (_p(o.get("quote")),
-                                                           " (%s)" % _p(o["ref"]) if o.get("ref") else ""))
+                ref = " (%s)" % _p(o["ref"]) if o.get("ref") else ""
+                if _multi(o.get("quote")):
+                    out += ["  - the author said%s:" % ref, ""] + _fenced(o["quote"]) + [""]
+                else:
+                    out.append('  - the author said: "%s"%s' % (_p(o.get("quote")), ref))
     if "facts" in parts:
         out += ["", "## Facts", ""]
         facts = [f for f in b.get("facts") or [] if isinstance(f, dict)]
@@ -1107,7 +1136,9 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
             out.append("- %s %s%s" % (_p(f.get("id")), _p(f.get("claim")),
                                       " (may be left out for length)" if f.get("weight") == "may" else ""))
             out.append("  - source: %s, %s" % (_p(src.get("type")), _p(src.get("ref"))))
-            if src.get("quote"):
+            if _multi(src.get("quote")):
+                out += ["  - quote:", ""] + _fenced(src["quote"]) + [""]
+            elif src.get("quote"):
                 out.append('  - quote: "%s"' % _p(src.get("quote")))
             out.append("  - verified: %s" % ("yes" if f.get("verified") is True else "NO"))
             if f.get("how"):
@@ -1120,7 +1151,9 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
         for a in assets:
             out.append("- %s %s, %s" % (_p(a.get("id")), _p(a.get("kind")), _p(a.get("status"))))
             for k in ("purpose", "shows", "near", "capture", "path"):
-                if a.get(k):
+                if _multi(a.get(k)) and "assets." + k in MULTILINE_FIELDS:
+                    out += ["  - %s:" % k, ""] + _fenced(a[k]) + [""]
+                elif a.get(k):
                     out.append("  - %s: %s" % (k, _p(a[k])))
     stance_text = {o.get("id"): o.get("claim") for o in b.get("stance") or [] if isinstance(o, dict)}
     if "outline" in parts:

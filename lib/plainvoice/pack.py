@@ -120,7 +120,7 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
                 fence(f.get("comment") or "(no comment recorded)")]
 
     if include_corpus:
-        texts = store.corpus_texts()
+        texts = corpus_for_packs(store)
         kept, dropped = [], 0
         for e, text in texts:
             if held and _holds(text, held):
@@ -147,6 +147,17 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
                 raise PvError("refused to build the pack, held-out text would remain in the voice material "
                               '("%s"). Move that text out of the voice summary or rules' % PC._short(h))
     return md, notes
+
+
+def corpus_for_packs(store):
+    """(entry, text) for the corpus a pack shows. The own side of a teach pair is stored as corpus too, so it
+    counts for metrics. Its index entry carries from_pair and the pack shows it once, as the pair. A store
+    without Store.corpus_for_packs (a core older than that method) gets the same filter here."""
+    if hasattr(store, "corpus_for_packs"):
+        keep = {e.get("file") for e in store.corpus_for_packs()}
+    else:
+        keep = {e.get("file") for e in store.eligible_corpus() if not e.get("from_pair")}
+    return [(e, t) for e, t in store.corpus_texts() if e.get("file") in keep]
 
 
 def voice_metrics(store):
