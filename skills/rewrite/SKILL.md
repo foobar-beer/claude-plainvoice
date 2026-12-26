@@ -48,7 +48,10 @@ pv brief path --piece <slug>
 pv audit status --draft <draft>
 cp <the path pv brief path printed> WORK/brief.json
 cp <draft> WORK/draft-best.md
+cp <draft>.plan.md WORK/plan-best.md
 ```
+
+The plan file travels with its draft. Every time this skill saves or puts back a draft, it saves or puts back `<draft>.plan.md` beside it the same way, so the plan never describes a draft that was undone.
 
 Count the findings and note the number as the count before round 1, with its block count apart. When it is zero, the loop has nothing to repair, so go straight to the report. The draft as it stands is the best draft so far, round 0 in `WORK/best.txt`, which you write with the Write tool as one line: `round 0, <block> block, <total> open`.
 
@@ -112,6 +115,7 @@ When no finding is left for the writer, skip to the report.
 ```
 pv pack writer --piece <slug> > WORK/writer-pack.md
 cp <draft> WORK/draft-before-N.md
+cp <draft>.plan.md WORK/plan-before-N.md
 ```
 
 Spawn a fresh writer with the Agent tool as `subagent_type` `plainvoice:writer`. Its prompt is built in this order, the actual paths written in:
@@ -130,7 +134,7 @@ pv segment --json <draft> > WORK/seg-after-N.json
 python3 TOOLS/scope_check.py WORK/seg-before-N.json WORK/seg-after-N.json WORK/writer-findings-N.json --stance <draft>.plan.md WORK/draft-before-N.md <draft> WORK/facts-stored-N.json WORK/dropped-N.txt
 ```
 
-It exits 0 when every changed paragraph holds a finding, every changed sentence that carries a stance item has a finding on it and every `keep:` string of the plan the draft held is still there or named as dropped. When it exits 1 it prints each problem. Then put the draft back with `cp WORK/draft-before-N.md <draft>`, check with `cmp WORK/draft-before-N.md <draft>` that it matches and spawn one fresh writer. Its retry lines are `An earlier repair of this draft broke its scope. Change only the paragraphs that hold a finding and keep every keep: string of the plan:` followed by the lines the script printed. Run the scope check again. When it fails a second time, put the draft back again, stop the loop and report the lines it printed.
+It exits 0 when every changed paragraph holds a finding, every changed sentence that carries a stance item has a finding on it and every `keep:` string of the plan the draft held is still there or named as dropped. When it exits 1 it prints each problem. Then put the draft back with `cp WORK/draft-before-N.md <draft>` and its plan with `cp WORK/plan-before-N.md <draft>.plan.md`, check with `cmp WORK/draft-before-N.md <draft>` that the draft matches and spawn one fresh writer. Its retry lines are `An earlier repair of this draft broke its scope. Change only the paragraphs that hold a finding and keep every keep: string of the plan:` followed by the lines the script printed. Run the scope check again. When it fails a second time, put the draft back again, stop the loop and report the lines it printed.
 
 After a scope check that passes, move the named facts to the rewritten sentences, so a finding keeps its record when its sentence changes.
 
@@ -157,7 +161,7 @@ pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json
 
 Count the findings and note the number as the count after round N, with its block count apart.
 
-**Keep the best draft.** Compare the round with the best draft in `WORK/best.txt`: fewer block findings is better. On equal block counts, fewer open findings is better. When the round is better, it becomes the best: `cp <draft> WORK/draft-best.md` and write its line to `WORK/best.txt`. When it is worse, the round is undone. Put the best draft back with `cp WORK/draft-best.md <draft>` and check it with `cmp WORK/draft-best.md <draft>`. Its audit is still stored under its sha, so `pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json` gives its findings again. The loop ends there with that draft. The loop never ends on a draft with more block findings than an earlier round's.
+**Keep the best draft.** Compare the round with the best draft in `WORK/best.txt`: fewer block findings is better. On equal block counts, fewer open findings is better. When the round is better, it becomes the best: `cp <draft> WORK/draft-best.md`, `cp <draft>.plan.md WORK/plan-best.md` and its line in `WORK/best.txt`. When it is worse, the round is undone. Put the best draft back with `cp WORK/draft-best.md <draft>` and its plan with `cp WORK/plan-best.md <draft>.plan.md`, then check the draft with `cmp WORK/draft-best.md <draft>`. Its audit is still stored under its sha, so `pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json` gives its findings again. The loop ends there with that draft. The loop never ends on a draft with more block findings than an earlier round's.
 
 Carry the questions to the new findings. An entry is dropped only when its finding is closed.
 

@@ -58,7 +58,7 @@ When it reports block findings, spawn a fresh writer in repair mode on them, onc
 Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/check-write.json.
 ```
 
-Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json` and `cp <draft> WORK/draft-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json` without `--stance`, since no facts artifact exists before the first audit, with the same restore and single retry when it exits 1. Run each command as a Bash call of its own, as the rewrite skill says. Then run `pv check <draft>` again and carry its result forward whatever it shows.
+Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json`, `cp <draft> WORK/draft-before-0.md` and `cp <draft>.plan.md WORK/plan-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json` without `--stance`, since no facts artifact exists before the first audit, with the same restore and single retry when it exits 1. Run each command as a Bash call of its own, as the rewrite skill says. Then run `pv check <draft>` again and carry its result forward whatever it shows.
 
 ## 4. Audit
 
