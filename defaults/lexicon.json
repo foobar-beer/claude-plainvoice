@@ -548,7 +548,7 @@
     "flinch(?:es)?",
     "flinched",
     "earn(?:s|ed)? (?:its|their) (?:keep|place|spot)",
-    "(?:is|are|was|were|seems?|feels?|gets?|got) (?:happy|happiest|happier|sad|proud|eager|afraid|scared|aware|honest|lazy|stubborn|clever|smart|confident|curious|jealous|grateful|humble|polite|rude|shy|brave|angry|nervous|anxious|excited|thrilled|keen|willing|reluctant|unhappy|content|bored|tired|grumpy|picky|opinionated|forgiving|patient|impatient|generous|greedy|hungry|honest|modest|wise|naive|kind|cruel)",
+    "(?:is|are|was|were|seems?|feels?|gets?|got) (?:happy|happiest|happier|sad|proud|afraid|scared|stubborn|jealous|grateful|polite|rude|shy|brave|angry|nervous|anxious|excited|thrilled|unhappy|bored|tired|grumpy|picky|impatient|cruel)",
     "shows? (?:me|you|us)",
     "showed (?:me|you|us)",
     "tells? (?:me|you|us)",

@@ -23,7 +23,7 @@ from . import check as C
 from . import evalx, metrics as M
 from .safetext import printable, shown_path
 from .segment import segment
-from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, resolve_path
+from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
 
 EXTENSIONS = ("piece", "pack", "external")
 REGISTRARS = []
@@ -79,7 +79,7 @@ def check_store(args):
     rules and dials cannot be trusted.
     """
     if getattr(args, "no_voice", False):
-        return None, "voice none (shipped defaults only)"
+        return None, "voice none (--no-voice, so the floor and the detectors at shipped dials, no voice rules)"
     if getattr(args, "voice", None):
         return _require_valid(store_for(args)), "voice %s" % args.voice
     path = resolve_path()
@@ -256,6 +256,14 @@ def reg_corpus(sub):
     a.add_argument("--date")
     a.add_argument("--unconfirmed", action="store_true", help="record it without counting it yet")
     a.set_defaults(func=cmd_corpus_add)
+    a = cs.add_parser("list", help="list the corpus files")
+    _voice_opt(a)
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_corpus_list)
+    a = cs.add_parser("remove", help="take a file out of the corpus (it moves to corpus/removed/)")
+    _voice_opt(a)
+    a.add_argument("file", help="the corpus file name, as pv corpus list shows it")
+    a.set_defaults(func=cmd_corpus_remove)
 
 
 def cmd_corpus_add(args):
@@ -263,6 +271,43 @@ def cmd_corpus_add(args):
     name, added = s.corpus_add(args.file, args.provenance, args.register, args.note, args.date,
                                not args.unconfirmed)
     out(("added corpus/%s" if added else "already in the corpus as %s") % name)
+    return 0
+
+
+def cmd_corpus_list(args):
+    s = store_for(args)
+    s._require()
+    idx = s.index()
+    if args.json:
+        out(json.dumps({"schema": "plainvoice.corpus.v1", "files": idx}, indent=2, ensure_ascii=False))
+        return 0
+    for e in idx:
+        p = s.corpus_dir / e["file"]
+        words = segment(read_utf8(p)).word_count() if p.is_file() else 0
+        tags = [e.get("provenance", "?"), e.get("register", "?"), "%d word%s" % (words, "" if words == 1 else "s")]
+        if not e.get("confirmed"):
+            tags.append("unconfirmed")
+        if e.get("from_pair"):
+            tags.append("own side of pair %s" % e["from_pair"])
+        out("%s  %s" % (e["file"], ", ".join(tags)))
+    n_pair = sum(1 for e in idx if e.get("from_pair"))
+    out("%d file%s, %d of them the own side of a pair" % (len(idx), "" if len(idx) == 1 else "s", n_pair))
+    return 0
+
+
+def cmd_corpus_remove(args):
+    s = store_for(args)
+    s._require()
+    name = Path(args.file).name
+    pair = next((e.get("from_pair") for e in s.index() if e.get("file") == name), None)
+    moved = s.corpus_remove(args.file)
+    if moved:
+        out("removed %s from the corpus; the file is kept at %s" % (args.file, moved))
+    else:
+        out("removed %s from the corpus index; there was no file to keep" % args.file)
+    if pair:
+        out("note: it was the own side of pair %s, which stays in pairs.jsonl; the pair still teaches "
+            "and still reaches packs" % pair)
     return 0
 
 
@@ -445,6 +490,12 @@ def cmd_dials_set(args):
         value = args.value
     s.dial_set(args.key, value)
     out("%s = %s" % (args.key, json.dumps(value, ensure_ascii=False)))
+    if args.key.startswith("severity.") and value is not None:
+        code = args.key.split(".", 1)[1]
+        rule = next((r for r in s.rules() if r.get("detector") == code and r.get("origin") != "default"), None)
+        if rule:
+            out("note: author rule %s is bound to %s and decides its severity (%s) ahead of this dial"
+                % (rule["id"], code, rule.get("severity")))
     return 0
 
 
@@ -523,7 +574,8 @@ def reg_check(sub):
     a.add_argument("draft", nargs="?")
     a.add_argument("--json", action="store_true")
     _voice_opt(a)
-    a.add_argument("--no-voice", action="store_true", help="use the shipped defaults only")
+    a.add_argument("--no-voice", action="store_true",
+                   help="check with the floor and the detectors at their shipped dials, leaving out the voice")
     a.add_argument("--only", metavar="CODES", help="comma-separated codes or prefixes such as R- or L-*")
     a.add_argument("--lines", metavar="A-B")
     a.add_argument("--explain", metavar="CODE", nargs="?", const="all",
@@ -549,8 +601,9 @@ def cmd_check(args):
     lines = _lines(args.lines) if args.lines else None
     text, sha = C.read_draft(args.draft)
     store, note = check_store(args)
-    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha)
-    for w in res.doc.warnings:
+    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
+                             voice_rules=not getattr(args, "no_voice", False))
+    for w in res.warnings:
         err("pv: warning: %s" % w)
     if args.json:
         payload = res.to_json()
@@ -664,6 +717,8 @@ def main(argv=None):
     if not getattr(args, "func", None):
         p.print_help()
         return 2
+    # Every read pv runs from here on has a time bound (check.check_text_bounded).
+    was_bounded, C.DEFAULT_BOUNDED = C.DEFAULT_BOUNDED, True
     try:
         return args.func(args) or 0
     except PvError as e:
@@ -693,6 +748,8 @@ def main(argv=None):
             raise
         err("pv: internal error %s (%s); set PV_DEBUG=1 for the traceback" % (type(e).__name__, e))
         return 2
+    finally:
+        C.DEFAULT_BOUNDED = was_bounded
 
 
 if __name__ == "__main__":

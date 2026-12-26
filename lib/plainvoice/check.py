@@ -1,14 +1,39 @@
-"""Run the detectors over a draft and produce findings."""
+"""Run the detectors over a draft and produce findings.
 
+check_text reads a draft in the calling process and has no time bound. A
+backtracking regex engine cannot be proven linear by testing, so pv itself
+never relies on that. check_text_bounded runs the same read in a child
+process and stops it after limits.check_seconds; the CLI turns that on for
+every check it runs (DEFAULT_BOUNDED), so a draft that cannot be read in
+time gets one U-TIMEOUT block finding and can never pass.
+"""
+
+import bisect
 import copy
 import hashlib
 import json
+import mmap
+import os
+import pickle
+import select
+import signal
+import struct
+import time
+import traceback
 
 from . import detect
-from .detect import SEV_RANK, Ctx, load_json, run_detectors
+from . import segment as segment_mod
+from .detect import SEV_RANK, Ctx, Hit, load_json, run_detectors
 from .segment import segment
 
 EXCERPT_MAX = 90
+
+# When True, check_with_voice and the voice store's own reads go through check_text_bounded. The pv
+# CLI sets it at startup; library callers get plain check_text unless they ask for the bound.
+DEFAULT_BOUNDED = False
+CHECK_SECONDS = 20  # the shipped limits.check_seconds
+CHECK_SECONDS_RANGE = (2, 120)
+TIMEOUT_EXCERPT = 120
 
 
 def default_dials():
@@ -30,9 +55,12 @@ def deep_merge(base, over):
 
 
 def _unit_at(doc, pos):
-    for u in doc.units:
-        if u.start <= pos < u.end:
-            return u
+    starts = getattr(doc, "_unit_starts", None)
+    if starts is None or len(starts) != len(doc.units):
+        starts = doc._unit_starts = [u.start for u in doc.units]
+    k = bisect.bisect_right(starts, pos) - 1
+    if k >= 0 and doc.units[k].start <= pos < doc.units[k].end:
+        return doc.units[k]
     return None
 
 
@@ -46,10 +74,13 @@ def excerpt_span(doc, h):
         return h.start, h.end
     u = _unit_at(doc, h.start)
     if u is None:
-        ls = doc.source.rfind("\n", 0, h.start) + 1
-        le = doc.source.find("\n", h.end)
-        le = len(doc.source) if le < 0 else le
-        a, b = ls, le
+        # The hit's own lines, found by bisection, so many hits on one long line stay linear.
+        starts = doc.line_starts
+        first = doc.line_of(h.start) - 1
+        last = doc.line_of(max(h.start, h.end - 1)) - 1
+        a = starts[first] if 0 <= first < len(starts) else 0
+        b = starts[last + 1] - 1 if last + 1 < len(starts) else len(doc.source)
+        b = max(b, h.end)
     else:
         a, b = u.start, max(u.end, h.end)
     if b - a <= EXCERPT_MAX:
@@ -112,12 +143,23 @@ def read_draft(path):
 
 
 class CheckResult:
-    def __init__(self, doc, findings, path=None, hits=None, source_sha=None):
+    """The findings of one read.
+
+    doc is the segmented draft, or None when a bounded read ran out of time
+    (timed_out is then True). warnings and units_read work either way.
+    """
+
+    def __init__(self, doc, findings, path=None, hits=None, source_sha=None, text=None, warnings=None,
+                 units_read=None, timed_out=False):
         self.doc = doc
         self.findings = findings
         self.path = path
         self.hits = hits or []  # the Hit behind each finding, in the same order
         self.source_sha = source_sha  # sha256 of the file bytes when the text came from a file
+        self.text = doc.original if doc is not None else text
+        self.warnings = list(doc.warnings) if doc is not None else list(warnings or [])
+        self.units_read = len(doc.units) if doc is not None else (units_read or 0)
+        self.timed_out = timed_out
 
     def counts(self):
         c = {"block": 0, "warn": 0, "candidate": 0}
@@ -133,9 +175,9 @@ class CheckResult:
         return {
             "schema": "plainvoice.check.v1",
             "draft": self.path,
-            "draft_sha256": self.source_sha or hashlib.sha256(self.doc.source.encode("utf-8")).hexdigest(),
-            "warnings": list(self.doc.warnings),
-            "units": len(self.doc.units),
+            "draft_sha256": self.source_sha or hashlib.sha256((self.text or "").encode("utf-8")).hexdigest(),
+            "warnings": list(self.warnings),
+            "units": self.units_read,
             "counts": self.counts(),
             "findings": self.findings,
         }
@@ -160,13 +202,13 @@ class CheckResult:
         lines.append("%d block" % c["block"])
         lines.append("%d warn" % c["warn"])
         lines.append("%d candidate" % c["candidate"])
-        lines.append("%d units read" % len(self.doc.units))
+        lines.append("%d units read" % self.units_read)
         return "\n".join(lines)
 
 
 # Codes whose severity is the author's own decision or already measured
 # against the voice. Corpus habits never lower them.
-HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD")
+HABIT_EXEMPT = ("V-RULE", "R-SHARE", "L-TRIAD", "C-RATHER", "C-INSTEAD", "U-TOOLONG")
 
 
 def apply_habits(hits, doc, ctx, habits_for=None):
@@ -197,7 +239,7 @@ def apply_habits(hits, doc, ctx, habits_for=None):
     for h in hits:
         per_code[h.code] = per_code.get(h.code, 0) + 1
     for h in hits:
-        if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT:
+        if h.rule_id or h.code.startswith("F-") or h.code in HABIT_EXEMPT or h.code in ctx.sev_over:
             continue
         prof = habits_for(h)
         if not prof or not prof.get("words"):
@@ -242,36 +284,28 @@ def unknown_codes(only):
     return bad
 
 
-def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
-               lexicon=None, habits=None, include_quotes=False, habits_for=None, source_sha=None):
-    """Check text and return a CheckResult.
+def _group_findings(text, doc, ctx, group, lines, habits_for):
+    """(sort key, hit, finding) for the hits of one detector, ready to be numbered.
 
-    dials are merged over the shipped defaults. rules default to the shipped
-    universal rules when None. lines is an optional (first, last) filter.
-    habits is a corpus profile from Store.habit_profile; with it the author's
-    own habits are never reported above candidate.
+    No two detectors share a code, so corpus habits and duplicates are
+    settled within one detector's hits exactly as over all of them.
     """
-    doc = segment(text)
-    merged = deep_merge(default_dials(), dials or {})
-    rules = default_rules() if rules is None else rules
-    ctx = Ctx(doc, merged, lexicon, rules, voice_metrics, habits, include_quotes)
-    hits = apply_habits(run_detectors(ctx, only), doc, ctx, habits_for)
+    hits = apply_habits(group, doc, ctx, habits_for)
     uniq = {}
     for h in hits:
         key = (h.code, h.start, h.end)
         if key not in uniq or SEV_RANK[h.severity] > SEV_RANK[uniq[key].severity]:
             uniq[key] = h
-    ordered = sorted(uniq.values(), key=lambda h: (h.start, h.code, h.end))
-    kept = []
-    findings = []
-    for h in ordered:
+    out = []
+    for h in uniq.values():
         line, end_line = doc.line_of(h.start), doc.line_of(max(h.start, h.end - 1))
         if lines and (end_line < lines[0] or line > lines[1]):
             continue
         xs, xe = excerpt_span(doc, h)
-        kept.append(h)
-        findings.append({
-            "id": "c%03d" % (len(findings) + 1),
+        # Offsets are into the normalized text; the finding reports the file's own.
+        xs, xe = doc.to_orig(xs), doc.to_orig_end(xe)
+        out.append(((h.start, h.code, h.end), h, {
+            "id": None,
             "instrument": "check",
             "code": h.code,
             "rule_id": h.rule_id,
@@ -281,24 +315,228 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
             "excerpt": text[xs:xe],
             "message": h.message,
             "fix_hint": h.fix_hint,
-            "start": h.start,
-            "end": h.end,
-        })
+            "start": doc.to_orig(h.start),
+            "end": doc.to_orig_end(h.end),
+        }))
+    return out
+
+
+def _number(parts):
+    """The hits and findings of parts in draft order, with their ids."""
+    parts = sorted(parts, key=lambda p: p[0])
+    findings = []
+    for n, (_, _, f) in enumerate(parts, 1):
+        f["id"] = "c%03d" % n
+        findings.append(f)
+    return [h for _, h, _ in parts], findings
+
+
+def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
+               lexicon=None, habits=None, include_quotes=False, habits_for=None, source_sha=None,
+               _on_doc=None, _on_part=None):
+    """Check text and return a CheckResult. This read has no time bound (see check_text_bounded).
+
+    dials are merged over the shipped defaults. rules default to the shipped
+    universal rules when None. lines is an optional (first, last) filter.
+    habits is a corpus profile from Store.habit_profile; with it the author's
+    own habits are never reported above candidate. _on_doc and _on_part are
+    for check_text_bounded, which streams the read from its child process.
+    """
+    doc = segment(text)
+    if _on_doc is not None:
+        _on_doc(doc)
+    merged = deep_merge(default_dials(), dials or {})
+    rules = default_rules() if rules is None else rules
+    ctx = Ctx(doc, merged, lexicon, rules, voice_metrics, habits, include_quotes)
+    parts = []
+
+    def group_done(group):
+        part = _group_findings(text, doc, ctx, group, lines, habits_for)
+        parts.extend(part)
+        if _on_part is not None and part:
+            _on_part(part)
+    run_detectors(ctx, only, on_group=group_done)
+    kept, findings = _number(parts)
     return CheckResult(doc, findings, path, kept, source_sha)
 
 
-def check_with_voice(text, store=None, habits=True, **kw):
+def check_seconds(dials=None):
+    """limits.check_seconds from dials over the shipped defaults, held to CHECK_SECONDS_RANGE."""
+    v = (dials or {}).get("limits", {}).get("check_seconds") if isinstance(dials, dict) else None
+    if v is None:
+        v = default_dials().get("limits", {}).get("check_seconds", CHECK_SECONDS)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        v = CHECK_SECONDS
+    lo, hi = CHECK_SECONDS_RANGE
+    return min(max(float(v), lo), hi)
+
+
+def _send(fd, obj):
+    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+    view = memoryview(struct.pack("!Q", len(data)) + data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _child(fd, text, kw, progress):
+    """The read in the child process. Never returns."""
+    global DEFAULT_BOUNDED
+    code = 0
+    try:
+        DEFAULT_BOUNDED = False
+        segment_mod.PROGRESS = progress
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+        def on_doc(doc):
+            _send(fd, ("doc", len(doc.units), list(doc.warnings)))
+        res = check_text(text, _on_doc=on_doc, _on_part=lambda part: _send(fd, ("part", part)), **kw)
+        _send(fd, ("done", res))
+    except BaseException as e:  # noqa: BLE001, everything is reported to the parent
+        code = 1
+        try:
+            try:
+                _send(fd, ("raise", e))
+            except Exception:  # noqa: BLE001, an exception that does not pickle
+                _send(fd, ("error", traceback.format_exc()))
+        except BaseException:  # noqa: BLE001
+            pass
+    finally:
+        os._exit(code)
+
+
+def _line_span(text, line):
+    """(start, end) in text of line number line, without its line break."""
+    a = 0
+    for _ in range(line - 1):
+        nl = text.find("\n", a)
+        if nl < 0:
+            break
+        a = nl + 1
+    b = text.find("\n", a)
+    b = len(text) if b < 0 else b
+    if b > a and text[b - 1] == "\r":
+        b -= 1
+    return a, b
+
+
+def _timeout_result(text, seconds, line, parts, units, warnings, path, source_sha):
+    a, b = _line_span(text, max(1, line))
+    e = min(b, a + TIMEOUT_EXCERPT)
+    while e < b and e < a + TIMEOUT_EXCERPT + 30 and not text[e].isspace():
+        e += 1
+    msg = ("pv could not read this draft in %s seconds; the last unit it started was at line %d"
+           % (("%g" % seconds), line))
+    fix = "break that line up or fence it"
+    h = Hit("U-TIMEOUT", "block", a, e, msg, fix, whole=True)
+    f = {"id": None, "instrument": "check", "code": "U-TIMEOUT", "rule_id": None, "severity": "block",
+         "line": line, "end_line": line, "excerpt": text[a:e], "message": msg, "fix_hint": fix,
+         "start": a, "end": e}
+    # Findings already complete are kept in draft order, keyed by their offsets in the file (the U-TIMEOUT
+    # hit has no normalized offsets, since the segmented draft never reached this process).
+    rows = [((f2["start"], f2["code"], f2["end"]), h2, f2) for _, h2, f2 in parts]
+    rows.append(((a, "U-TIMEOUT", e), h, f))
+    kept, findings = _number(rows)
+    return CheckResult(None, findings, path, kept, source_sha, text=text, warnings=warnings,
+                       units_read=units, timed_out=True)
+
+
+def check_text_bounded(text, seconds=None, **kw):
+    """check_text in a child process that is stopped after seconds of wall time.
+
+    seconds defaults to limits.check_seconds of kw["dials"] over the shipped
+    defaults. When the read finishes in time the result is the one check_text
+    gives. When it does not, the child is killed and the result holds every
+    finding of the detectors that had finished, plus one U-TIMEOUT block
+    finding that names the line the reader had reached, so the draft fails.
+    Where the platform cannot fork, the read runs in this process without a
+    bound and the result carries a warning that says so.
+    """
+    if seconds is None:
+        seconds = check_seconds(kw.get("dials"))
+    # What every read loads once (the lexicon and its compiled patterns) is loaded here, before the fork,
+    # so it stays loaded in this process and the next bounded read does not pay for it again.
+    if kw.get("lexicon") is None:
+        detect.load_lexicon()
+    if not hasattr(os, "fork"):
+        res = check_text(text, **kw)
+        res.warnings.append("this platform cannot fork, so the read had no time bound")
+        return res
+    shared = mmap.mmap(-1, 8)
+    progress = memoryview(shared).cast("i")
+    progress[0] = 1
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        _child(w, text, kw, progress)
+    os.close(w)
+    deadline = time.monotonic() + seconds
+    buf = bytearray()
+    parts, units, warnings = [], 0, []
+    result = None
+    try:
+        while result is None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([r], [], [], left)
+            if not ready:
+                continue
+            chunk = os.read(r, 1 << 20)
+            if not chunk:
+                break
+            buf += chunk
+            while len(buf) >= 8:
+                (n,) = struct.unpack("!Q", buf[:8])
+                if len(buf) < 8 + n:
+                    break
+                msg = pickle.loads(bytes(buf[8:8 + n]))
+                del buf[:8 + n]
+                kind = msg[0]
+                if kind == "doc":
+                    units, warnings = msg[1], msg[2]
+                elif kind == "part":
+                    parts.extend(msg[1])
+                elif kind == "done":
+                    result = msg[1]
+                elif kind == "raise":
+                    raise msg[1]
+                else:
+                    raise RuntimeError("the check failed in its child process:\n" + msg[1])
+    finally:
+        line = progress[0]
+        if result is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.waitpid(pid, 0)
+        os.close(r)
+        progress.release()
+        shared.close()
+    if result is not None:
+        return result
+    return _timeout_result(text, seconds, line, parts, units, warnings, kw.get("path"), kw.get("source_sha"))
+
+
+def check_with_voice(text, store=None, habits=True, voice_rules=True, bounded=None, **kw):
     """Check text against a voice store, or against the defaults when store is None.
 
     habits is True for the profile of the whole confirmed corpus, False for
     none, or a profile from Store.habit_profile (the eval passes one that
-    leaves out the text under measurement).
+    leaves out the text under measurement). With no store and voice_rules
+    False no rule applies at all, not even the shipped universal ones, so
+    only the floor and the detectors at their shipped dials report.
+
+    bounded runs the read through check_text_bounded with the store's
+    limits.check_seconds. None means DEFAULT_BOUNDED, which the CLI sets.
     """
+    run = check_text_bounded if (DEFAULT_BOUNDED if bounded is None else bounded) else check_text
     if store is None:
-        return check_text(text, **kw)
+        return run(text, rules=None if voice_rules else [], **kw)
     prof = store.habit_profile() if habits is True else (habits or None)
-    return check_text(text, dials=store.dials_override(), rules=store.rules(),
-                      voice_metrics=store.metrics_values(), habits=prof, **kw)
+    return run(text, dials=store.dials_override(), rules=store.rules(),
+               voice_metrics=store.metrics_values(), habits=prof, **kw)
 
 
 def explain(code=None):

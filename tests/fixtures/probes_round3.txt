@@ -1,0 +1,24 @@
+# Lines a blind review probe missed in round 3. The reviewer released them as a dev set.
+# No detector case is taken from them; each shape has its own synthetic cases in detector_cases.json.
+# Format: expected codes | anchor the finding must overlap | probe text
+R-RESTATE | We lost time. | The release slipped by two weeks because the vendor shipped late. We lost time.
+R-RESTATE | People leave at the phone field. | Users abandon the form when it asks for a phone number up front, according to the funnel data we pulled. People leave at the phone field.
+C-NOTBUT | Far from being a burden | Far from being a burden, the review became the best part of the sprint.
+P-ANIM | smug | The linter is smug about unused imports.
+T-ZEROREL | errors users see | Most of the errors users see come from one handler.
+L-META | This section explains | This section explains how the cache works.
+L-META | Below is a short summary | Below is a short summary of the findings.
+L-META | What follows is a walkthrough | What follows is a walkthrough of the migration.
+L-LESSON | What this teaches us | What this teaches us is that small habits compound.
+L-LESSON | Looking back | Looking back, the real mistake was waiting so long to ask for help.
+L-LESSON | Moral of the story | Moral of the story: never trust a default.
+L-ANALOGY | It's like a | It's like a kitchen with only one cook.
+L-ANALOGY | Consider a post office that | Consider a post office that sorts letters by weight.
+L-TEASER | What happened next | What happened next surprised us.
+L-TEASER | might surprise you | The answer might surprise you.
+L-TEASER | did not expect what | I did not expect what I found in the logs.
+L-TRIAD | fast, reliable and cheap | The system is fast, reliable and cheap.
+L-TRIAD | speed, clarity and control | We wanted speed, clarity and control.
+L-TRIAD | It scales, it recovers | It scales, it recovers, it explains itself.
+L-STEPS | Start by creating a branch | Start by creating a branch, then make your edit, and after that push it for review.
+L-STEPS | begin with the schema | You begin with the schema, move on to the migration and end with the seed data.

@@ -169,6 +169,13 @@ class Blocks(unittest.TestCase):
         src = "We install it first. Run this:\n\n```\npip install x\n```"
         self.assertEqual(kinds(src), [("sentence", "We install it first."), ("code-lead-in", "Run this:")])
 
+    def test_a_paragraph_above_code_without_a_colon_stays_a_sentence(self):
+        for src in ("The installer needs root.\n\n```\npip install x\n```",
+                    "We install it first. Then it runs.\n\n```\npip install x\n```"):
+            with self.subTest(src=src):
+                self.assertNotIn("code-lead-in", [k for k, _ in kinds(src)])
+        self.assertEqual(kinds("Install it with:\n\n```\npip install x\n```"), [("code-lead-in", "Install it with:")])
+
     def test_html_lines_and_link_definitions(self):
         self.assertEqual(texts("<div align=\"center\">\n\nText.\n\n</div>\n\n[ref]: https://x.org"), ["Text."])
 

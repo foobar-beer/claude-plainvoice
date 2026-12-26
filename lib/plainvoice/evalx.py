@@ -110,11 +110,14 @@ def false_alarms(store):
     files = 0
     for e, text in store.corpus_texts():
         files += 1
-        doc = segment(text)
         seen = {}
+        # The segmented text is built where the judge runs, which is the child process of a bounded read.
+        docs = []
 
-        def judge(h, name=e["file"], doc=doc, seen=seen):
-            pid = para_at(doc, h.start)
+        def judge(h, name=e["file"], text=text, seen=seen, docs=docs):
+            if not docs:
+                docs.append(segment(text))
+            pid = para_at(docs[0], h.start)
             if pid not in seen:
                 seen[pid] = store.habit_profile(leave_para=(name, pid))
             return seen[pid]
@@ -122,7 +125,7 @@ def false_alarms(store):
         raw = check_with_voice(text, store, habits=False)
         raw_warns += sum(1 for f in raw.findings if f["severity"] == "warn")
         raw_blocks += sum(1 for f in raw.findings if f["severity"] == "block")
-        words += res.doc.word_count()
+        words += res.doc.word_count() if res.doc is not None else 0
         for f in res.findings:
             row = {"file": e["file"], "line": f["line"], "code": f["code"], "excerpt": f["excerpt"],
                    "message": f["message"]}

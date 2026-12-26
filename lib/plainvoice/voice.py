@@ -29,6 +29,13 @@ DIAL_SEVERITIES = ("block", "warn", "candidate", "off")
 SCOPES = ("sentence", "paragraph", "piece")
 ORIGINS = ("author", "default")
 NO_LABEL = "(none)"
+LIMIT_SECONDS = (2, 120)  # the range of limits.check_seconds
+
+RE_SLUG_GAP = re.compile(r"[^a-z0-9]+")
+RE_SHA256 = re.compile(r"[0-9a-f]{64}")
+RE_PAIR_ID = re.compile(r"p\d{4,}")
+RE_RULE_ID = re.compile(r"r-[a-z0-9][a-z0-9-]*")
+RE_ITEM_ID = {"f": re.compile(r"f\d{4,}"), "p": RE_PAIR_ID}
 
 
 class PvError(Exception):
@@ -103,7 +110,7 @@ def _jsonl_bytes(items):
 
 
 def slug(text, limit=40):
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    s = RE_SLUG_GAP.sub("-", text.lower()).strip("-")
     return (s[:limit].rstrip("-") or "rule")
 
 
@@ -117,6 +124,14 @@ class Txn:
         if path not in self.orig:
             self.orig[path] = path.read_bytes() if path.exists() else None
         atomic_write(path, data)
+
+    def remove(self, path):
+        """Remove a file. A rollback writes it back."""
+        path = Path(path)
+        if path not in self.orig:
+            self.orig[path] = path.read_bytes() if path.exists() else None
+        if path.exists():
+            path.unlink()
 
     def __enter__(self):
         return self
@@ -372,6 +387,15 @@ class Store:
     def eligible_corpus(self):
         return [e for e in self.index() if e.get("confirmed") is True and e.get("provenance") in PROVENANCES]
 
+    def corpus_for_packs(self):
+        """The confirmed corpus entries a pack shows, each text once.
+
+        The own side of a teach pair is also stored as corpus so that it counts
+        for metrics and habits. Its index entry carries from_pair with the pair
+        id. A pack that shows the pair already skips it here.
+        """
+        return [e for e in self.eligible_corpus() if not e.get("from_pair")]
+
     def corpus_texts(self):
         out = []
         for e in self.eligible_corpus():
@@ -457,7 +481,7 @@ class Store:
             if not (self.corpus_dir / f).is_file():
                 E(where + " file %s is missing from corpus/" % f)
             elif "sha256" in e:
-                if not isinstance(e["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", e["sha256"]):
+                if not isinstance(e["sha256"], str) or not RE_SHA256.fullmatch(e["sha256"]):
                     E(where + " sha256 must be 64 lowercase hex characters")
                 elif hashlib.sha256((self.corpus_dir / f).read_bytes()).hexdigest() != e["sha256"]:
                     W("corpus/%s was edited in place since it was added (sha256 differs); the author "
@@ -472,10 +496,20 @@ class Store:
                 E(where + " date must be a string")
             if "note" in e and not isinstance(e["note"], str):
                 E(where + " note must be a string")
+            if "from_pair" in e and not (isinstance(e["from_pair"], str) and RE_PAIR_ID.fullmatch(e["from_pair"])):
+                E(where + " from_pair must be a pair id such as p0001")
         if self.corpus_dir.is_dir():
             for p in self.corpus_dir.iterdir():
                 if p.is_file() and p.name != "index.json" and not p.name.startswith(".") and p.name not in files:
                     W("corpus/%s is not listed in corpus/index.json" % p.name)
+        try:
+            pair_ids = {p.get("id") for p in self.pairs()}
+        except ValueError:
+            pair_ids = None
+        if pair_ids is not None:
+            for e in idx:
+                if isinstance(e, dict) and e.get("from_pair") and e["from_pair"] not in pair_ids:
+                    W("corpus/%s names pair %s, which pairs.jsonl does not hold" % (e.get("file"), e["from_pair"]))
 
         # Pairs and flags.
         for fname, prefix, required in (("pairs.jsonl", "p", ("machine", "own")),
@@ -562,7 +596,8 @@ class Store:
         if not self.exists():
             raise PvError("no voice at %s; run pv voice init first" % self.path)
 
-    def corpus_add(self, src, provenance, register, note="", date=None, confirmed=True, name=None, txn=None):
+    def corpus_add(self, src, provenance, register, note="", date=None, confirmed=True, name=None, txn=None,
+                   from_pair=None):
         self._require()
         if provenance not in PROVENANCES:
             raise PvError("provenance must be one of %s; machine text never enters the corpus"
@@ -578,6 +613,9 @@ class Store:
         for e in idx:
             p = self.corpus_dir / e["file"]
             if p.is_file() and p.read_bytes() == data:
+                if from_pair and not e.get("from_pair"):
+                    # The same text is already corpus. It is now also a pair's own side, so packs show it once.
+                    self._set_from_pair(e["file"], from_pair, txn)
                 return e["file"], False
         stem, suffix = os.path.splitext(base)
         cand, k = base, 2
@@ -586,6 +624,8 @@ class Store:
             k += 1
         entry = {"file": cand, "provenance": provenance, "register": register, "date": date or today(),
                  "confirmed": bool(confirmed), "note": note or "", "sha256": hashlib.sha256(data).hexdigest()}
+        if from_pair:
+            entry["from_pair"] = from_pair
 
         def run(t):
             t.write(self.corpus_dir / cand, data)
@@ -598,6 +638,54 @@ class Store:
             with Txn(self) as t:
                 run(t)
         return cand, True
+
+    def _set_from_pair(self, fname, pair_id, txn=None):
+        idx = [dict(e, from_pair=pair_id) if e.get("file") == fname else e for e in self.index()]
+
+        def run(t):
+            t.write(self.index_file, _json_bytes(idx))
+            self._touch(t)
+
+        if txn is not None:
+            run(txn)
+        else:
+            with Txn(self) as t:
+                run(t)
+
+    def corpus_remove(self, fname):
+        """Take a file out of the corpus. It moves to corpus/removed/ and is never deleted.
+
+        Returns the path it moved to, relative to the voice directory.
+        """
+        self._require()
+        name = str(fname)
+        given = Path(name)
+        if given.is_absolute() and given.parent.resolve() == self.corpus_dir.resolve():
+            name = given.name
+        elif name.startswith("corpus/"):
+            name = name[len("corpus/"):]
+        if not name or "/" in name or name.startswith("."):
+            raise PvError("name a corpus file as pv corpus list shows it, such as notes.md")
+        fname = name
+        idx = self.index()
+        entry = next((e for e in idx if e.get("file") == fname), None)
+        if entry is None:
+            raise PvError("corpus/%s is not in the corpus index; pv corpus list shows what is" % fname)
+        src = self.corpus_dir / fname
+        removed = self.corpus_dir / "removed"
+        stem, suffix = os.path.splitext(fname)
+        dest, k = removed / fname, 2
+        while dest.exists():
+            dest = removed / ("%s-%d%s" % (stem, k, suffix))
+            k += 1
+        data = src.read_bytes() if src.is_file() else None
+        with Txn(self) as t:
+            if data is not None:
+                t.write(dest, data)
+                t.remove(src)
+            t.write(self.index_file, _json_bytes([e for e in idx if e is not entry]))
+            self._touch(t)
+        return dest.relative_to(self.path).as_posix() if data is not None else None
 
     def rule_add(self, rule, txn=None):
         self._require()
@@ -685,6 +773,25 @@ class Store:
         self._require()
         from .check import default_dials
         parts = key.split(".")
+        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
+        if parts[0] == "severity":
+            # The severity section is a map keyed by detector code, as in severity.C-NOTBUT. Null removes a key.
+            if len(parts) != 2:
+                raise PvError("set one code at a time, for example severity.C-NOTBUT")
+            errs = validate_severity_map({parts[1]: value}) if value is not None else []
+            if errs:
+                raise PvError(errs[0])
+            sev = raw.get("severity")
+            sev = dict(sev) if isinstance(sev, dict) else {}
+            if value is None:
+                sev.pop(parts[1], None)
+            else:
+                sev[parts[1]] = value
+            raw["severity"] = sev
+            with Txn(self) as t:
+                t.write(self.dials_file, _json_bytes(raw))
+                self._touch(t)
+            return
         node = default_dials()
         for part in parts:
             if not isinstance(node, dict) or part not in node or part == "schema":
@@ -692,7 +799,6 @@ class Store:
             node = node[part]
         if isinstance(node, dict):
             raise PvError("%s is a section; set one key inside it" % key)
-        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
         cur = raw
         for part in parts[:-1]:
             cur = cur.setdefault(part, {})
@@ -708,7 +814,7 @@ class Store:
         return "heldout" if n % 2 == 0 else "dev"
 
     def _next_id(self, items, prefix):
-        nums = [int(i["id"][1:]) for i in items if re.fullmatch(prefix + r"\d{4,}", str(i.get("id", "")))]
+        nums = [int(i["id"][1:]) for i in items if RE_ITEM_ID[prefix].fullmatch(str(i.get("id", "")))]
         return "%s%04d" % (prefix, (max(nums) + 1) if nums else 1)
 
     def teach_add(self, text, rewrite=None, comment="", labels=(), rule_ids=(), draft=None, source=None,
@@ -792,14 +898,23 @@ class Store:
                 parts = [(e, t, by_file[e["file"]]) for e, t in texts]
                 _HABIT_CACHE[key] = parts
                 return parts
-        from .check import check_text, deep_merge, default_dials
-        from .detect import Ctx, find_triads, metric_sentences, verb_triads
+        from . import check as C
+        from .detect import Ctx, metric_sentences, triads
         dials, rules = self.dials_override(), self.rules()
-        merged = deep_merge(default_dials(), dials)
+        merged = C.deep_merge(C.default_dials(), dials)
+        read = C.check_text_bounded if C.DEFAULT_BOUNDED else C.check_text
         parts = []
         for e, text in texts:
-            res = check_text(text, dials=dials, rules=rules, include_quotes=True)
+            res = read(text, dials=dials, rules=rules, include_quotes=True)
             doc = res.doc
+            if doc is None:
+                # The read ran out of time, so the file adds nothing to the habits. The empty part is
+                # cached so the next check does not wait for it again.
+                part = _empty_profile()
+                part["paras"] = {}
+                part["timed_out"] = True
+                parts.append((e, text, part))
+                continue
             paras = {}
 
             def sub(pid):
@@ -808,12 +923,11 @@ class Store:
                 sub(u.para)["words"] += u.words
             for u in metric_sentences(doc):
                 sub(u.para)["sentences"] += 1
-            for _, start, _ in find_triads(Ctx(doc, merged, include_quotes=True)):
-                sub(para_at(doc, start))["triads"] += 1
-            for u in doc.units:
-                if u.kind in ("sentence", "list-item", "blockquote"):
-                    for st, _ in verb_triads(doc.masked[u.start:u.end]):
-                        sub(u.para)["vtriads"] += 1
+            for kind, start, _, _ in triads(Ctx(doc, merged, include_quotes=True)):
+                if kind == "list":
+                    sub(para_at(doc, start))["triads"] += 1
+                elif kind == "verbs":
+                    sub(para_at(doc, start))["vtriads"] += 1
             for h in res.hits:
                 sp = sub(para_at(doc, h.start))
                 sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
@@ -902,12 +1016,18 @@ class Store:
                     source = "import:pairs/%s" % name
                     if (source, machine) in existing:
                         report["skipped"] += 1
+                        # A store imported before from_pair existed gets the link now.
+                        pid = next((p["id"] for p in self.pairs()
+                                    if p.get("source") == source and p.get("machine") == machine), None)
+                        if pid:
+                            self.corpus_add(o, "own-rewrite", register, name="pair-%s.own.md" % name,
+                                            note="own side of pair %s" % name, txn=t, from_pair=pid)
                         continue
-                    self.teach_add(machine, rewrite=own_text, source=source, txn=t,
-                                   capture=compute_capture(self, machine, mode="import"))
+                    item = self.teach_add(machine, rewrite=own_text, source=source, txn=t,
+                                          capture=compute_capture(self, machine, mode="import"))
                     report["pairs"] += 1
                     _, added = self.corpus_add(o, "own-rewrite", register, name="pair-%s.own.md" % name,
-                                               note="own side of pair %s" % name, txn=t)
+                                               note="own side of pair %s" % name, txn=t, from_pair=item["id"])
                     report["corpus" if added else "skipped"] += 1
                 for o in sorted(pdir.glob("*.own.md")):
                     if not (pdir / (o.name[:-len(".own.md")] + ".machine.md")).is_file():
@@ -992,7 +1112,7 @@ def validate_rule(r, seen_ids):
         return ["rules.json entries must be objects"]
     rid = r.get("id")
     where = "rule %s" % rid
-    if not isinstance(rid, str) or not re.fullmatch(r"r-[a-z0-9][a-z0-9-]*", rid):
+    if not isinstance(rid, str) or not RE_RULE_ID.fullmatch(rid):
         errs.append("%s id must look like r-some-name" % where)
     elif rid in seen_ids:
         errs.append("%s repeats an id" % where)
@@ -1041,7 +1161,7 @@ def validate_item(it, prefix, required, rule_ids, where):
     errs = []
     if not isinstance(it, dict):
         return [where + " must be an object"]
-    if not re.fullmatch(prefix + r"\d{4,}", str(it.get("id", ""))):
+    if not RE_ITEM_ID[prefix].fullmatch(str(it.get("id", ""))):
         errs.append(where + " id must look like %s0001" % prefix)
     for k in required:
         if not isinstance(it.get(k), str) or not it[k].strip():
@@ -1090,6 +1210,22 @@ NUMBER_DIALS = [("rhythm", k) for k in ("short_words", "short_run_warn", "short_
                 ("facts", "connective_max_share"), ("facts", "connective_max_run"), ("external", "timeout_s")]
 
 
+def validate_severity_map(sev):
+    """Errors in dials.severity, the map from a detector code to the severity it reports at."""
+    from .detect import CODES, LOCKED_BLOCK, OVERRIDE_SEVERITIES
+    if not isinstance(sev, dict):
+        return ["dial severity must be an object that maps a code to a severity"]
+    errs = []
+    for code, val in sev.items():
+        if code not in CODES:
+            errs.append("dial severity.%s names no detector code" % code)
+        elif val not in OVERRIDE_SEVERITIES:
+            errs.append("dial severity.%s must be one of %s" % (code, ", ".join(OVERRIDE_SEVERITIES)))
+        elif code in LOCKED_BLOCK and val != "block":
+            errs.append("dial severity.%s cannot be set below block" % code)
+    return errs
+
+
 def validate_dials(merged, raw=None):
     errs, warns = [], []
     from .check import default_dials
@@ -1100,7 +1236,7 @@ def validate_dials(merged, raw=None):
                 continue
             if k not in defaults:
                 warns.append("dials.json has unknown section %s" % k)
-            elif isinstance(v, dict):
+            elif isinstance(v, dict) and k != "severity":
                 for kk in v:
                     if kk not in defaults[k]:
                         warns.append("dials.json has unknown key %s.%s" % (k, kk))
@@ -1136,6 +1272,11 @@ def validate_dials(merged, raw=None):
     pn = merged.get("personification", {}).get("person_nouns")
     if not isinstance(pn, list) or not all(isinstance(x, str) and x.strip() for x in pn):
         errs.append("dial personification.person_nouns must be a list of words")
+    errs.extend(validate_severity_map(merged.get("severity", {})))
+    secs = merged.get("limits", {}).get("check_seconds")
+    lo, hi = LIMIT_SECONDS
+    if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not lo <= secs <= hi:
+        errs.append("dial limits.check_seconds must be a number from %d to %d" % (lo, hi))
     ext = merged.get("external", {})
     if not isinstance(ext.get("enabled"), bool):
         errs.append("dial external.enabled must be true or false")
