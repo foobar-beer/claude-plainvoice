@@ -49,7 +49,7 @@ Each finding follows these field rules.
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in exactly the shape below. You write no script, no heredoc and no file anywhere else. You never build the artifact with a program. The content of the example is synthetic and only shows the form.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in exactly the shape below. You write no script, no heredoc and no file anywhere else. You never build or change the artifact with a program. A correction after it is written goes in with the Edit tool, in the same file. The content of the example is synthetic and only shows the form.
 
 ```json
 {

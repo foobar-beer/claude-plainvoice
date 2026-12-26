@@ -105,7 +105,7 @@ The gate passes only on `yes`. A `no` holds the piece until the draft or the cor
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in the shape below. You write no script, no heredoc and no file anywhere else. You never build the artifact with a program. The content of the example is synthetic and shows the form. Its draft has a heading and three prose paragraphs (2, 3 and 4). `c001` is a P-ANIM candidate on line 5. `c002` and `c003` are an R-SHORT and an R-SPLIT candidate on the same sentence of line 7. Paragraph 4 is answered `no` on corpus evidence alone, so its finding `v003` is a low-confidence warn.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in the shape below. You write no script, no heredoc and no file anywhere else. You never build or change the artifact with a program. A correction after it is written goes in with the Edit tool, in the same file. The content of the example is synthetic and shows the form. Its draft has a heading and three prose paragraphs (2, 3 and 4). `c001` is a P-ANIM candidate on line 5. `c002` and `c003` are an R-SHORT and an R-SPLIT candidate on the same sentence of line 7. Paragraph 4 is answered `no` on corpus evidence alone, so its finding `v003` is a low-confidence warn.
 
 ```json
 {
