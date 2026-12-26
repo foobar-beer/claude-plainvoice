@@ -229,8 +229,12 @@ class EveryKind(Base):
                 c = self.conds()[HTML]
                 self.assertFalse(c.ok)
                 self.assertIn("inside HTML, which no reader of pv sees; write it as markdown", c.detail)
+        # A comment can hold a ">" and a script or style holds code, none of which a reader sees.
         for extra in ("\n<!-- A3 -->\n", "\n<!--\nA note to myself about the guild.\n-->\n", "\n<br>\n",
-                      "\n[ref]: https://example.com/x \"A title\"\n"):
+                      "\n[ref]: https://example.com/x \"A title\"\n",
+                      "\n<!-- grit 1000 > grit 400, the guild says -->\n",
+                      "\n<script>var guild = \"certified this stone\";</script>\n",
+                      "\n<style>\np { color: red }\n</style>\n"):
             k.draft.write_text(K.DRAFT + extra, encoding="utf-8")
             with self.subTest(extra=extra):
                 self.assertEqual(k.d().html_text(), [])
