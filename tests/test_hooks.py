@@ -45,7 +45,8 @@ LONG = ("The new layout puts every format behind one small interface, which made
 RUNNER = os.environ.get("PLAINVOICE_HOOK_RUNNER", "fork")
 if RUNNER not in ("fork", "subprocess"):
     raise SystemExit("PLAINVOICE_HOOK_RUNNER is fork or subprocess, not %r" % RUNNER)
-PARALLEL = min(8, os.cpu_count() or 1)  # hook runs at once in run_many
+# Hook runs at once in run_many. PLAINVOICE_TEST_PARALLEL lowers it on a busy machine.
+PARALLEL = max(1, int(os.environ.get("PLAINVOICE_TEST_PARALLEL") or min(8, os.cpu_count() or 1)))
 
 # The helper. It reads one JSON request per line on stdin and answers one JSON line per finished run.
 FORK_HELPER = r"""

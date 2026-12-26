@@ -271,7 +271,8 @@ class TestDeadline(unittest.TestCase):
                 ("ask", {"command": "pv waive voice:v001 --quote 'yes I mean it'"}, "default", None),
                 ("deny", {"command": "pv waive voice:v001 --quote 'yes I mean it'"}, "bypassPermissions", None)]
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(len(jobs)) as ex:
+        import test_hooks
+        with ThreadPoolExecutor(min(len(jobs), test_hooks.PARALLEL)) as ex:
             limit = self.LIMIT if why == "timeout" else None
             got_all = list(ex.map(lambda j: self.run_guard(hooks, j[1], mode=j[2], cwd=j[3], limit=limit), jobs))
         for (expect, tin, mode, cwd), (got, reason, dt) in zip(jobs, got_all):
