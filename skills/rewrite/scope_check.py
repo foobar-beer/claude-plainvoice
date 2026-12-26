@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a repair round changed only what its findings point at.
 
-Usage: scope_check.py DRAFT_BEFORE DRAFT_AFTER FINDINGS.json
+Usage: scope_check.py DRAFT_BEFORE DRAFT_AFTER FINDINGS.json [--brief BRIEF.json]
            [--stance PLAN FACTS_ARTIFACT.json DROPPED.txt]
 
 DRAFT_BEFORE is the copy of the draft taken before the writer's round and
@@ -27,6 +27,12 @@ holds a keep string of the plan, the angle's included. A code block is never poi
 brief's and no repair changes it. A paragraph break may change only beside a
 unit a finding points at. New blocks may go in only beside a block a finding points at,
 or anywhere when a finding has no line, such as a missing must fact.
+
+With --brief, a code asset the round places is in scope wherever it goes:
+a new marker <!-- A6 --> with the fenced block right after it, when an
+open finding asks for that asset by its id (in its evidence or its
+message) and the block is the asset's content in BRIEF exactly, as the
+gate compares it. Any other new code block is refused.
 
 With --stance the plan's keep lines are checked too. PLAN is the writer's
 plan file. It holds one line per stance item and one for the brief's angle,
@@ -68,6 +74,7 @@ QUOTE_MARK = re.compile(r"^\s*((?:>\s*)+)")
 KEEP_LINE = re.compile(r"^keep: (O\d+|angle) \| (.+)$")
 DROPPED_LINE = re.compile(r'^dropped: "(.+?)"')
 SPACE = re.compile(r"\s+")
+MARKER_ID = re.compile(r"^\s*<!--\s*(A\d+)\s*-->\s*$")
 
 
 class CannotCheck(Exception):
@@ -260,7 +267,65 @@ def describe(b):
     return "%s at %s" % (kind, where), short
 
 
-def scope_problems(before, after, rows, stance_shas, keep=()):
+def fence_body(text):
+    """The lines inside a fenced block, each with trailing space cut, trailing blank lines dropped."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    body = lines[1:]
+    if body and FENCE.match(body[-1] or ""):
+        body = body[:-1]
+    elif len(body) > 1 and body[-1] == "" and FENCE.match(body[-2]):
+        body = body[:-2]
+    body = [x.rstrip() for x in body]
+    while body and not body[-1]:
+        body.pop()
+    return body
+
+
+def content_lines(content):
+    body = [x.rstrip() for x in (content or "").replace("\r\n", "\n").split("\n")]
+    while body and not body[-1]:
+        body.pop()
+    return body
+
+
+def asked_assets(rows):
+    """The asset ids an open finding asks for, by its evidence or its message."""
+    out = set()
+    for r in rows:
+        if r.get("status", "open") != "open":
+            continue
+        for e in r.get("evidence") or []:
+            m = re.match(r"^(A\d+)\b", str(e))
+            if m:
+                out.add(m.group(1))
+        out.update(re.findall(r"\b(A\d+)\b", str(r.get("message") or "")))
+    return out
+
+
+def placed_assets(after, j1, j2, before, rows, brief):
+    """Indexes of after[j1:j2] that are a requested code asset placed as the brief holds it."""
+    ok = set()
+    if not isinstance(brief, dict):
+        return ok
+    assets = {a.get("id"): a for a in brief.get("assets") or [] if isinstance(a, dict)}
+    asked = asked_assets(rows)
+    had = {MARKER_ID.match(b["text"]).group(1) for b in before
+           if b["kind"] == "marker" and MARKER_ID.match(b["text"])}
+    for j in range(j1, j2 - 1):
+        m = MARKER_ID.match(after[j]["text"]) if after[j]["kind"] == "marker" else None
+        nxt = after[j + 1]
+        if not m or nxt["kind"] != "code block" or nxt["line"] != after[j]["end"] + 1:
+            continue
+        aid = m.group(1)
+        asset = assets.get(aid)
+        if aid in had or aid not in asked or not asset or not isinstance(asset.get("content"), str):
+            continue
+        if fence_body(nxt["text"]) == content_lines(asset["content"]):
+            ok.update((j, j + 1))
+    return ok
+
+
+def scope_problems(before, after, rows, stance_shas, keep=(), brief=None):
     hit, lineless = pointed(before, rows, stance_shas, keep)
 
     def allowed_break(i):
@@ -302,8 +367,16 @@ def scope_problems(before, after, rows, stance_shas, keep=()):
             border = [k for k in (i1 - 1, i1) if 0 <= k < len(before)] + old
             ok = any(k in hit for k in border)
             has_unit = any(after[j]["type"] != "break" for j in range(j1, j2))
+            placed = placed_assets(after, j1, j2, before, rows, brief)
             for j in range(j1, j2):
                 a = after[j]
+                if j in placed:
+                    continue
+                if a["kind"] == "code block":
+                    what, text = describe(a)
+                    out.append("new %s of the new draft is no code asset a finding asks for, placed as the brief "
+                               "holds it under its marker: %s" % (what, text))
+                    continue
                 if ok or (lineless and has_unit):
                     continue
                 if a["type"] == "break":
@@ -361,7 +434,13 @@ def read_dropped(path):
 
 
 def main(argv):
-    stance = None
+    stance, brief_path = None, None
+    if "--brief" in argv:
+        i = argv.index("--brief")
+        if i + 1 >= len(argv):
+            sys.stderr.write(__doc__)
+            return 2
+        brief_path, argv = argv[i + 1], argv[:i] + argv[i + 2:]
     if "--stance" in argv:
         i = argv.index("--stance")
         stance, argv = argv[i + 1:], argv[:i]
@@ -384,12 +463,13 @@ def main(argv):
             stance_shas = {r.get("text_sha") for r in (art.get("map", []) if isinstance(art, dict) else [])
                            if any(str(x).startswith("O") for x in r.get("facts", []))}
             dropped = read_dropped(stance[2])
+        brief = load_json(brief_path, "brief") if brief_path else None
         before, after = blocks(draft_before), blocks(draft_after)
         old_text, new_text = open(draft_before).read(), open(draft_after).read()
     except CannotCheck as e:
         print("scope_check: cannot check: %s" % e)
         return 2
-    out = scope_problems(before, after, rows, stance_shas, keep)
+    out = scope_problems(before, after, rows, stance_shas, keep, brief)
     old_flat, new_flat, gone = flat(old_text), flat(new_text), {flat(d) for d in dropped}
     for sid, k in keep:
         if flat(k) not in old_flat or flat(k) in new_flat:
