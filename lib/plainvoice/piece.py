@@ -833,8 +833,8 @@ def validate_brief(brief, root, store=None):
     for a in assets:
         if _nonempty(a.get("near")) and a["near"] not in near:
             W("asset %s near %s is not an outline id or heading" % (a["id"], _shown(a["near"])))
-    # A may fact belongs in a section when the writer has room for it, and in none when the brief leaves its
-    # place open, so only a must fact that no section routes is worth a warning.
+    # A may fact belongs in a section when the writer has room for it. It belongs in none when the brief leaves
+    # its place open. So only a must fact that no section routes is worth a warning.
     must_ids = {f["id"] for f in facts if f.get("weight", "must") == "must"}
     for f in sorted(must_ids - used_f):
         W("fact %s is in no outline section" % f)
