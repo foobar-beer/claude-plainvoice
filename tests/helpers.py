@@ -61,3 +61,27 @@ def run_pv(*args, env=None, cwd=None, input=None):
             e[k] = v
     return subprocess.run([sys.executable, str(PV)] + [str(a) for a in args], capture_output=True, text=True,
                           env=e, cwd=cwd, input=input, timeout=120)
+
+
+def slack():
+    """Seconds a wall-clock bound may add on top of the limit it checks, from a calibration run now.
+
+    A test of a time limit has to read the wall clock, since the limit is
+    one. What every timed path also pays at the current load (a fresh
+    interpreter, importing plainvoice, one bounded read in a worker) is
+    measured here, in the same test, twice. The bound grows by three times
+    the slower of the two, since the load can rise between the calibration
+    and the run it covers. On an idle machine that is about a second. A run
+    at a load of 50 gets the room it needs. A limit that is not kept at all
+    still fails by the whole of the limit.
+    """
+    import time
+    code = ("import sys; sys.path.insert(0, %r); from plainvoice import cli; "
+            "from plainvoice.check import check_text_bounded; check_text_bounded('Fine.', seconds=30)"
+            % str(ROOT / "lib"))
+    took = []
+    for _ in range(2):
+        started = time.monotonic()
+        subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=120)
+        took.append(time.monotonic() - started)
+    return 3 * max(took)

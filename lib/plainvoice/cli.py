@@ -12,9 +12,15 @@ traceback of an unexpected one.
 
 Every command runs in a worker process under limits.command_seconds. Each
 read in it runs under limits.check_seconds (see bound for exactly what that
-guarantees). A command that runs out of time, or in which a read ran out of
-time or failed, never exits 0: check-like commands (pv check, pv voice
-validate) exit 1 and the others 2.
+guarantees). A command that runs out of time, or whose own input (the
+draft, the file it was given) could not be read in time, never exits 0.
+When the file itself could not be opened or read (a missing file, a named
+pipe nothing writes to) every command exits 2. When the file was read but
+reading through its text ran out of time, check-like commands (pv check, pv
+voice validate) exit 1 with a U-TIMEOUT finding and the others 2. A
+corpus file of the voice that cannot be read in time is left out of the
+habits with a warning that names it; the command keeps the exit code of
+what it did read.
 """
 
 import argparse
@@ -65,8 +71,28 @@ def _warn_left_out():
 
 
 def _read(path):
-    """A text file as UTF-8, line endings kept, BOM dropped."""
-    return C.read_draft(path)[0]
+    """A text file as UTF-8, line endings kept, BOM dropped, read under limits.check_seconds.
+
+    A named pipe with no writer or a device that never ends stops the read in
+    time, never the command (see check.read_draft).
+    """
+    return run_read(path, C.read_draft, path)[0]
+
+
+_DRAFTS = {}  # path: (text, sha) of each draft this worker has read, for the report of a stopped check
+
+
+def _read_draft(path):
+    """(text, sha) of the draft of pv check, read once under limits.check_seconds.
+
+    The watching process hears that the read finished and the file's sha, so
+    a report it writes after a stop (see _reread) never reads a pipe or a
+    device again.
+    """
+    text, sha = run_read(path, C.read_draft, path)
+    _DRAFTS[path] = (text, sha)
+    bound.emit({"t": "draft", "path": path, "sha": sha})
+    return text, sha
 
 
 def store_for(args, must_exist=True):
@@ -197,10 +223,14 @@ def cmd_voice_validate(args):
 def cmd_voice_metrics(args):
     s = store_for(args)
     m = s.compute_metrics()
+    # The metrics measure every confirmed file; the habits can leave one out. Say which, so the two agree.
+    left = sorted(s.habit_left_out())
     if args.json:
-        out(json.dumps(m, indent=2))
+        out(json.dumps(dict(m, habits_left_out=left), indent=2))
         return 0
-    out("corpus %d files, sha %s" % (m["n_files"], m["corpus_sha"][:12]))
+    out("corpus %d files, sha %s; the metrics count every file" % (m["n_files"], m["corpus_sha"][:12]))
+    if left:
+        out("the habits leave out %s (pv voice show says why)" % ", ".join(left))
     out(M.render(m["metrics"]))
     if (m["metrics"]["n_sentences"] or 0) < M.LOW_CONFIDENCE_SENTENCES:
         out("")
@@ -227,6 +257,7 @@ def cmd_voice_show(args):
             "flags": sum(1 for i in items if i["_kind"] == "flag"), "heldout": held,
             "rules": [r["id"] for r in s.rules()],
             "metrics": "missing" if m is None else ("stale" if stale else "current"),
+            "metrics_files": m.get("n_files") if isinstance(m, dict) else None,
             "floor": d["floor"], "left_out": [{"file": f, "note": n} for f, n in sorted(left_out.items())]}
     for f, n in sorted(left_out.items()):
         warn(n)
@@ -243,7 +274,11 @@ def cmd_voice_show(args):
         out("left out: %s" % n)
     out("teach: %d pairs, %d flags, %d held-out" % (info["pairs"], info["flags"], held))
     out("rules: %d (%s)" % (len(info["rules"]), ", ".join(info["rules"])))
-    out("metrics: %s" % info["metrics"])
+    if info["metrics_files"] is not None:
+        out("metrics: %s, from %d files%s" % (info["metrics"], info["metrics_files"],
+                                             ", the files left out of the habits too" if left_out else ""))
+    else:
+        out("metrics: %s" % info["metrics"])
     fl = d["floor"]
     out("floor: long_dash %s, attribution %s, comma_before_and %s, colon_as_dash %s, spelling %s"
         % tuple(json.dumps(fl[k]) for k in ("long_dash", "attribution", "comma_before_and", "colon_as_dash",
@@ -667,7 +702,7 @@ def cmd_check(args):
     if bad:
         raise PvError("unknown code %s for --only; pv check --explain lists them" % ", ".join(bad))
     lines = _lines(args.lines) if args.lines else None
-    text, sha = C.read_draft(args.draft)
+    text, sha = _read_draft(args.draft)
     store, note = check_store(args)
     res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
                              voice_rules=not getattr(args, "no_voice", False), _share=True)
@@ -787,22 +822,24 @@ def _limits(args):
     return C.check_seconds(dials), C.command_seconds(dials)
 
 
-def _stopped_check(args, code, message, label, line, rows=()):
+def _stopped_check(args, code, message, label, line, rows=(), draft=None):
     """The report of a pv check stopped before its own.
 
     It holds the findings in rows and one block finding about the read.
+    draft is (text, sha) of the draft when it was read, or None; this never
+    reads the draft itself, so a pipe or a device it came from is not read
+    a second time without a limit. Without the text the finding has no
+    excerpt.
     """
-    try:
-        text, sha = C.read_draft(args.draft)
-    except PvError:
-        return
+    text, sha = draft or ("", None)
     if label != args.draft:
         line = 1
-        if label:
-            message += "; the draft was not read"
     fix = TIMEOUT_FIX_COMMAND if code == "U-TIMEOUT" else "check again; if it stops again, report the draft"
     if code == "U-TIMEOUT" and label == args.draft and message.startswith("pv could not read"):
         fix = C.TIMEOUT_FIX
+    elif code == "U-TIMEOUT" and label and label.startswith("corpus file "):
+        from .voice import FAIL_HINT
+        fix = FAIL_HINT
     res = C.stopped_result(text, code, message, fix, line, rows, path=args.draft, source_sha=sha)
     if args.json:
         payload = res.to_json()
@@ -810,6 +847,41 @@ def _stopped_check(args, code, message, label, line, rows=()):
         out(C.dumps(payload))
     else:
         out(res.render())
+
+
+def _stop_finding(args, stop):
+    """The message of the U-TIMEOUT finding of a pv check that stop ended, after its draft file was read.
+
+    It names what pv was reading when the limit came, the draft or a corpus
+    file of the voice, so the fix goes to the right file.
+    """
+    if stop.label and stop.label != args.draft:
+        if stop.kind == "command":
+            return ("pv ran out of the %s seconds this command may take (limits.command_seconds) while reading "
+                    "%s, so the draft was not checked" % (bound._num(stop.seconds), bound.describe(stop.label, stop.line)))
+        return "pv could not read %s in %s seconds, so the draft was not checked" % (
+            bound.describe(stop.label, stop.line), bound._num(stop.seconds))
+    if stop.kind == "command":
+        return _command_finding(stop)
+    return C.timeout_message(stop.seconds, stop.line)
+
+
+def _reread(path, sha):
+    """(text, sha) of a draft the worker read before it was stopped, read again here, or None.
+
+    Only a regular file is read again, only when it still has the sha the
+    worker read, so a named pipe or a device is never read twice.
+    """
+    import stat
+    if sha is None:
+        return None
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        text, now = C.read_draft(path)
+    except (PvError, OSError, MemoryError):
+        return None
+    return (text, now) if now == sha else None
 
 
 TIMEOUT_FIX_COMMAND = "raise limits.command_seconds, or check a shorter draft"
@@ -833,13 +905,14 @@ def main(argv=None, started=None):
     p = build_parser()
     args = p.parse_args(argv)
     if not getattr(args, "func", None):
-        p.print_help()
+        p.print_help(sys.stderr)  # a usage error, so on standard error like argparse's own
         return 2
     if bound.in_worker():
         return dispatch(args)
     check_s, command_s = _limits(args)
     printed = []
     rows = []  # the finished findings of pv check, kept for a report if the worker is stopped
+    drafts = {}  # path: sha of each draft the worker finished reading
     closed = []  # set once the reader of standard output has gone, as in 'pv check d.md | head -1'
 
     def write_out(text):
@@ -858,6 +931,8 @@ def main(argv=None, started=None):
             sys.stderr.write(m["s"])
         elif m["t"] == "part":
             C.rows_from(m, rows)
+        elif m["t"] == "draft":
+            drafts[m["path"]] = m["sha"]
     try:
         o = bound.run_job({"kind": "command", "argv": argv, "args": args}, relay, command_s, check_s,
                           signals=True, started=started)
@@ -891,11 +966,13 @@ def main(argv=None, started=None):
     else:
         msg, code = o.crash_message(), "U-ERROR"
     err("pv: " + msg)
+    if args.func is cmd_check and args.draft and args.draft not in drafts:
+        return 2  # the draft file itself could not be read, as when it is missing (see _read_draft)
     if args.func is cmd_check and args.draft and not printed:
+        draft = _reread(args.draft, drafts.get(args.draft))
         if code == "U-TIMEOUT":
-            msg = _command_finding(o.stop) if o.stop.kind == "command" else C.timeout_message(o.stop.seconds,
-                                                                                               o.stop.line)
-        _stopped_check(args, code, msg, o.label, o.line, rows if o.label == args.draft else ())
+            msg = _stop_finding(args, o.stop)
+        _stopped_check(args, code, msg, o.label, o.line, rows if o.label == args.draft and draft else (), draft)
     return _stop_code(args)
 
 
@@ -929,8 +1006,10 @@ def dispatch(args):
         _warn_left_out()
         err("pv: " + s.message())
         if args.func is cmd_check and args.draft:
-            msg = _command_finding(s) if s.kind == "command" else C.timeout_message(s.seconds, s.line)
-            _stopped_check(args, "U-TIMEOUT", msg, s.label, s.line)
+            draft = _DRAFTS.get(args.draft)
+            if draft is None:
+                return 2  # the draft file itself could not be read, as when it is missing
+            _stopped_check(args, "U-TIMEOUT", _stop_finding(args, s), s.label, s.line, draft=draft)
         return _stop_code(args)
     except MemoryError as e:
         # Like any other crash of the reader. The command says so in one line; pv check also gives a U-ERROR
@@ -942,7 +1021,9 @@ def dispatch(args):
         _warn_left_out()
         err("pv: " + msg)
         if args.func is cmd_check and args.draft:
-            _stopped_check(args, "U-ERROR", msg, label, line)
+            if args.draft not in _DRAFTS:
+                return 2
+            _stopped_check(args, "U-ERROR", msg, label, line, draft=_DRAFTS.get(args.draft))
         return _stop_code(args)
     except PvError as e:
         err("pv: %s" % e)

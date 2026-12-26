@@ -47,6 +47,169 @@ class StoreJSONError(PvError, ValueError):
     """A store file that does not parse. Its message names the file."""
 
 
+class StoreShapeError(StoreJSONError):
+    """A store file that parses but holds the wrong kind of value. Its message names the file and the field."""
+
+
+def _what(v):
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true or false"
+    if isinstance(v, (int, float)):
+        return "a number"
+    if isinstance(v, str):
+        return "a string"
+    return "a list" if isinstance(v, list) else "an object"
+
+
+def _bad(file, field, want, got):
+    raise StoreShapeError("%s %s must be %s, not %s; fix it or run pv voice validate"
+                          % (file, field, want, _what(got)) if field else
+                          "%s must be %s, not %s; fix it or run pv voice validate" % (file, want, _what(got)))
+
+
+def _strings(file, field, v):
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        _bad(file, field, "a list of strings", v)
+
+
+def _shape_fields(file, where, obj, text=(), lists=(), objects=()):
+    for k in text:
+        if k in obj and obj[k] is not None and not isinstance(obj[k], str):
+            _bad(file, "%s%s" % (where, k), "a string", obj[k])
+    for k in lists:
+        if k in obj:
+            _strings(file, "%s%s" % (where, k), obj[k])
+    for k in objects:
+        if k in obj and not isinstance(obj[k], dict):
+            _bad(file, "%s%s" % (where, k), "an object", obj[k])
+
+
+def shape_voice(v):
+    """v, the content of voice.json, when it has the shape pv reads; else StoreShapeError."""
+    if not isinstance(v, dict):
+        _bad("voice.json", "", "an object", v)
+    _shape_fields("voice.json", "", v, text=("schema", "name", "language", "summary", "smoothing", "created",
+                                              "updated"), objects=("registers",))
+    for k, line in (v.get("registers") or {}).items():
+        if not isinstance(line, str):
+            _bad("voice.json", "registers.%s" % k, "a string", line)
+    return v
+
+
+def shape_index(idx):
+    """idx, the content of corpus/index.json, when it has the shape pv reads; else StoreShapeError."""
+    f = "corpus/index.json"
+    if not isinstance(idx, list):
+        _bad(f, "", "a list", idx)
+    for n, e in enumerate(idx, 1):
+        where = "entry %d" % n
+        if not isinstance(e, dict):
+            _bad(f, where, "an object", e)
+        name = e.get("file")
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name or name.startswith("."):
+            raise StoreShapeError("%s %s file must be a plain file name inside corpus/; fix it or run pv voice "
+                                  "validate" % (f, where))
+        _shape_fields(f, where + " ", e, text=("provenance", "register", "date", "note", "from_pair", "sha256"))
+        if "confirmed" in e and not isinstance(e["confirmed"], bool):
+            _bad(f, where + " confirmed", "true or false", e["confirmed"])
+    return idx
+
+
+def shape_items(items, file):
+    """items, the lines of pairs.jsonl or flags.jsonl, when they have the shape pv reads; else StoreShapeError."""
+    for n, it in enumerate(items, 1):
+        where = "line %d" % n
+        if not isinstance(it, dict):
+            _bad(file, where, "an object", it)
+        if not isinstance(it.get("id"), str):
+            _bad(file, where + " id", "a string", it.get("id"))
+        _shape_fields(file, where + " ", it, text=("machine", "own", "text", "rewrite", "comment", "why", "source",
+                                                   "date", "split", "fidelity", "draft"),
+                      lists=("labels", "rule_ids"), objects=("capture",))
+        if "seq" in it and (isinstance(it["seq"], bool) or not isinstance(it["seq"], int)):
+            _bad(file, where + " seq", "a whole number", it["seq"])
+        cap = it.get("capture")
+        if isinstance(cap, dict):
+            _shape_fields(file, where + " capture.", cap, text=("at", "mode", "used"), lists=("check_codes",))
+    return items
+
+
+def shape_rules(rules):
+    """rules, the content of rules.json, when it has the shape pv reads; else StoreShapeError."""
+    f = "rules.json"
+    if not isinstance(rules, list):
+        _bad(f, "", "a list", rules)
+    for n, r in enumerate(rules, 1):
+        if not isinstance(r, dict):
+            _bad(f, "entry %d" % n, "an object", r)
+        where = "rule %s " % r["id"] if isinstance(r.get("id"), str) else "entry %d " % n
+        if not isinstance(r.get("id"), str):
+            _bad(f, where + "id", "a string", r.get("id"))
+        _shape_fields(f, where, r, text=("title", "statement", "kind", "severity", "scope", "origin", "detector",
+                                         "date"), lists=("examples_bad", "examples_good"))
+        pats = r.get("patterns", [])
+        if not isinstance(pats, list):
+            _bad(f, where + "patterns", "a list", pats)
+        for k, p in enumerate(pats, 1):
+            if not isinstance(p, dict):
+                _bad(f, where + "pattern %d" % k, "an object", p)
+            if not isinstance(p.get("regex"), str):
+                _bad(f, where + "pattern %d regex" % k, "a string", p.get("regex"))
+            _shape_fields(f, where + "pattern %d " % k, p, text=("flags", "note"))
+    return rules
+
+
+# The dials sections the core reads. The others (facts, external, models) belong to the piece workspace,
+# which checks its own.
+_CORE_DIALS = ("floor", "rhythm", "contrast", "personification", "lexicon", "severity", "limits")
+
+
+def shape_dials(raw):
+    """raw, the content of dials.json, when it has the shape pv reads; else StoreShapeError.
+
+    Each dial the core reads must be the kind of value its default is: a
+    number (never true or false), a string, true or false, a list of strings
+    or a section. A string dial whose default is null may be null. Ranges
+    are for pv voice validate and the code that reads the dial.
+    """
+    f = "dials.json"
+    if not isinstance(raw, dict):
+        _bad(f, "", "an object", raw)
+    from .check import default_dials
+    defaults = default_dials()
+    for sec in _CORE_DIALS:
+        if sec not in raw:
+            continue
+        v = raw[sec]
+        if not isinstance(v, dict):
+            _bad(f, sec, "an object", v)
+        if sec == "severity":
+            for code, val in v.items():
+                if not isinstance(val, str):
+                    _bad(f, "severity.%s" % code, "a string", val)
+            continue
+        for key, val in v.items():
+            if key not in defaults[sec]:
+                continue  # pv voice validate warns about a key pv does not know
+            want = defaults[sec][key]
+            field = "%s.%s" % (sec, key)
+            if isinstance(want, bool):
+                if not isinstance(val, bool):
+                    _bad(f, field, "true or false", val)
+            elif isinstance(want, (int, float)):
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or val != val or val in (
+                        float("inf"), float("-inf")):
+                    _bad(f, field, "a number", val)
+            elif isinstance(want, list):
+                _strings(f, field, val)
+            elif want is None or isinstance(want, str):
+                if not isinstance(val, str) and not (want is None and val is None):
+                    _bad(f, field, "a string", val)
+    return raw
+
+
 def now():
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -408,23 +571,27 @@ class Store:
                         raise StoreJSONError("%s is not valid JSON: %s" % (Path(path).name, e))
         return out
 
+    # Every command reads the store through these, so a file of the wrong shape is one message that names
+    # the file and the field, never a crash further in. pv voice validate reads the files as they are and
+    # lists every problem.
     def voice(self):
-        return self._json(self.voice_file, {})
+        return shape_voice(self._json(self.voice_file, {}))
 
     def index(self):
-        return self._json(self.index_file, [])
+        return shape_index(self._json(self.index_file, []))
 
     def pairs(self):
-        return self._jsonl(self.pairs_file)
+        return shape_items(self._jsonl(self.pairs_file), "pairs.jsonl")
 
     def flags(self):
-        return self._jsonl(self.flags_file)
+        return shape_items(self._jsonl(self.flags_file), "flags.jsonl")
 
     def rules(self):
-        return self._json(self.rules_file, [])
+        return shape_rules(self._json(self.rules_file, []))
 
     def dials_override(self):
-        d = dict(self._json(self.dials_file, {}) or {})
+        raw = self._json(self.dials_file, {})
+        d = dict(shape_dials(raw))
         d.pop("schema", None)
         return d
 
@@ -482,7 +649,7 @@ class Store:
         if not self.exists():
             return ["no voice.json at %s" % self.path], []
         try:
-            v = self.voice()
+            v = self._json(self.voice_file, {})
         except ValueError as e:
             return [str(e) if isinstance(e, StoreJSONError) else "voice.json is not valid JSON: %s" % e], []
         if not isinstance(v, dict):
@@ -505,7 +672,7 @@ class Store:
         # Rules first, so items can refer to them.
         rule_ids = set()
         try:
-            rules = self.rules()
+            rules = self._json(self.rules_file, [])
         except ValueError as e:
             rules = []
             E(str(e) if isinstance(e, StoreJSONError) else "rules.json is not valid JSON: %s" % e)
@@ -519,7 +686,7 @@ class Store:
 
         # Corpus.
         try:
-            idx = self.index()
+            idx = self._json(self.index_file, [])
         except ValueError as e:
             idx = []
             E(str(e) if isinstance(e, StoreJSONError) else "corpus/index.json is not valid JSON: %s" % e)
@@ -617,8 +784,16 @@ class Store:
             errors.extend(e2)
             warnings.extend(w2)
 
+        # Corpus files the last read of the habits left out. This reads no file through the detectors.
+        if not errors:
+            try:
+                for _, note in sorted(self.habit_left_out().items()):
+                    W(note)
+            except (OSError, ValueError, PvError):
+                pass
+
         # Metrics.
-        if self.metrics_file.exists():
+        if self.metrics_file.exists() and not errors:
             try:
                 m = self.metrics()
                 if not isinstance(m, dict) or not all(k in m for k in ("corpus_sha", "computed_at", "metrics")):
@@ -627,6 +802,13 @@ class Store:
                     W("metrics.json is stale; run pv voice metrics")
             except ValueError as e:
                 E(str(e) if isinstance(e, StoreJSONError) else "metrics.json is not valid JSON: %s" % e)
+        if not errors:
+            # The shape every command reads the store through (see Store.voice), so valid means usable.
+            for f in (self.voice, self.index, self.pairs, self.flags, self.rules, self.dials_override):
+                try:
+                    f()
+                except StoreJSONError as e:
+                    E(str(e))
         return errors, warnings
 
     # Mutation
@@ -834,7 +1016,11 @@ class Store:
         self._require()
         from .check import default_dials
         parts = key.split(".")
-        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS}) or {"schema": SCHEMA_DIALS}
+        raw = self._json(self.dials_file, {"schema": SCHEMA_DIALS})
+        if raw is None:
+            raw = {"schema": SCHEMA_DIALS}
+        if not isinstance(raw, dict):
+            _bad("dials.json", "", "an object", raw)
         if parts[0] == "severity":
             # The severity section is a map keyed by detector code, as in severity.C-NOTBUT. Null removes a key.
             if len(parts) != 2:
@@ -861,8 +1047,12 @@ class Store:
         if isinstance(node, dict):
             raise PvError("%s is a section; set one key inside it" % key)
         cur = raw
-        for part in parts[:-1]:
-            cur = cur.setdefault(part, {})
+        for n, part in enumerate(parts[:-1]):
+            if cur.get(part) is None:
+                cur[part] = {}  # a section set to null holds nothing to keep
+            cur = cur[part]
+            if not isinstance(cur, dict):
+                _bad("dials.json", ".".join(parts[:n + 1]), "an object", cur)
         cur[parts[-1]] = value
         with Txn(self) as t:
             t.write(self.dials_file, _json_bytes(raw))
@@ -1061,11 +1251,12 @@ class Store:
             sub(u.para)["words"] += u.words
         for u in metric_sentences(doc):
             sub(u.para)["sentences"] += 1
-        for kind, start, _, _ in triads(Ctx(doc, merged, include_quotes=True)):
+        ctx = Ctx(doc, merged, include_quotes=True)
+        for kind, start, _, _ in triads(ctx):  # offsets into the reading view, ctx.full
             if kind == "list":
-                sub(para_at(doc, start))["triads"] += 1
+                sub(para_at(ctx.full, start))["triads"] += 1
             elif kind == "verbs":
-                sub(para_at(doc, start))["vtriads"] += 1
+                sub(para_at(ctx.full, start))["vtriads"] += 1
         for h in res.hits:
             sp = sub(para_at(doc, h.start))
             sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
@@ -1307,11 +1498,12 @@ def validate_rule(r, seen_ids):
             if not isinstance(p, dict) or not isinstance(p.get("regex"), str):
                 errs.append("%s pattern needs a regex string" % where)
                 continue
-            if not set(p.get("flags") or "") <= set("imsx"):
+            flags = p.get("flags") or ""
+            if not isinstance(flags, str) or not set(flags) <= set("imsx"):
                 errs.append("%s pattern flags may only use i, m, s and x" % where)
             try:
                 re.compile(p["regex"])
-            except re.error as e:
+            except (re.error, OverflowError, RecursionError, ValueError) as e:
                 errs.append("%s pattern %r does not compile: %s" % (where, p["regex"], e))
             else:
                 if re.fullmatch(p["regex"], "") is not None:

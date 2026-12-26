@@ -179,7 +179,7 @@
     "needless to say",
     "it(?:'s| is) (?:important|essential|crucial|vital|key) to (?:note|remember|understand|recognize|keep in mind)",
     "it(?:'s| is) no secret",
-    "unpack(?:s|ed|ing)?",
+    "unpack(?:s|ed|ing)? (?:the |this |that |these |those |its |their |what |how |why )?(?:ideas?|concepts?|questions?|issues?|meanings?|implications?|nuances?|layers?|complexit(?:y|ies)|arguments?|claims?|themes?|topics?|problems?|narratives?|dynamics?|tensions?|assumptions?|findings?|results?)",
     "break(?:s|ing)? (?:it|this|that|things) down",
     "a closer look",
     "game plan",

@@ -30,12 +30,14 @@ masked  floor with every token longer than MAX_TOKEN replaced by the code
 
 Inside a paragraph, a heading, a list item or a quote a single line break is
 whitespace. Everything between the end of one line's content and the start
-of the next (the break, an indent, a quote's '>') is a space in struct, floor
-and masked, the same length as what it replaces, so a wrapped block reads
-exactly like the block on one line. The detectors read any run of blanks
-where a pattern has a space (detect.flex_spaces) and measure lengths with
-each run counted once (Squeeze), so the width a draft is wrapped at changes
-no unit and no finding.
+of the next (the break, an indent, a quote's '>', the two spaces or the
+backslash of a hard break) is a gap. In struct, floor and masked a gap is
+spaces, the same length as what it replaces, so the offsets of the four
+views still agree. The detectors read Doc.reading, the same document with
+each gap one space, as a renderer shows it: there a wrapped block is the
+block on one line, character for character. No pattern is rewritten to
+reach across a break, so an author's rule means what it says. Every
+offset maps back through the reading view to the file.
 
 A sentence ends at '.', '?', '!' or an ellipsis, after any closing quotes
 and brackets, when the next word starts a sentence and the word before the
@@ -58,6 +60,7 @@ prose; the detectors leave it to the floor and report it once (U-TOOLONG).
 import bisect
 import re
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 
 CODE_CH = "\ue000"
 URL_CH = "\ue001"
@@ -121,8 +124,8 @@ ABBREV_BEFORE_DIGIT = {"no", "nos", "nr", "p", "art", "para", "ex", "v", "ver"}
 
 # Whitespace after a quote marker belongs to that marker, so no two runs of [ \t]* sit side by side to
 # backtrack against each other on a long indent.
-RE_FENCE_OPEN = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})(.*)$")
-RE_FENCE_CLOSE = re.compile(r"^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*$")
+RE_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+RE_FENCE_CLOSE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
 RE_ATX = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)")
 RE_SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
 RE_HR = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
@@ -263,22 +266,23 @@ class Doc:
         return bisect.bisect_right(self.line_starts, offset)
 
     @property
-    def squeeze(self):
-        """Squeeze of source with the markup between the lines of a block (gaps) read as blanks, so a length
-        is measured the same on a wrapped draft, quoted or not, as on the draft on one line."""
-        sq = self.__dict__.get("_squeeze")
-        if sq is None:
-            src, parts, at = self.source, [], 0
-            for a, b in self.gaps:
-                parts += [src[at:a], " " * (b - a)]
-                at = b
-            parts.append(src[at:])
-            sq = self._squeeze = Squeeze("".join(parts))
-        return sq
+    def reading(self):
+        """This document as the detectors read it, with each gap one space (see ReadingDoc)."""
+        r = self.__dict__.get("_reading")
+        if r is None:
+            r = self._reading = ReadingDoc(self) if self.gaps else self
+        return r
 
     @property
     def normalized(self):
         return self.source is not self.original and self.source != self.original
+
+    def to_src(self, i):
+        """The offset in the segmented text (source) of offset i of this view, which is i (see ReadingDoc)."""
+        return i
+
+    def to_src_end(self, e):
+        return e
 
     def to_orig(self, i):
         """The offset in the original text of normalized offset i (a start)."""
@@ -331,57 +335,102 @@ class Doc:
         return out
 
 
-RE_BLANK_RUN = re.compile(r"\s{2,}")
+class ReadingDoc(Doc):
+    """A Doc with every gap between the lines of a block (see segment) read as one space.
 
-
-class Squeeze:
-    """Offsets in a text measured as if every run of blanks in it were one character.
-
-    A pattern whose spaces read any run of blanks (see flex_spaces) can match
-    more characters than its width. Measured this way it never does, since
-    each run it reads counts once. at maps a real offset to a squeezed one, lo
-    and hi map a squeezed offset back to the first and the last real offset
-    at it. A text without a run of two blanks squeezes to itself.
+    A renderer shows a soft break, the indent after it and a quote's '>' as
+    one blank. So does this view, where a wrapped block is exactly the block
+    on one line, in source, struct, floor and masked alike. Units and blocks
+    keep their kinds, lines and words; their offsets are into this view.
+    to_src and to_src_end map an offset back to base (the segmented
+    document) and to_orig to the file as given, so a line number and an
+    excerpt are always the file's own.
     """
 
-    def __init__(self, text):
-        self.n = len(text)
-        self.s, self.e, self.cs, self.cum = [], [], [], [0]
-        for m in RE_BLANK_RUN.finditer(text):
-            self.cs.append(m.start() - self.cum[-1])
-            self.s.append(m.start())
-            self.e.append(m.end())
-            self.cum.append(self.cum[-1] + m.end() - m.start() - 1)
+    def __init__(self, base):
+        super().__init__("", base.original)
+        self.base = base
+        self._gs, self._ge, self._gr = [], [], []
+        shrink = 0
+        for a, b in base.gaps:
+            self._gs.append(a)
+            self._ge.append(b)
+            self._gr.append(a - shrink)
+            shrink += b - a - 1
+        for name in ("source", "struct", "floor", "masked"):
+            setattr(self, name, self._collapse(getattr(base, name)))
+        self.line_starts = [self.to_read(x) for x in base.line_starts]
+        self.comments = [self.span(a, b) for a, b in base.comments]
+        self.url_spans = [self.span(a, b) for a, b in base.url_spans]
+        self.gaps = [(g, g + 1) for g in self._gr]
+        self.front_matter = self.span(*base.front_matter) if base.front_matter else None
+        self.warnings = base.warnings
+        self.lowercase = base.lowercase
+        units = {}
+        for u in base.units:
+            a, b = self.span(u.start, u.end)
+            units[id(u)] = dc_replace(u, start=a, end=b)
+        self.units = [units[id(u)] for u in base.units]
+        self.blocks = []
+        for b in base.blocks:
+            self.blocks.append(dc_replace(
+                b, lines=[(ln, self.to_read(cs), self.to_read_end(ce)) for ln, cs, ce in b.lines],
+                raw_start=self.to_read(b.raw_start) if b.raw_start >= 0 else b.raw_start,
+                units=[units[id(u)] for u in b.units],
+                alt=self.span(*b.alt) if b.alt else None, title=self.span(*b.title) if b.title else None))
 
-    def at(self, x):
-        i = bisect.bisect_right(self.s, x) - 1
-        if i < 0:
-            return x
-        if x >= self.e[i]:
-            return x - self.cum[i + 1]
-        return self.cs[i] + (x > self.s[i])
+    def _collapse(self, view):
+        parts, at = [], 0
+        for a, b in zip(self._gs, self._ge):
+            parts += [view[at:a], " "]
+            at = b
+        parts.append(view[at:])
+        return "".join(parts)
 
-    def lo(self, c):
-        """The first real offset at squeezed offset c or after it."""
-        i = bisect.bisect_left(self.cs, c) - 1
-        if i < 0:
-            x = c
-        elif c == self.cs[i] + 1:
-            x = self.s[i] + 1
-        else:
-            x = self.e[i] + c - self.cs[i] - 1
-        return min(max(x, 0), self.n)
+    @property
+    def reading(self):
+        return self
 
-    def hi(self, c):
-        """The last real offset at squeezed offset c or before it."""
-        i = bisect.bisect_right(self.cs, c) - 1
-        if i < 0:
-            x = c
-        elif c == self.cs[i]:
-            x = self.s[i]
-        else:
-            x = self.e[i] + c - self.cs[i] - 1
-        return min(max(x, 0), self.n)
+    def to_read(self, s):
+        """The offset in this view of offset s in base. An offset inside a gap maps to just past its space."""
+        k = bisect.bisect_right(self._gs, s) - 1
+        if k < 0:
+            return s
+        if s < self._ge[k]:
+            return self._gr[k] + (s > self._gs[k])
+        return self._gr[k] + 1 + s - self._ge[k]
+
+    def to_read_end(self, e):
+        """The offset in this view that ends a span ending at offset e in base."""
+        return self.to_read(e - 1) + 1 if e > 0 else 0
+
+    def span(self, a, b):
+        return self.to_read(a), max(self.to_read(a), self.to_read_end(b))
+
+    def to_src(self, r):
+        """The offset in base of offset r in this view. A gap's space maps to the start of the gap."""
+        k = bisect.bisect_right(self._gr, r) - 1
+        if k < 0:
+            return r
+        if r == self._gr[k]:
+            return self._gs[k]
+        return self._ge[k] + r - self._gr[k] - 1
+
+    def to_src_end(self, e):
+        return self.to_src(e - 1) + 1 if e > 0 else 0
+
+    def line_of(self, offset):
+        return self.base.line_of(self.to_src(offset))
+
+    def to_orig(self, i):
+        return self.base.to_orig(self.to_src(i))
+
+    def to_orig_end(self, e):
+        return self.base.to_orig_end(self.to_src_end(e))
+
+    @property
+    def normalized(self):
+        return self.base.normalized
 
 
 def count_words(text):
@@ -471,10 +520,6 @@ def _paren_pairs(s):
 def _quote_spans(s):
     pos = [i for i, c in enumerate(s) if c == '"']
     return [(pos[i], pos[i + 1]) for i in range(0, len(pos) - 1, 2)]
-
-
-def _inside(p, spans):
-    return any(a < p <= b for a, b in spans)
 
 
 class _Cover:
@@ -598,8 +643,8 @@ def sentence_per_line(masked, lines):
     or an initial (Dr., e.g., etc., J.) does not count. Two such line ends
     are the least that tell a habit from chance, so 'Fifth Ave.' at the end of
     the first of two lines does not end a sentence. A wrapped paragraph
-    passes only when every one of its line breaks falls after a sentence,
-    and then the extra ends fall where sentences end anyway.
+    passes only when every one of its line breaks falls after a sentence.
+    Then the extra ends fall where sentences end anyway.
     """
     if len(lines) < 3:
         return False
@@ -683,15 +728,40 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None, lowercase=False, li
     return spans
 
 
-def _fence_indent(text, at):
-    """The columns of indent before a fence marker at text[at], past any quote markers, a tab counting four."""
-    pre = text[:at]
-    q = pre.rfind(">")
-    if q >= 0:
-        pre = pre[q + 1:]
-        if pre.startswith(" "):
-            pre = pre[1:]
-    return len(pre.replace("\t", "    "))
+RE_GAP = re.compile(r"[ \t]*")
+
+
+def _cols(text):
+    """The columns of the blanks text opens with, a tab counting four."""
+    return len(text) - len(text.lstrip(" \t")) + 3 * text[:len(text) - len(text.lstrip(" \t"))].count("\t")
+
+
+def _unquote(text, most=None):
+    """(quote depth, the rest) of a line: its quote markers and the one blank after each taken off.
+
+    A marker may follow up to three spaces. most stops after that many
+    markers, so the content of a fenced block in a quote keeps any '>' of
+    its own.
+    """
+    if not text.lstrip(" ")[:1] == ">":
+        return 0, text
+    depth, k, n = 0, 0, len(text)
+    while most is None or depth < most:
+        j = k
+        while j < n and j - k < 3 and text[j] == " ":
+            j += 1
+        if j >= n or text[j] != ">":
+            break
+        depth += 1
+        k = j + 1
+        if k < n and text[k] in " \t":
+            k += 1
+    return depth, text[k:] if depth else text
+
+
+def _starts_late(m):
+    """True for a numbered list item, matched by RE_LIST, that does not start at 1."""
+    return m.group(2)[0].isdigit() and m.group(2)[:-1].lstrip("0") != "1"
 
 
 def _comments(flat):
@@ -741,6 +811,8 @@ def segment(text, quotes_as_prose=None):
     doc.line_starts = [ls for ls, _ in lines]
     struct = list(source)
     n = len(lines)
+    # The line a stopped read names: the empty line after a final line break is no line a writer sees.
+    last = n - 1 if n > 1 and lines[-1][0] == lines[-1][1] else n
     is_code = [False] * n
     code_open = [False] * n
 
@@ -756,47 +828,84 @@ def segment(text, quotes_as_prose=None):
                 _blank(struct, lines[0][0], lines[j][1])
                 break
 
-    # Fenced code. As in CommonMark a fence is indented at most three columns past its container, which pv
-    # tracks for list items: a deeper marker is a line of an indented code block or of the text around it.
-    fence = None
+    # Fenced code (CommonMark 4.5). A fence sits in a container: a quote, a list item or both. It may open
+    # on the item's own marker line ('1. ```sh'), is indented at most three columns past the item's
+    # content and ends at its closing fence or where its container ends, whichever comes first. A quote
+    # ends at a line with fewer quote markers (a fence has no lazy lines), an item at a line indented
+    # less than its content once a blank line or a fence came before it. Blank lines inside a fence are
+    # code only when the fence goes on after them.
+    fence = None   # (fence marker, columns of its container's content, quote depth, item content columns)
     fence_line = None
-    fence_base = 0
-    list_w = None
+    pending = []   # blank lines seen inside the open fence
+    items = []     # (quote depth, content columns) of the open list items, innermost last
+    prev_blank = True
+    strict = False  # the line before was a fence line, which has no lazy continuation
     for i in range(n):
         if PROGRESS is not None:
-            PROGRESS[0] = i + 1
+            PROGRESS[0] = min(i + 1, last)
         if doc.front_matter and lines[i][1] <= doc.front_matter[1]:
             continue
         text = source[lines[i][0]:lines[i][1]]
-        if fence is None:
-            m = RE_FENCE_OPEN.match(text) if ("```" in text or "~~~" in text) else None
-            if m:
-                ind = _fence_indent(text, m.start(1))
-                base = list_w if list_w is not None and ind >= list_w else 0
-                if ind - base > 3 or (m.group(1)[0] == "`" and "`" in m.group(2)):
-                    m = None
-            if m:
-                fence = m.group(1)
-                fence_base = base
-                is_code[i] = True
-                code_open[i] = True
-            elif text.strip():
-                lm = RE_LIST.match(text)
-                if lm:
-                    gap = len(lm.group(3) or " ")
-                    list_w = len(lm.group(1)) + len(lm.group(2)) + (gap if gap <= 4 else 1)
-                elif list_w is not None and len(text) - len(text.lstrip(" \t")) < list_w:
-                    list_w = None
-        else:
-            is_code[i] = True
-            close = RE_FENCE_CLOSE.match(text)
-            if close and close.group(1)[0] == fence[0] and len(close.group(1)) >= len(fence) and (
-                    _fence_indent(text, close.start(1)) - fence_base <= 3):
-                fence = None
-                fence_line = None
-            continue
+        depth, inner = _unquote(text)
+        blank = not inner.strip()
         if fence is not None:
-            fence_line = i + 1
+            mark, base, fdepth, item = fence
+            body = _unquote(text, fdepth)[1]
+            ended = depth < fdepth or (item is not None and not blank and _cols(body) < item)
+            if not ended:
+                if blank:
+                    pending.append(i)
+                    continue
+                for k in pending:
+                    is_code[k] = True
+                pending = []
+                is_code[i] = True
+                close = RE_FENCE_CLOSE.match(body)
+                if close and close.group(1)[0] == mark[0] and len(close.group(1)) >= len(mark) and (
+                        _cols(body[:close.start(1)]) - base <= 3):
+                    fence = None
+                    fence_line = None
+                prev_blank = False
+                strict = True
+                continue
+            prev_blank = bool(pending)
+            strict = True
+            fence, fence_line, pending = None, None, []
+        if blank:
+            prev_blank = True
+            continue
+        items = [it for it in items if it[0] <= depth]
+        col = _cols(inner)
+        if prev_blank or strict:
+            items = [it for it in items if it[0] < depth or it[1] <= col]
+        strict = False
+        body, at = inner, col
+        lm = RE_LIST.match(inner)
+        if lm and inner[lm.end():].strip():
+            mcol = _cols(lm.group(1))
+            items = [it for it in items if not (it[0] == depth and it[1] > mcol)]
+            gap = RE_GAP.match(lm.group(3)).group(0)
+            spaces = _cols(gap)
+            width = mcol + len(lm.group(2)) + (spaces if spaces <= 4 else 1)
+            items.append((depth, width))
+            # The item's own content starts after the marker and its spaces; a checkbox is part of it. After
+            # five spaces or more the content starts one space after the marker and is indented code.
+            body, at = inner[lm.start(3) + (len(gap) if spaces <= 4 else 1):], width
+        prev_blank = False
+        if "```" not in body and "~~~" not in body:
+            continue
+        m = RE_FENCE_OPEN.match(body)
+        if not m or (m.group(1)[0] == "`" and "`" in m.group(2)):
+            continue
+        fcol = at + _cols(body[:m.start(1)]) if body is not inner else _cols(inner[:m.start(1)])
+        own = [it for it in items if it[0] == depth and it[1] <= fcol]
+        base = own[-1][1] if own else 0
+        if fcol - base > 3:
+            continue
+        fence = (m.group(1), base, depth, base if own else None)
+        fence_line = i + 1
+        is_code[i] = True
+        code_open[i] = True
     if fence is not None:
         doc.warnings.append("unclosed code fence opened on line %d; everything after it is read as code"
                             % fence_line)
@@ -815,10 +924,20 @@ def segment(text, quotes_as_prose=None):
     blocks = []
     cur = None
     prev_blank = True
-    list_indent = None
+    list_indent = None  # the content column of the innermost open list item, the last of items
+    items = []          # the content columns of the open list items, innermost last
+    quote_item = None   # the content column of the list item that opened the quote block cur, if one did
     foot_indent = None
     in_indented = False
+    after_leaf = False  # the line before ended a heading, a rule, a fence or a definition
     html_until = None   # "" skips to the next blank line, a tag name skips to its closing tag
+
+    def leave_items(col):
+        """Close the list items whose content starts right of col."""
+        nonlocal list_indent
+        while items and items[-1] > col:
+            items.pop()
+        list_indent = items[-1] if items else None
 
     def close():
         nonlocal cur
@@ -862,14 +981,16 @@ def segment(text, quotes_as_prose=None):
 
     for i in range(n):
         if PROGRESS is not None:
-            PROGRESS[0] = i + 1
+            PROGRESS[0] = min(i + 1, last)
         ls, le = lines[i]
+        leaf, after_leaf = after_leaf, False
         if is_code[i]:
             if code_open[i]:
                 close()
                 blocks.append(Block("code", [(i + 1, ls, ls)]))
             prev_blank = False
             in_indented = False
+            after_leaf = True
             continue
         text = "".join(masked[ls:le])
         if not text.strip():
@@ -887,12 +1008,16 @@ def segment(text, quotes_as_prose=None):
         deep = len(raw) - len(raw.lstrip(" \t")) >= 4 or raw.startswith("\t")
         code_indent = len(raw) - len(raw.lstrip(" \t"))
 
-        if in_indented and deep:
+        if in_indented and deep and (list_indent is None or code_indent >= list_indent + 4):
             _blank(masked, ls, le)
             _blank(struct, ls, le)
             prev_blank = False
             continue
         in_indented = False
+        # A line that does not go on with the paragraph before it (CommonMark 5.2 lazy continuation) leaves
+        # every list item whose content starts right of it.
+        if prev_blank or leaf or cur is None or cur.kind not in ("paragraph", "list-item", "blockquote"):
+            leave_items(code_indent)
 
         if cur is not None and cur.kind == "table":
             if "|" in text:
@@ -944,6 +1069,7 @@ def segment(text, quotes_as_prose=None):
             if g and lm.group(g).strip():
                 keep(i, lm.start(g), lm.end(g), text, raw)
             prev_blank = False
+            after_leaf = True
             continue
         if marker and cur is not None and cur.kind == "paragraph" and RE_SETEXT.match(text):
             cur.kind = "heading"
@@ -951,10 +1077,12 @@ def segment(text, quotes_as_prose=None):
             _blank(struct, ls, le)
             close()
             prev_blank = False
+            after_leaf = True
             continue
         if marker and RE_HR.match(text):
             skip_line(i, "break")
             prev_blank = False
+            after_leaf = True
             continue
         m = RE_ATX.match(text) if marker else None
         if m:
@@ -971,14 +1099,48 @@ def segment(text, quotes_as_prose=None):
             _blank(struct, ce, le)
             blocks.append(Block("heading", [rec]))
             prev_blank = False
+            after_leaf = True
             continue
         m = RE_QUOTE.match(text) if marker else None
         if m:
+            cs = ls + m.end()
+            inner = text[m.end():]
+            if not inner.strip():
+                # A quote line with nothing on it ends a paragraph of the quote, as a blank line would.
+                close()
+                quote_item = None
+                prev_blank = False
+                continue
+            qm = RE_LIST.match(inner) if not inner[:1].isalpha() else None
+            if qm and not inner[qm.end():].strip():
+                qm = None
             if cur is None or cur.kind != "blockquote":
                 close()
                 cur = Block("blockquote")
-            cs = ls + m.end()
+                quote_item = None
+            elif qm:
+                # Inside the quote, as outside it: a list item starts a block of its own when it may
+                # interrupt the paragraph before it, or sits left of the content of the item before it.
+                if (quote_item is not None and len(qm.group(1)) < quote_item) or not _starts_late(qm):
+                    close()
+                    cur = Block("blockquote")
+                else:
+                    qm = None
+            if qm and not cur.lines:
+                gap = RE_GAP.match(qm.group(3)).group(0)
+                quote_item = len(qm.group(1)) + len(qm.group(2)) + (len(gap) if len(gap) <= 4 else 1)
+                cs = ls + m.end() + qm.start(3) + len(gap)
             cur.lines.append(content(i, cs))
+            prev_blank = False
+            continue
+        if (prev_blank or leaf) and deep and (list_indent is None or code_indent >= list_indent + 4) and (
+                foot_indent is None or code_indent >= foot_indent + 4):
+            # Four columns past the content of the block it is in: indented code, whatever it looks like.
+            close()
+            blocks.append(Block("code", [(i + 1, ls, ls)]))
+            _blank(masked, ls, le)
+            _blank(struct, ls, le)
+            in_indented = True
             prev_blank = False
             continue
         if "|" in text and ((lead.startswith("|") and text.count("|") >= 2) or RE_TABLE_SEP.match(
@@ -989,42 +1151,53 @@ def segment(text, quotes_as_prose=None):
             prev_blank = False
             continue
         m = RE_LIST.match(text) if marker else None
-        if m and cur is not None and cur.kind == "paragraph" and (
-                not text[m.end():].strip() or m.group(2)[0].isdigit() and m.group(2)[:-1].lstrip("0") != "1"):
-            # In CommonMark a list interrupts a paragraph only with an item that holds text and, when
-            # numbered, starts at 1. So a wrap that leaves '4.' at the start of a line goes on with the paragraph.
-            m = None
+        if m and cur is not None and cur.kind in ("paragraph", "list-item", "blockquote"):
+            # CommonMark 5.2: the first item of a list interrupts a paragraph only when it holds text and,
+            # when numbered, starts at 1. That holds for the paragraph of a list item, so a wrap that leaves
+            # '2019.' at the start of a line indented to the item's content goes on with the item. A marker
+            # left of that content, or on a line after a quote with no '>', is outside the paragraph's
+            # container: the item or the quote has ended there, no paragraph is left to interrupt and the
+            # marker starts a list, as the reference renderers read it.
+            left = cur.kind == "blockquote" or (
+                cur.kind == "list-item" and list_indent is not None and len(m.group(1)) < list_indent)
+            if not left and (not text[m.end():].strip() or _starts_late(m)):
+                m = None
         if m:
             close()
             cur = Block("list-item")
             cur.raw_start = ls + len(m.group(1))
-            list_indent = len(m.group(1)) + len(m.group(2)) + len(m.group(3) or " ")
+            # The content starts after the marker and its blanks (CommonMark 5.2). A task box is content.
+            gap = RE_GAP.match(m.group(3) or "").group(0) or " "
+            leave_items(len(m.group(1)))
+            items.append(len(m.group(1)) + len(m.group(2)) + (len(gap) if len(gap) <= 4 else 1))
+            list_indent = items[-1]
+            rm = RE_LIST.match(raw)  # the gap as written, since a blanked comment is no space
+            rgap = RE_GAP.match(rm.group(3) or "").group(0) if rm else ""
+            if len(rgap) > 4 and "\t" not in rgap and raw[rm.end():].strip():
+                # Five spaces or more after the marker: the item opens with indented code (CommonMark 5.2).
+                cur = None
+                blocks.append(Block("code", [(i + 1, ls, ls)]))
+                _blank(masked, ls + m.start(3), le)
+                _blank(struct, ls + m.start(3), le)
+                in_indented = True
+                prev_blank = False
+                continue
             cs = ls + m.end()
             if cs > le:
                 cs = le
             cur.lines.append(content(i, cs))
             prev_blank = False
             continue
-        if prev_blank and deep and (list_indent is None or code_indent >= list_indent + 4) and (
-                foot_indent is None or code_indent >= foot_indent + 4):
-            close()
-            blocks.append(Block("code", [(i + 1, ls, ls)]))
-            _blank(masked, ls, le)
-            _blank(struct, ls, le)
-            in_indented = True
-            prev_blank = False
-            continue
         if cur is not None:
             cur.lines.append(content(i, ls + indent))
             prev_blank = False
             continue
-        if prev_blank and list_indent is not None and indent >= 2:
+        if items:
+            # A paragraph inside the list item whose content it is indented to (CommonMark 5.2).
             cur = Block("list-item")
             cur.lines.append(content(i, ls + indent))
             prev_blank = False
             continue
-        if indent < 2:
-            list_indent = None
         fm = RE_FOOTDEF.match(text)
         if fm:
             foot_indent = 4  # a footnote goes on in paragraphs indented four columns, as GitHub reads it
@@ -1036,11 +1209,17 @@ def segment(text, quotes_as_prose=None):
         prev_blank = False
     close()
 
-    # Inside a block of prose a line break is a blank, as in its rendered form, so every reader of struct,
-    # floor and masked meets a wrapped block exactly as the same block on one line.
+    # Inside a block of prose a line break is a blank, as in its rendered form. The gap runs from the end of
+    # one line's content to the start of the next, so it holds the indent, a quote's '>' and the backslash
+    # of a hard break (CommonMark 6.7), which shows as a line break and is no text.
     for b in blocks:
         if b.kind in JOINED_BLOCKS:
-            for (_, _, ce), (_, cs, _) in zip(b.lines, b.lines[1:]):
+            for i in range(len(b.lines) - 1):
+                ln, ls, ce = b.lines[i]
+                cs = b.lines[i + 1][1]
+                if ce > ls and masked[ce - 1] == "\\" and (ce - 2 < ls or masked[ce - 2] != "\\"):
+                    ce -= 1
+                    b.lines[i] = (ln, ls, ce)
                 if cs > ce:
                     doc.gaps.append((ce, cs))
                 for k in range(ce, cs):
@@ -1200,11 +1379,13 @@ def _table_row(i, lines, masked, struct):
     return (i + 1, cs, ce)
 
 
-def code_spans(text):
+def code_spans(text, escaped=()):
     """(start, end, content start, content end) of every inline code span, in one linear pass.
 
     A span opens with a run of backticks and closes at the next run of the
-    same length, as CommonMark has it.
+    same length, as CommonMark has it. escaped holds the offsets of
+    backticks a backslash escapes: such a backtick is text, so a run that
+    starts with one opens with the rest of the run.
     """
     runs = [(m.start(), m.end()) for m in RE_TICKS.finditer(text)]
     by_len = {}
@@ -1214,7 +1395,12 @@ def code_spans(text):
     k = 0
     while k < len(runs):
         a, b = runs[k]
-        same = by_len[b - a]
+        if a in escaped:
+            a += 1
+            if a == b:
+                k += 1
+                continue
+        same = by_len.get(b - a, ())
         j = bisect.bisect_right(same, k)
         if j < len(same):
             ca, cb = runs[same[j]]
@@ -1262,14 +1448,35 @@ def _tag_blanks(m):
     return "".join(out)
 
 
+def _unescape(seg):
+    """seg with each backslash that escapes punctuation blanked, plus the offsets of the backticks escaped.
+
+    A backslash escapes the character after it, so in '\\\\`' the first one
+    escapes the second and the backtick stays a backtick.
+    """
+    chars = list(seg)
+    ticks = set()
+    p = seg.find("\\")
+    while p >= 0:
+        if RE_ESCAPE.match(seg, p):
+            chars[p] = " "
+            if seg[p + 1] == "`":
+                ticks.add(p + 1)
+            p = seg.find("\\", p + 2)
+        else:
+            p = seg.find("\\", p + 1)
+    return "".join(chars), ticks
+
+
 def _mask_inline(seg, base, doc):
     # Each pattern below needs a character the test before it looks for. No replacement adds one, so a
     # segment without that character is left as it is without running the pattern.
+    escaped = set()
     if "\\" in seg:
-        seg = _sub_same_len(RE_ESCAPE, seg, lambda m: " ")
+        seg, escaped = _unescape(seg)
     if "`" in seg:
         chars = list(seg)
-        for a, b, _, _ in code_spans(seg):
+        for a, b, _, _ in code_spans(seg, escaped):
             chars[a:b] = CODE_CH * (b - a)
         seg = "".join(chars)
 
