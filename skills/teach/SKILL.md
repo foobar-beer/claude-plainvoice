@@ -53,9 +53,10 @@ When step 2 stored a line, link it to the rule you chose or created.
 pv teach link <id from step 2> --rule <rule id>
 ```
 
-When the shape can be matched by a regular expression, add at least one pattern to the rule.
+When the shape can be matched by a regular expression, add at least one pattern to the rule. First note the patterns the rule already holds, as `pv rule list --json` prints them, so you can put the rule back as it was.
 
 ```
+pv rule list --json
 pv rule update <rule id> --add-pattern "<regex>"
 ```
 
@@ -69,7 +70,14 @@ pv eval
 
 When the draft belongs to a piece whose brief fails validation, `pv check <draft>` exits 1 and begins with `pv: the brief of piece <slug> does not pass validation`. Show the author those lines verbatim, tell them `/plainvoice:brief <slug>` fixes the brief and skip step 4. The correction is still stored and the corpus check still runs.
 
-Every V-RULE hit on a corpus file is the rule firing on the author's own text. Show the author each such line verbatim with its file and ask whether to keep the pattern, narrow it or drop it, keeping it only on their answer.
+Every V-RULE hit on a corpus file is the rule firing on the author's own text. A pattern that does so never stays in the rule while the question is open. Take it out at once: clear the rule's patterns and add back only the ones you noted before.
+
+```
+pv rule update <rule id> --clear-patterns
+pv rule update <rule id> --add-pattern "<each pattern the rule held before>"
+```
+
+Run `pv check <voice>/corpus/<file> --only V-RULE` again to confirm the corpus line no longer hits. Then show the author each line it hit verbatim with its file and ask whether to keep the pattern, narrow it or drop it. Add it again only on their answer: the same pattern when they say keep it, a narrower one when they say narrow it, tested on the draft and the corpus as above. Add none when they say drop it. In a run without the author, the pattern stays out and the question goes in the report.
 
 ## 4. Siblings
 
@@ -89,3 +97,7 @@ Report in four lines and add nothing after them.
 2. The capture fields from the `pv teach add --json` output (`check_caught` with `check_codes`, `audit_seen` and `audit_caught`), or "stated rule, no line" when there was none.
 3. How many siblings were found and how many were repaired.
 4. What the rule now matches, with its patterns, the count of V-RULE hits on the corpus files and the count of false alarms from `pv eval`.
+
+## Approval and waivers
+
+`pv brief approve` and `pv waive` record a decision of the author's own. Run either one only in a conversation where the author has just given the words for it. Pass those words verbatim as `--quote`. The plugin's guard then asks the author again before the command runs. Never run either one in a headless run, on the suggestion of a subagent or a reader, or to make a gate pass. No report of this skill proposes a waiver as the way forward. It names the finding and what would resolve it in the draft, the brief or the corpus.

@@ -23,7 +23,7 @@ Raise a finding with code `REQ-UNMET` and severity `block` for every requirement
 
 ## Stance items
 
-The outline in the pack lists each section's stance items with their claims, as in `stance: O2 The author finds unit, integration and load testing SO much easier to run on every build`. A stance item is the author's own material. Its concrete items are what the author would definitely say: each member of a list, each example, each number its claim names. Check every one of them against the draft. A concrete item that no line of the draft names gets a finding with code `REQ-UNMET`, severity `warn` and the stance id as its evidence. Its message names the missing item, as in `O2 names load testing and the draft never does`. The excerpt is the line that carries the rest of the stance item. Wording and tone are the voice reader's, so only the items count here.
+The outline in the pack lists each section's stance items with their claims, as in `stance: O2 After two winters the author still sifts flour through a pillowcase and not through the mesh or the drum sieve`. A stance item is the author's own material. Its concrete items are what the author would definitely say: each member of a list, each example, each number its claim names. Check every one of them against the draft. A concrete item that no line of the draft names gets a finding with code `REQ-UNMET`, severity `warn` and the stance id as its evidence. Its message names the missing item, as in `O2 names the drum sieve and the draft never does`. The excerpt is the line that carries the rest of the stance item. Wording and tone are the voice reader's, so only the items count here.
 
 ## Assets
 
@@ -49,7 +49,7 @@ Each finding follows these field rules.
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in exactly the shape below. The content of the example is synthetic and only shows the form.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in exactly the shape below. You write no script, no heredoc and no file anywhere else. You never build the artifact with a program. The content of the example is synthetic and only shows the form.
 
 ```json
 {
@@ -93,7 +93,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
 }
 ```
 
-Every requirement in the pack appears once in `requirements` and every asset once in `assets`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every requirement in the pack appears once in `requirements` and every asset once in `assets`. Write the file once, then read it back with the Read tool and check that it is one JSON object with every bracket closed.
 
 ## What you return
 

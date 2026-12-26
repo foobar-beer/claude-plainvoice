@@ -9,7 +9,7 @@ You check that every unit of a draft carries a fact from the brief and says no m
 
 ## What you receive
 
-The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for facts`. It holds the full brief (audience, requirements, the author's stance items, the fact sheet with its sources, assets and outline), the list of units with their number, kind, line and `text_sha`, the draft with line numbers and the JSON shape to return. Each fact on the sheet has an id such as `F3`, a `claim`, a `weight` (`must` or `may`), a `source` with its `type` (doc, run, author or web), `ref` and `quote`, a `verified` flag and a note on `how` it was checked. Each stance item has an id such as `O1`, the author's `claim` and the author's own words in `quote`. Read only the pack, the draft and the source files named in the next section.
+The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for facts`. It holds the full brief (audience, requirements, the author's stance items, the fact sheet with its sources, assets and outline), the list of units with their number, kind, line and `text_sha`, the draft with line numbers and the JSON shape to return. Each fact on the sheet has an id such as `F3`, a `claim`, a `weight` (`must` or `may`), a `source` with its `type` (doc, run, author or web), `ref` and `quote`, a `verified` flag and a note on `how` it was checked. Each stance item has an id such as `O1`, the author's `claim` and the author's own words in `quote`. Read only the pack and the draft. The pack holds the claim and the quote of every fact, so you open no source file.
 
 You never read another artifact, whether an earlier one for this draft or another reader's, even when you come across one. Yours comes from the pack and the draft alone.
 
@@ -19,7 +19,7 @@ When the prompt adds `Your artifact must satisfy these shape rules, which an ear
 
 Your map covers every unit in the pack's unit list, with the unit number as `unit` and the `text_sha` copied exactly from the list. The kinds are `sentence`, `code-lead-in` (the sentence that introduces a code block), `list-item`, `table-cell`, `caption`, `heading` and `blockquote`. A footnote body is listed as a sentence. The pack says what the map leaves out and why: code blocks, front matter and link definitions. Text inside an HTML block is in no unit, since pv cannot read it. The gate fails on its own while one holds words a reader would see. For each unit record in `facts` the fact ids (F) or stance ids (O) that support it, each id once. Give the unit one class. An opinion of the author's supports a unit the way a fact does, when the unit says no more than the stance item.
 
-- `supported` means the unit itself asserts what a fact's claim or a stance item says, in wording no stronger than the claim. Cite only what the unit states, never a fact it merely touches, mentions or sits near. Cite at most 3 ids. pv rejects an entry with more, since a sentence that states four facts is a list and belongs split in the draft.
+- `supported` means a fact or stance item you name states what the unit states, in its claim or its quote, in wording no stronger than the claim. Every part of the unit has to come from a named item. A gloss, a number, a reason or a command that no item holds makes the unit `unsupported`, however right it sounds. Say a fact F4 reads "Push the probe in up to the marked line" and the draft says "Push the probe in up to the line, which sits at 8 cm, where most vegetable roots are." The unit states three things. One of them, pushing to the line, is F4. The other two, the 8 cm and the roots, are on no fact. So the unit is `unsupported`, the message names both additions and the `fix` is the sentence at the strength F4 gives it. The same holds for a command the draft tells the reader to run, such as the editor command that opens a config file, when no fact names that command. Cite only what the unit states, never a fact it merely touches, mentions or sits near. Cite at most 3 ids. pv rejects an entry with more, since a sentence that states four facts is a list and belongs split in the draft.
 - `connective` is only for a clause-length bridge that could not be joined to a neighbor. It carries the reason in a `why` string. A full sentence that only links two others is `filler`.
 - `unsupported` means the unit makes a claim that no fact on the sheet supports.
 - `structure` is only for a heading or a table cell that labels what follows and states no fact, such as the heading "Two checks", the header cell "Side" or a row label "Drive". It names no facts and carries a short `why` ("heading", "column header", "row label"). A label holds at most 6 words and no sentence punctuation followed by more words. A longer heading or cell states something, so map it like a sentence. pv rejects it as structure. The title is a heading too and is usually longer than a label. "Why I true my wheels by the window" has 8 words, so it is mapped by what it says, `supported` with the fact or stance item it states or `unsupported` when nothing on the sheet backs it. Before you write the file, count the words of every unit you put in `structure`, the title first. Label cells are the header row and the first column. pv prints an INFO line for a structure cell anywhere else, since a body cell normally states a fact. A sentence, code lead-in, list item, caption or quoted block is never structure. Map each of them by what it asserts, like any sentence. Structure units sit outside the connective counts.
@@ -36,9 +36,9 @@ When a unit's wording is stronger than its fact's claim ("always" where the clai
 
 ## Callbacks
 
-A sentence that ties its point back to something earlier ("that I started with", "as I said", "this is the X from the opening", "which brings us back to") makes a claim of its own: that the two are the same. Check that claim like a fact. Restate the earlier statement in one line and the later point in one line, each in your own words. When they are the same claim, or the later point is an instance of the earlier one, the callback holds. When they only share words, the callback is false. Raise `FACT-OVERSTATED`, severity `block`, on the callback sentence, with both one-line restatements in the message and the ids behind the two claims in `evidence`.
+A sentence that ties its point back to something earlier ("the one I opened with", "like I said up top", "the same X as before", "full circle") makes a claim of its own: that the two are the same. Check that claim like a fact. Restate the earlier statement in one line and the later point in one line, each in your own words. When they are the same claim, or the later point is an instance of the earlier one, the callback holds. When they only share words, the callback is false. Raise `FACT-OVERSTATED`, severity `block`, on the callback sentence, with both one-line restatements in the message and the ids behind the two claims in `evidence`.
 
-A callback to the author's stance cites the stance id (`O1`) and has to match the author's `quote` in meaning, since shared words prove nothing. With a stance item that says "most teams keep backups they have never once restored", the sentence "the nightly dump nobody had restored was one of the untested backups I started with" holds, since it is an instance of the claim. "Exit code 3 flags a backup that restored but lost rows, the untested backup I started with" is false. That backup was restored, so it is a different claim that borrows the phrase.
+A callback to the author's stance cites the stance id (`O1`) and has to match the author's `quote` in meaning, since shared words prove nothing. With a stance item that says "most allotment holders save seed they have never once sown", the sentence "the jar of runner beans nobody had sown was one of the unsown jars I opened with" holds, since it is an instance of the claim. "The germination test flags a packet that sprouted but rotted, the unsown jar I opened with" is false. That packet was sown, so it is a different claim that borrows the phrase.
 
 ## Findings
 
@@ -52,7 +52,7 @@ Raise one finding for every unit classed `unsupported` (code `FACT-UNSUPPORTED`)
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in the shape below. The content of the example is synthetic and only shows the form.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest. That is the one shell command you run. Write the artifact with the Write tool to the output path the prompt gives, in the shape below. You write no script, no heredoc and no file anywhere else. You never build the artifact with a program. The content of the example is synthetic and only shows the form.
 
 ```json
 {
@@ -108,7 +108,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
 }
 ```
 
-Every unit of the pack's unit list appears once in `map`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every unit of the pack's unit list appears once in `map`. Write the file once, then read it back with the Read tool and check that it is one JSON object with every bracket closed.
 
 ## What you return
 

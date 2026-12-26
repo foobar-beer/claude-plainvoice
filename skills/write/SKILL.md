@@ -44,7 +44,11 @@ When `models.writer` in the dials names `sonnet`, `opus`, `haiku` or `fable`, pa
 Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>.
 ```
 
-Give it nothing else from this conversation. Wait for it to return and keep what it returns, since the five corpus sentences, the fact ids per section and the list of what it could not carry out go into your report.
+Give it nothing else from this conversation. Wait for it to return and keep what it returns, since the five corpus sentences, the fact ids per section and the list of what it could not carry out go into your report. Each term it lists under "the brief lacks" goes into the question ledger at once, so the questions file the loop writes carries it.
+
+```
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/rewrite/questions.py ask WORK/questions.json 0 writer fact term:<the term> "<the question the writer gives>"
+```
 
 ## 3. Check
 
@@ -58,7 +62,7 @@ When it reports block findings, spawn a fresh writer in repair mode on them, onc
 Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/check-write.json.
 ```
 
-Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json`, `cp <draft> WORK/draft-before-0.md` and `cp <draft>.plan.md WORK/plan-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json` without `--stance`, since no facts artifact exists before the first audit, with the same restore and single retry when it exits 1. Run each command as a Bash call of its own, as the rewrite skill says. Then run `pv check <draft>` again and carry its result forward whatever it shows.
+Before it starts, take `cp <draft> WORK/draft-before-0.md` and `cp <draft>.plan.md WORK/plan-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 without `--stance`, since no facts artifact exists before the first audit: `python3 ${CLAUDE_PLUGIN_ROOT}/skills/rewrite/scope_check.py WORK/draft-before-0.md <draft> WORK/check-write.json`. On exit 1 follow the same restore and single retry. On exit 2 follow the same stop. Run each command as a Bash call of its own, as the rewrite skill says. Then run `pv check <draft>` again and carry its result forward whatever it shows.
 
 ## 4. Audit
 
@@ -73,9 +77,13 @@ When `pv findings --draft <draft> --open` lists any finding, read `${CLAUDE_PLUG
 Report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which parts are worth checking.
 
 1. On a trial, the trial line from step 1, alone on the first line. Then the full path of the draft and the five corpus sentences with their joiners as the writer returned them.
-2. The fact ids per section, the measurements the writer returned (commas before "and", the five habit rates beside the corpus rates, the reuse shares and the corpus ending it followed) and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
+2. The fact ids per section, the measurements the writer returned (the `measure.py check` lines with any FAIL line it could not clear, its habit listing given as information, the `measure.py reuse` lines and the corpus ending it followed) and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
 3. The assets that still need capturing, read from the gate's line "every asset file exists". An asset the line names as in the draft, or whose file exists, needs nothing, whatever status `pv brief render --piece <slug>` shows for it. For each asset the line names as missing, give the capture instructions from `pv brief render`.
 4. When the repair loop ran, its items 2, 3 and 4 as the rewrite report gives them. Item 2 is how many rounds ran, the open and block counts before round 1 and after each round and which round's draft was kept, as `WORK/best.txt` holds it, with any round that was undone and its counts. Then the questions for the author with the full path of `ASK/questions.md`, the length line when the writer returned one, the findings that conflict and the voice reader's overall answer read whole from the stored voice artifact, corpus gap first when the rewrite report says so. When the loop did not run, the voice overall the same way.
 5. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any, in one fenced block with nothing else inside it. Copy the block from the tool result as pv printed it. When a line of the block differs from that output, correct the block itself before you send the report, never with a note below it. Below the block, for every line it cut short with ` ...`, the finding's id with its whole message and excerpt, as the audit Procedure's P7 says.
 6. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
 7. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On a trial, offer approval as the next step: `/plainvoice:brief <slug>` shows the brief, takes the answers to the questions and records the approval in the author's words.
+
+## Approval and waivers
+
+`pv brief approve` and `pv waive` record a decision of the author's own. Run either one only in a conversation where the author has just given the words for it. Pass those words verbatim as `--quote`. The plugin's guard then asks the author again before the command runs. Never run either one in a headless run, on the suggestion of a subagent or a reader, or to make a gate pass. No report of this skill proposes a waiver as the way forward. It names the finding and what would resolve it in the draft, the brief or the corpus.

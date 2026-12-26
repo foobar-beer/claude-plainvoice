@@ -1,67 +1,336 @@
 #!/usr/bin/env python3
-"""Check that a repair round changed only the paragraphs its findings point at.
+"""Check that a repair round changed only what its findings point at.
 
-Usage: scope_check.py BEFORE_SEGMENT.json AFTER_SEGMENT.json FINDINGS.json
-           [--stance PLAN DRAFT_BEFORE DRAFT_AFTER FACTS_ARTIFACT DROPPED]
+Usage: scope_check.py DRAFT_BEFORE DRAFT_AFTER FINDINGS.json
+           [--stance PLAN FACTS_ARTIFACT.json DROPPED.txt]
 
-BEFORE and AFTER are `pv segment --json` of the draft before and after the
-writer's round. FINDINGS is the file the writer was given, either
-`pv findings --json` or `pv check --json`; both hold a `findings` list whose
-rows carry the `line` of the draft before the round.
+DRAFT_BEFORE is the copy of the draft taken before the writer's round and
+DRAFT_AFTER the draft after it. Both are segmented with `pv segment --json`.
+FINDINGS is the file the writer was given, `pv findings --json` or
+`pv check --json`, an object whose `findings` list has rows that carry the `line` and `excerpt` of the draft before the round.
 
-A unit of the old draft that the round changed or deleted has to sit in a
-paragraph that holds a finding. A unit the round added has to land in or
-beside such a paragraph, unless a finding with no line (a missing must fact,
-for example) gave the writer a reason to add text anywhere.
+One rule. Every block of the draft before the round that no finding points
+at is in the draft after it, byte for byte and in the same order. A block
+is a unit of `pv segment` (a sentence, heading, list item, table cell,
+caption or quoted block, with its heading level or list marker) or a piece
+read from the raw lines that segment leaves out: a fenced code block, an
+HTML comment such as an asset marker, an image line, a table rule, front
+matter and a link definition. A paragraph break counts as a block of its
+own, so a split or a merge of paragraphs is a change.
 
-With --stance it also guards the author's own material. FACTS_ARTIFACT is a
-copy of the stored facts artifact of the draft before the round, whose map
-says which units carry a stance id. A unit that carries one may change only
-when a finding sits on that unit itself. PLAN is the writer's plan file. Its
-lines of the form
+A finding points at the units its `line` falls inside and the units its
+`excerpt` runs on into. A unit that carries a stance item (the facts map
+gives it an O id) is pointed at only by a finding whose excerpt quotes
+that unit. A paragraph break may change only beside a unit a finding
+points at. New blocks may go in only beside a block a finding points at,
+or anywhere when a finding has no line, such as a missing must fact.
 
-    keep: O1 | JUnit coverage | integration tests | LOT
+With --stance the plan's keep lines are checked too. PLAN is the writer's
+plan file. It holds one line per stance item in exactly this form, starting
+at the first column:
 
-list the exact strings of each stance item's concrete items and attitude
-markers. A string the draft held before the round and lost in it fails the
-round, unless DROPPED (one string per line, from the writer's return) names
-it.
+    keep: O2 | mesh sieve | drum sieve | pillowcase | two winters
 
-Prints one line per problem and exits 1 when there is any. Prints
-"scope: every changed paragraph holds a finding" and exits 0 otherwise.
+or the single line `keep: none` when the brief has no stance item. A string
+the draft held before the round and lost in it fails the round, unless
+DROPPED names it. DROPPED holds one string per line, either bare or as the
+writer returns it: dropped: "<string>" (O2) because <reason>. It is empty
+when the writer dropped nothing.
+
+Exit 0 prints "scope: every change sits where a finding points".
+Exit 1 prints one line per change no finding allows, naming the unit.
+Exit 2 prints one line saying why the round cannot be checked: a missing
+or unreadable file, a plan with no keep line or one that does not parse.
+Exit 2 is never a scope failure. The skill stops and reports it.
 """
 import difflib
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 
+FENCE = re.compile(r"^\s{0,3}(```|~~~)")
+COMMENT_START = re.compile(r"^\s*<!--")
+IMAGE = re.compile(r"^\s*!\[[^\]]*\]\([^)]*\)\s*$")
+TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+LINK_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s")
+HEADING = re.compile(r"^\s{0,3}(#{1,6})\s")
+LIST_MARK = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
+QUOTE_MARK = re.compile(r"^\s*((?:>\s*)+)")
+KEEP_LINE = re.compile(r"^keep: (O\d+) \| (.+)$")
+DROPPED_LINE = re.compile(r'^dropped: "(.+?)"')
+SPACE = re.compile(r"\s+")
 
-def load(path):
+
+class CannotCheck(Exception):
+    pass
+
+
+def pv_command():
+    found = shutil.which("pv")
+    if found:
+        return [found]
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bin", "pv")
+    if os.path.exists(here):
+        return [here] if os.access(here, os.X_OK) else [sys.executable, here]
+    raise CannotCheck("pv is not on PATH and not in this plugin's bin directory")
+
+
+def need(path, what):
+    if not os.path.isfile(path):
+        raise CannotCheck("no %s at %s" % (what, path))
+
+
+def load_json(path, what):
+    need(path, what)
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError) as e:
+        raise CannotCheck("the %s %s is not readable JSON (%s)" % (what, path, e))
+
+
+def segment(path):
+    need(path, "draft")
+    out = subprocess.run(pv_command() + ["segment", "--json", path], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise CannotCheck("pv segment failed on %s: %s" % (path, (out.stderr or out.stdout).strip()))
+    try:
+        units = json.loads(out.stdout)
+    except ValueError:
+        raise CannotCheck("pv segment printed no JSON for %s" % path)
+    return units
+
+
+def raw_blocks(lines):
+    """Pieces of the raw text that pv segment leaves out, each with its first and last line."""
+    out, i, n = [], 0, len(lines)
+    if n and lines[0].strip() == "---":
+        j = 1
+        while j < n and lines[j].strip() != "---":
+            j += 1
+        if j < n:
+            out.append(("front matter", 1, j + 1, "".join(lines[: j + 1])))
+            i = j + 1
+    while i < n:
+        line = lines[i]
+        if FENCE.match(line):
+            mark = FENCE.match(line).group(1)
+            j = i + 1
+            while j < n and not lines[j].strip().startswith(mark):
+                j += 1
+            j = min(j, n - 1)
+            out.append(("code block", i + 1, j + 1, "".join(lines[i: j + 1])))
+            i = j + 1
+            continue
+        if COMMENT_START.match(line):
+            j = i
+            while j < n and "-->" not in lines[j]:
+                j += 1
+            j = min(j, n - 1)
+            out.append(("marker", i + 1, j + 1, "".join(lines[i: j + 1])))
+            i = j + 1
+            continue
+        if IMAGE.match(line):
+            out.append(("image", i + 1, i + 1, line))
+        elif TABLE_RULE.match(line) and "-" in line:
+            out.append(("table rule", i + 1, i + 1, line))
+        elif LINK_DEF.match(line):
+            out.append(("link definition", i + 1, i + 1, line))
+        i += 1
+    return out
+
+
+def decor(unit, lines):
+    """The markup that belongs to a unit but not to its text: heading level, list marker, quote marks."""
+    raw = lines[unit["line"] - 1] if 0 < unit["line"] <= len(lines) else ""
+    kind = unit.get("kind")
+    if kind == "heading":
+        m = HEADING.match(raw)
+        return m.group(1) if m else "setext"
+    if kind == "list-item":
+        m = LIST_MARK.match(QUOTE_MARK.sub("", raw))
+        mark = m.group(1) if m else ""
+        mark = re.sub(r"\d+", "N", mark)
+        return mark + "@" + str(len(raw) - len(raw.lstrip()))
+    if kind == "blockquote":
+        m = QUOTE_MARK.match(raw)
+        return SPACE.sub("", m.group(1)) if m else ""
+    return ""
+
+
+def blocks(path):
+    need(path, "draft")
     with open(path) as fh:
-        return json.load(fh)
+        lines = fh.readlines()
+    units = segment(path)
+    seq = []
+    for u in units:
+        seq.append({"type": "unit", "kind": u.get("kind", "sentence"), "line": u["line"],
+                    "end": u.get("end_line", u["line"]), "para": u.get("para"), "text": u["text"],
+                    "sha": u.get("text_sha"), "key": ("unit", u.get("kind"), u["text"], decor(u, lines))})
+    for kind, a, b, text in raw_blocks(lines):
+        seq.append({"type": "raw", "kind": kind, "line": a, "end": b, "para": None, "text": text,
+                    "key": ("raw", kind, text)})
+    seq.sort(key=lambda x: (x["line"], 0 if x["type"] == "raw" else 1))
+    out, last_para = [], None
+    for blk in seq:
+        if blk["type"] == "unit":
+            if last_para is not None and blk["para"] != last_para:
+                out.append({"type": "break", "kind": "paragraph break", "line": blk["line"], "end": blk["line"],
+                            "text": "", "key": ("break",)})
+            last_para = blk["para"]
+        out.append(blk)
+    return out
 
 
-def stance_problems(before, after, lines, plan, draft_before, draft_after, facts, dropped):
+def norm(s):
+    return SPACE.sub(" ", (s or "").replace("...", " ").replace("…", " ")).strip().lower()
+
+
+def quotes(excerpt, text):
+    """True when a finding's excerpt quotes this unit's text, or the unit quotes the excerpt."""
+    e, t = norm(excerpt), norm(text)
+    if not e or not t:
+        return False
+    head = e[:40]
+    return head in t or t[:40] in e
+
+
+def pointed(before, rows, stance_shas):
+    """Indexes of the blocks of the old draft that a finding points at, with a flag for a finding with no line."""
+    hit, lineless = set(), False
+    units = [i for i, b in enumerate(before) if b["type"] != "break"]
+    for r in rows:
+        line, excerpt = r.get("line"), r.get("excerpt")
+        if not isinstance(line, int):
+            lineless = True
+            continue
+        inside = [i for i in units if before[i]["line"] <= line <= before[i]["end"]]
+        for i in inside:
+            b = before[i]
+            if b["type"] == "unit" and b.get("sha") in stance_shas and not quotes(excerpt, b["text"]):
+                continue
+            hit.add(i)
+        rest = norm(excerpt)
+        start = next((i for i in inside if before[i]["type"] == "unit" and quotes(excerpt, before[i]["text"])), None)
+        if start is None or not rest:
+            continue
+        k = units.index(start)
+        rest = rest[len(norm(before[start]["text"])):].strip() if rest.startswith(norm(before[start]["text"])) else ""
+        while rest and k + 1 < len(units):
+            k += 1
+            nxt = before[units[k]]
+            t = norm(nxt.get("text"))
+            if nxt["type"] != "unit" or not t or not (rest.startswith(t[:40]) or t.startswith(rest[:40])):
+                break
+            hit.add(units[k])
+            rest = rest[len(t):].strip()
+    return hit, lineless
+
+
+def describe(b):
+    text = SPACE.sub(" ", b.get("text") or "").strip()
+    short = text if len(text) <= 90 else text[:87] + "..."
+    where = "line %d" % b["line"] if b["line"] == b["end"] else "lines %d-%d" % (b["line"], b["end"])
+    kind = b["kind"].replace("-", " ")
+    return "%s at %s" % (kind, where), short
+
+
+def scope_problems(before, after, rows, stance_shas):
+    hit, lineless = pointed(before, rows, stance_shas)
+
+    def allowed_break(i):
+        near = [j for j in (i - 1, i + 1) if 0 <= j < len(before)]
+        return any(j in hit for j in near)
+
     out = []
-    art = load(facts)
-    stance_sha = {r.get("text_sha") for r in art.get("map", []) if any(str(i).startswith("O") for i in r.get("facts", []))}
-    after_sha = {u["text_sha"] for u in after}
-    for u in before:
-        if u["text_sha"] in stance_sha and u["text_sha"] not in after_sha:
-            hit = any(l is not None and u["line"] <= l <= u.get("end_line", u["line"]) for l in lines)
-            if not hit:
-                text = u["text"] if len(u["text"]) <= 100 else u["text"][:97] + "..."
-                out.append("line %d carries a stance item and changed with no finding on it: %s" % (u["line"], text))
-    keep = []
-    for line in open(plan):
-        if line.strip().lower().startswith("keep:"):
-            parts = [p.strip() for p in line.split(":", 1)[1].split("|")]
-            keep += [(parts[0], p) for p in parts[1:] if p]
-    gone_ok = {l.strip() for l in open(dropped) if l.strip()} if os.path.exists(dropped) else set()
-    old, new = open(draft_before).read(), open(draft_after).read()
-    for sid, k in keep:
-        if k in old and k not in new and k not in gone_ok:
-            out.append("%s lost \"%s\" and the writer's return does not name it as dropped" % (sid, k))
+    sm = difflib.SequenceMatcher(a=[b["key"] for b in before], b=[b["key"] for b in after], autojunk=False)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            continue
+        old = list(range(i1, i2))
+        old_units = [i for i in old if before[i]["type"] == "unit"]
+        new_units = [j for j in range(j1, j2) if after[j]["type"] == "unit"]
+        for i in old:
+            b = before[i]
+            if b["type"] == "break":
+                if not allowed_break(i):
+                    out.append("paragraph break before line %d removed with no finding beside it, "
+                               "so two paragraphs merged or one moved" % b["line"])
+                continue
+            if i in hit:
+                continue
+            what, text = describe(b)
+            if op == "delete":
+                verb = "removed or moved"
+            elif len(old_units) == 1 and len(new_units) > 1 and b["type"] == "unit":
+                verb = "split into %d" % len(new_units)
+            elif len(old_units) > 1 and len(new_units) == 1 and b["type"] == "unit":
+                verb = "merged with its neighbor"
+            else:
+                verb = "changed"
+            out.append("%s %s with no finding on it: %s" % (what, verb, text))
+        if op == "insert":
+            border = [k for k in (i1 - 1, i1) if 0 <= k < len(before)] + old
+            ok = any(k in hit for k in border)
+            has_unit = any(after[j]["type"] != "break" for j in range(j1, j2))
+            for j in range(j1, j2):
+                a = after[j]
+                if ok or (lineless and has_unit):
+                    continue
+                if a["type"] == "break":
+                    out.append("paragraph break added before line %d of the new draft with no finding beside it, "
+                               "which splits a paragraph" % a["line"])
+                else:
+                    what, text = describe(a)
+                    out.append("new %s of the new draft added with no finding beside it: %s" % (what, text))
+    seen, uniq = set(), []
+    for line in out:
+        if line not in seen:
+            seen.add(line)
+            uniq.append(line)
+    return uniq
+
+
+def read_keep(plan):
+    need(plan, "plan file")
+    keep, found = [], False
+    with open(plan) as fh:
+        for n, line in enumerate(fh, 1):
+            s = line.rstrip("\n")
+            if "keep:" not in s.lower():
+                continue
+            if s.strip() == "keep: none" and s.startswith("keep:"):
+                found = True
+                continue
+            m = KEEP_LINE.match(s)
+            if not m:
+                raise CannotCheck("plan line %d does not parse as a keep line: %s (the form is "
+                                  "\"keep: O1 | <string> | <string>\" at the first column, or \"keep: none\")" % (n, s.strip()))
+            parts = [p.strip() for p in m.group(2).split(" | ")]
+            if not all(parts):
+                raise CannotCheck("plan line %d holds an empty keep string" % n)
+            keep += [(m.group(1), p) for p in parts]
+            found = True
+    if not found:
+        raise CannotCheck("the plan %s has no keep line; it needs one \"keep: O1 | ...\" line per stance item, "
+                          "or \"keep: none\"" % plan)
+    return keep
+
+
+def read_dropped(path):
+    need(path, "dropped file")
+    out = set()
+    with open(path) as fh:
+        for line in fh:
+            s = line.strip()
+            if not s:
+                continue
+            m = DROPPED_LINE.match(s)
+            out.add(m.group(1) if m else s)
     return out
 
 
@@ -70,54 +339,39 @@ def main(argv):
     if "--stance" in argv:
         i = argv.index("--stance")
         stance, argv = argv[i + 1:], argv[:i]
-        if len(stance) != 5:
+        if len(stance) != 3:
             sys.stderr.write(__doc__)
             return 2
     if len(argv) != 4:
         sys.stderr.write(__doc__)
         return 2
-    before, after, found = load(argv[1]), load(argv[2]), load(argv[3])
-    rows = found.get("findings", []) if isinstance(found, dict) else found
-    lines = [r.get("line") for r in rows]
-    lineless = any(l is None for l in lines)
-
-    licensed = set()
-    for unit in before:
-        for l in lines:
-            if l is not None and unit["line"] <= l <= unit.get("end_line", unit["line"]):
-                licensed.add(unit["para"])
-
-    def para_text(p):
-        return " ".join(u["text"] for u in before if u["para"] == p)
-
-    touched = {}
-    sm = difflib.SequenceMatcher(a=[u["text_sha"] for u in before], b=[u["text_sha"] for u in after],
-                                 autojunk=False)
-    for op, i1, i2, j1, j2 in sm.get_opcodes():
-        if op == "equal":
-            continue
-        if op in ("replace", "delete"):
-            for u in before[i1:i2]:
-                if u["para"] not in licensed:
-                    touched.setdefault(u["para"], "changed")
-        if op == "insert" and not lineless:
-            near = {before[k]["para"] for k in (i1 - 1, i1) if 0 <= k < len(before)}
-            if near and not near & licensed:
-                for p in sorted(near):
-                    touched.setdefault(p, "text added beside it")
-
-    extra = stance_problems(before, after, lines, *stance) if stance else []
-    if not touched and not extra:
-        print("scope: every changed paragraph holds a finding")
+    try:
+        draft_before, draft_after = argv[1], argv[2]
+        found = load_json(argv[3], "findings file")
+        rows = found.get("findings") if isinstance(found, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise CannotCheck("the findings file %s is not pv findings output, an object with a findings list" % argv[3])
+        stance_shas, keep, dropped = set(), [], set()
+        if stance:
+            keep = read_keep(stance[0])
+            art = load_json(stance[1], "facts artifact")
+            stance_shas = {r.get("text_sha") for r in (art.get("map", []) if isinstance(art, dict) else [])
+                           if any(str(x).startswith("O") for x in r.get("facts", []))}
+            dropped = read_dropped(stance[2])
+        before, after = blocks(draft_before), blocks(draft_after)
+        old_text, new_text = open(draft_before).read(), open(draft_after).read()
+    except CannotCheck as e:
+        print("scope_check: cannot check: %s" % e)
+        return 2
+    out = scope_problems(before, after, rows, stance_shas)
+    for sid, k in keep:
+        if k in old_text and k not in new_text and k not in dropped:
+            out.append("%s lost \"%s\" and the writer's return does not name it as dropped" % (sid, k))
+    if not out:
+        print("scope: every change sits where a finding points")
         return 0
-    for line in extra:
+    for line in out:
         print(line)
-    for p in sorted(touched):
-        units = [u for u in before if u["para"] == p]
-        text = para_text(p)
-        print("paragraph %d (lines %d-%d), %s with no finding: %s" % (
-            p, units[0]["line"], units[-1].get("end_line", units[-1]["line"]), touched[p],
-            text if len(text) <= 100 else text[:97] + "..."))
     return 1
 
 

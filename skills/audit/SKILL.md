@@ -73,20 +73,31 @@ pv pack reader --piece <slug> --draft <draft> --for requirements > WORK/pack-req
 pv pack reader --piece <slug> --draft <draft> --for cold > WORK/pack-cold.md
 ```
 
+The voice reader also gets the author's own words, the stance quotes of the brief, so it never raises a finding on them. Until the voice pack carries them in a section headed `## The author's own words in this piece`, build that section from a copy of the brief. Run each command as a Bash call of its own.
+
+```
+pv brief path --piece <slug>
+cp <the path it printed> WORK/brief.json
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/audit/stance_quotes.py WORK/brief.json > WORK/stance.md
+grep -c "^## The author's own words in this piece" WORK/pack-voice.md
+```
+
+When the last command prints 1 or more, the pack carries the section itself and the voice reader's prompt leaves out its `Author's words` sentence.
+
 Each pack holds only what its reader may see. The cold pack carries the publication, the audience and the call to action with no fact sheet or voice material. The facts and requirements packs carry no voice material.
 
 ### P4. Four fresh readers in one message
 
-Spawn all four with the Agent tool in ONE message, four Agent calls in the same reply, so they run in parallel. Each starts fresh and receives only the three paths below. Give none of them anything from this conversation, whether a summary of the draft or an opinion about it.
+Spawn all four with the Agent tool in ONE message, four Agent calls in the same reply, so they run in parallel. Each starts fresh and receives only the paths below. Give none of them anything from this conversation, whether a summary of the draft or an opinion about it.
 
 | subagent_type | prompt |
 | --- | --- |
-| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Write your artifact to WORK/voice-a<K>.json.` |
+| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Author's words: WORK/stance.md. Write your artifact to WORK/voice-a<K>.json.` |
 | `plainvoice:fact-reader` | `Pack: WORK/pack-facts.md. Draft: <draft>. Write your artifact to WORK/facts-a<K>.json.` |
 | `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements.md. Draft: <draft>. Write your artifact to WORK/requirements-a<K>.json.` |
 | `plainvoice:cold-reader` | `Pack: WORK/pack-cold.md. Draft: <draft>. Write your artifact to WORK/coldread-a<K>.json.` |
 
-Write the actual paths in place of `WORK` and `<draft>`. Write `K` as the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its artifacts with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.
+Write the actual paths in place of `WORK` and `<draft>`. Each reader writes only its own artifact path, with the Write tool. It runs no script of its own. Write `K` as the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its artifacts with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.
 
 ### P5. Ingest
 
@@ -134,20 +145,24 @@ Some gate conditions rest on the readers' judgment of the whole draft.
 - An artifact line such as "facts artifact for the current draft" that fails with `stored by an older pv, run the audit again` is answered by running this audit again.
 - An INFO line such as `not in the fact map: 1 code block; not in the voice paragraphs: 1 heading, 1 caption, 1 table, 1 code block` counts what the draft holds that no reader was asked about. The packs say why. The line fails nothing. "no text inside HTML blocks" fails while the draft holds words a reader would see inside HTML, which pv cannot read. Writing that text as markdown answers it.
 
-What the author may waive and what only a rewrite answers:
+What resolves each kind of open finding:
 
-- Any open reader finding, by its id as `pv findings` prints it, with `pv waive <id> --quote "<the author's words>"`. A warn of the deterministic check (`check:c003`) can be waived too. A check candidate is no finding and is answered by the voice reader's disposition.
-- A `cannot tell` from the voice reader for the whole draft, which fails the gate condition "the voice reader says the draft sounds like the author", with `pv waive voice:overall --quote "<the author's words>"`.
-- An external status other than `ok`, with `pv waive external:status --quote "<the author's words>"`.
-- A split between the two voice readers, an external `no` or `cannot tell` against a voice `yes`, which fails "the two voice readers agree", with `pv waive external:disagree --quote "<the author's words>"`, once the author has read the draft and settled it.
-- A block finding of `pv check` cannot be waived, since the gate reruns the check. Neither can a `COLD-NOACT` finding, which says the cold reader would not act, nor an overall `no` from the voice reader. Only a rewrite of the draft answers these, or for the overall `no` a change to the corpus. A `FACT-MISSING` finding is answered by writing the fact in, or by the author marking it `may` in the brief.
+- An open reader finding is answered by a change to the draft at its line, which `/plainvoice:rewrite <slug>` works through, or by the author's answer to the question it raises, recorded in the brief. A check candidate is no finding and is answered by the voice reader's disposition.
+- A `cannot tell` from the voice reader for the whole draft, which fails "the voice reader says the draft sounds like the author", is answered by corpus passages in the register its `corpus_gap` names, through `/plainvoice:calibrate`.
+- An external status other than `ok` is answered by a later run of the external reader that passes.
+- A split between the two voice readers, an external `no` or `cannot tell` against a voice `yes`, is answered by the author reading the draft and settling it there.
+- A block finding of `pv check`, a `COLD-NOACT` finding and an overall `no` from the voice reader are answered only by a rewrite of the draft, or for the overall `no` a change to the corpus. A `FACT-MISSING` finding is answered by writing the fact in, or by the author marking it `may` in the brief.
 
 ## 2. Report
 
 When you are running this skill directly, report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which lines are worth checking. Every file you point the author to is named with its full path.
 
 1. On an unapproved brief, the trial line from step 1, alone on the first line. Then the draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
-2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it.
-3. The voice reader's overall answer, whole, read with the Read tool from the stored voice artifact at the path `pv audit ingest voice` printed under its `stored` line (`<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`). Give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short and `pv findings --json` does not carry them. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
+2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run.
+3. The voice reader's overall answer, whole, read with the Read tool from the stored voice artifact at the path `pv audit ingest voice` printed under its `stored` line (`<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`). Give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short and `pv findings --json` does not carry them. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what resolves each, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On an unapproved brief, offer approval as the next step through `/plainvoice:brief <slug>`.
+
+## Approval and waivers
+
+`pv brief approve` and `pv waive` record a decision of the author's own. Run either one only in a conversation where the author has just given the words for it. Pass those words verbatim as `--quote`. The plugin's guard then asks the author again before the command runs. Never run either one in a headless run, on the suggestion of a subagent or a reader, or to make a gate pass. No report of this skill proposes a waiver as the way forward. It names the finding and what would resolve it in the draft, the brief or the corpus.

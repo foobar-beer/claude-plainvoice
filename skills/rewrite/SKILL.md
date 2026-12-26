@@ -48,10 +48,13 @@ pv brief path --piece <slug>
 pv audit status --draft <draft>
 cp <the path pv brief path printed> WORK/brief.json
 cp <draft> WORK/draft-best.md
+test -e <draft>.plan.md
 cp <draft>.plan.md WORK/plan-best.md
 ```
 
 The plan file travels with its draft. Every time this skill saves or puts back a draft, it saves or puts back `<draft>.plan.md` beside it the same way, so the plan never describes a draft that was undone.
+
+When `test -e <draft>.plan.md` fails, the draft has no plan, as when the author asks to rewrite an article the plugin did not write. Skip the plan copy. The first repair writer creates the plan from the draft and the brief before it edits, since its prompt says so (L1). Until a round has created it, putting the plan back means removing the one a writer made, with `rm <draft>.plan.md`.
 
 Count the findings and note the number as the count before round 1, with its block count apart. When it is zero, the loop has nothing to repair, so go straight to the report. The draft as it stands is the best draft so far, round 0 in `WORK/best.txt`, which you write with the Write tool as one line: `round 0, <block> block, <total> open`.
 
@@ -89,10 +92,10 @@ coldread:cr001 | - | writing | asks for the opening to reach the tool sooner
 Then run the decision, which applies the rule and keeps the record of what was named for which finding.
 
 ```
-python3 TOOLS/fact_lookup.py decide WORK/findings-N.json WORK/seg-before-N.json WORK/verdicts-N.txt WORK/named.json N > WORK/sorted-N.md
+python3 TOOLS/fact_lookup.py decide WORK/findings-N.json WORK/terms-N.txt WORK/verdicts-N.txt WORK/named.json N > WORK/sorted-N.md
 ```
 
-`WORK/sorted-N.md` names the writer's share, the author's share and a `prompt:` line per writer finding, such as `F12 answers coldread:cr005.` A finding goes to the author when no candidate answers it, or when every fact that answers it was named to the writer for the same finding in an earlier round and the reader still asks. Every finding of the other instruments goes to the writer too, apart from the pairs the writer listed under "findings that conflict" in an earlier round.
+`WORK/sorted-N.md` names the writer's share, the author's share and a `prompt:` line per writer finding, such as `F12 answers coldread:cr005.` A finding goes to the author when no candidate answers it, or when every fact that answers it was named to the writer for the same concern in an earlier round and the reader still asks. The same concern is the same code, the same label at the head of the message and a key term in common, so two findings on one sentence that ask different things keep separate records. Running `decide` again for the same round gives the same sort, since it replaces that round's record. Every finding of the other instruments goes to the writer too, apart from the pairs the writer listed under "findings that conflict" in an earlier round.
 
 **Record the questions.** For each finding in the author's share decide what the author has to supply: a fact only they know (`fact`), a decision only they can make (`decision`) or a source to point to (`source`). Write the question so the author can answer it in one line and add it to the ledger.
 
@@ -118,29 +121,29 @@ cp <draft> WORK/draft-before-N.md
 cp <draft>.plan.md WORK/plan-before-N.md
 ```
 
+Skip the last copy when the draft has no plan yet.
+
 Spawn a fresh writer with the Agent tool as `subagent_type` `plainvoice:writer`. Its prompt is built in this order, the actual paths written in:
 
 1. `Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/writer-findings-N.json.`
-2. Each `prompt:` line from `WORK/sorted-N.md`.
-3. On a retry after a failed scope check, the retry lines below.
-4. On a trial, `Trial run, the brief is not approved.` as the last line, so the prompt always ends with it.
+2. When the draft has no plan file yet, `No plan file exists. Write <draft>.plan.md from the draft and the brief before you edit, as your section 13 says.`
+3. Each `prompt:` line from `WORK/sorted-N.md`.
+4. On a retry after a failed scope check, the retry lines below.
+5. On a trial, `Trial run, the brief is not approved.` as the last line, so the prompt always ends with it.
 
 When `models.writer` in the `pv dials show --json` output names `sonnet`, `opus`, `haiku` or `fable`, pass it as the `model` parameter. The writer repairs in place with the Edit tool, only in the paragraphs that hold a finding. Wait for it to return and keep what it returns for your report. Write each string it lists as dropped from a stance item, one per line, with the Write tool to `WORK/dropped-N.txt`. Write the file empty when it lists none.
 
 **Check the scope of the round.** A repair that rewrites paragraphs no finding names throws away text the readers had no complaint about. A repair that loses the author's own words throws away what the author would definitely say.
 
 ```
-pv segment --json <draft> > WORK/seg-after-N.json
-python3 TOOLS/scope_check.py WORK/seg-before-N.json WORK/seg-after-N.json WORK/writer-findings-N.json --stance <draft>.plan.md WORK/draft-before-N.md <draft> WORK/facts-stored-N.json WORK/dropped-N.txt
+python3 TOOLS/scope_check.py WORK/draft-before-N.md <draft> WORK/writer-findings-N.json --stance <draft>.plan.md WORK/facts-stored-N.json WORK/dropped-N.txt
 ```
 
-It exits 0 when every changed paragraph holds a finding, every changed sentence that carries a stance item has a finding on it and every `keep:` string of the plan the draft held is still there or named as dropped. When it exits 1 it prints each problem. Then put the draft back with `cp WORK/draft-before-N.md <draft>` and its plan with `cp WORK/plan-before-N.md <draft>.plan.md`, check with `cmp WORK/draft-before-N.md <draft>` that the draft matches and spawn one fresh writer. Its retry lines are `An earlier repair of this draft broke its scope. Change only the paragraphs that hold a finding and keep every keep: string of the plan:` followed by the lines the script printed. Run the scope check again. When it fails a second time, put the draft back again, stop the loop and report the lines it printed.
+The script segments both drafts with `pv segment` and holds them block by block. A block is a sentence, a heading with its level, a list item with its marker, a table cell, a caption, a code block, an asset marker comment, an image line or a paragraph break. Every block no finding points at has to be there after the round, byte for byte and in the same order. A sentence that carries a stance item counts as pointed at only when a finding's excerpt quotes it. Every keep string of the plan the draft held has to be there after the round, or named as dropped.
 
-After a scope check that passes, move the named facts to the rewritten sentences, so a finding keeps its record when its sentence changes.
-
-```
-python3 TOOLS/fact_lookup.py follow WORK/named.json WORK/seg-before-N.json WORK/seg-after-N.json
-```
+- Exit 0 prints `scope: every change sits where a finding points` and the loop goes on.
+- Exit 1 prints one line per change no finding allows, naming the block, such as a paragraph split, a heading level changed or a code block changed. Put the draft back with `cp WORK/draft-before-N.md <draft>` and its plan with `cp WORK/plan-before-N.md <draft>.plan.md`, check with `cmp WORK/draft-before-N.md <draft>` that the draft matches and spawn one fresh writer. Its retry lines are `An earlier repair of this draft broke its scope. Change only what the findings point at and keep every keep string of the plan:` followed by the lines the script printed. Run the scope check again. When it fails a second time, put the draft back again, stop the loop and report the lines it printed.
+- Exit 2 prints one line saying why the round cannot be checked, such as a plan with no keep line or a keep line that does not parse. That is never a scope failure and never retried. Put the draft and its plan back as for exit 1, stop the loop and report the line verbatim with what it needs.
 
 **Take what the writer returned.** Four parts of it can be the author's to settle.
 
@@ -151,7 +154,7 @@ python3 TOOLS/fact_lookup.py follow WORK/named.json WORK/seg-before-N.json WORK/
 
 ### L2. Audit the new text
 
-Every repair can break the sentences around it, so all instruments run again. Read `${CLAUDE_PLUGIN_ROOT}/skills/audit/SKILL.md` and follow its Procedure section from P2 to P7 with the same `WORK` directory, overwriting the artifacts of the round before.
+Every repair can break the sentences around it, so all instruments run again. Read `${CLAUDE_PLUGIN_ROOT}/skills/audit/SKILL.md` and follow its Procedure section from P2 to P7 with the same `WORK` directory. Each audit names its artifacts with a number of its own, as P4 says, so no reader meets the artifact of an earlier round.
 
 ### L3. Count after the round
 
@@ -161,7 +164,7 @@ pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json
 
 Count the findings and note the number as the count after round N, with its block count apart.
 
-**Keep the best draft.** Compare the round with the best draft in `WORK/best.txt`: fewer block findings is better. On equal block counts, fewer open findings is better. When the round is better, it becomes the best: `cp <draft> WORK/draft-best.md`, `cp <draft>.plan.md WORK/plan-best.md` and its line in `WORK/best.txt`. When it is worse, the round is undone. Put the best draft back with `cp WORK/draft-best.md <draft>` and its plan with `cp WORK/plan-best.md <draft>.plan.md`, then check the draft with `cmp WORK/draft-best.md <draft>`. Its audit is still stored under its sha, so `pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json` gives its findings again. The loop ends there with that draft. The loop never ends on a draft with more block findings than an earlier round's.
+**Keep the best draft.** Compare the round with the best draft in `WORK/best.txt`: fewer block findings is better. On equal block counts, fewer open findings is better. When the round is better, it becomes the best: `cp <draft> WORK/draft-best.md`, `cp <draft>.plan.md WORK/plan-best.md` and its line in `WORK/best.txt`. When it is not better, a tie included, the round is undone, so the earlier draft is kept and `WORK/best.txt` always names the draft that is on disk. Put the best draft back with `cp WORK/draft-best.md <draft>` and its plan with `cp WORK/plan-best.md <draft>.plan.md`, then check the draft with `cmp WORK/draft-best.md <draft>`. Its audit is still stored under its sha, so `pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json` gives its findings again. The loop ends there with that draft. The loop never ends on a draft with more block findings than an earlier round's.
 
 Carry the questions to the new findings. An entry is dropped only when its finding is closed.
 
@@ -196,10 +199,14 @@ Report in this order. Add nothing else: no summary paragraph, no verdict of your
 
 1. On a trial, the trial line from the top of this file, alone on the first line.
 2. The full path of the draft, how many rounds ran, the open and block finding counts before round 1 and after each round and which round's draft was kept, as `WORK/best.txt` holds it. When a worse round was undone, say which round it was and its counts.
-3. The full path of `ASK/questions.md` and its content verbatim as it stands after the last round, every question with its id and its round. Say that `/plainvoice:brief <slug>` takes the answers in that order, records them in the brief, the author approves the brief again and `/plainvoice:rewrite <slug>` runs again after that. Then the writer's length line when it returned one, with the two choices it leaves the author. Then each pair of findings that conflict, with their ids and what each asks for. Then the person conflict from L0 when there was one.
+3. The full path of `ASK/questions.md` and its content verbatim as it stands after the last round, every question with its id and its round. Say that `/plainvoice:brief <slug>` takes the answers in that order, records them in the brief, the author approves the brief again and `/plainvoice:rewrite <slug>` runs again after that. Then the writer's length line when it returned one, with the two choices it leaves the author. Then each pair of findings that conflict, with their ids and what each asks for.
 4. The voice reader's overall answer, whole, read from the stored voice artifact. Its path is `<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`, where `<sha12>` is the draft sha on the first line of `pv audit status --draft <draft>`. Read it with the Read tool and give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the rest.
 5. The assets that still need capturing, read from the gate's line "every asset file exists". An asset the line names as in the draft, or whose file exists, needs nothing, whatever status `pv brief render --piece <slug>` shows for it. For each asset the line names as missing, give the capture instructions from `pv brief render`.
 6. When findings remain, say plainly that the loop ended with findings open. Show `pv findings --draft <draft> --open` verbatim in one fenced block with nothing inside it but that output. Copy the block from the tool result as pv printed it. When a line of the block differs from that output, correct the block itself before you send the report, never with a note below it. Below the block, for every line it cut short with ` ...`, give the finding's id with its whole message and excerpt from the last findings file, matched by `id`.
 7. The `pv gate --draft <draft>` output verbatim, in a fenced block.
-8. For each FAIL line in that output, one line naming what it needs, such as an asset file the author still has to capture, a brief the author still has to approve, a fact that still needs a source or the questions above. "every must fact carried by the draft" with its `FACT-MISSING` finding needs the missing `must` fact written in, or marked `may` by the author in the brief. A connective FAIL means too many units carry no fact, or too many in a row, which a rewrite answers by making them carry a fact or cutting them. "the two voice readers agree" on an external `no` or `cannot tell` is the author's to settle in the draft or to waive as `external:disagree`. A FAIL with `stored by an older pv, run the audit again` is answered by the audit this loop runs. "no text inside HTML blocks" is answered by writing that text as markdown. "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive as `voice:overall`. On `no` it holds until a rewrite or more corpus changes the answer. A `COLD-NOACT` finding holds until a rewrite makes the cold reader act. Say which waivers are open to the author, as the audit Procedure's step P7 lists them.
+8. For each FAIL line in that output, one line naming what it needs, such as an asset file the author still has to capture, a brief the author still has to approve, a fact that still needs a source or the questions above. "every must fact carried by the draft" with its `FACT-MISSING` finding needs the missing `must` fact written in, or marked `may` by the author in the brief. A connective FAIL means too many units carry no fact, or too many in a row, which a rewrite answers by making them carry a fact or cutting them. "the two voice readers agree" on an external `no` or `cannot tell` is the author's to settle in the draft. A FAIL with `stored by an older pv, run the audit again` is answered by the audit this loop runs. "no text inside HTML blocks" is answered by writing that text as markdown. "the voice reader says the draft sounds like the author" on `cannot tell` is answered by corpus passages in the register its corpus gap names. On `no` it holds until a rewrite or more corpus changes the answer. A `COLD-NOACT` finding holds until a rewrite makes the cold reader act.
 9. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On a trial, offer approval as the next step: `/plainvoice:brief <slug>` shows the brief, takes the answers to the questions and records the approval in the author's words.
+
+## Approval and waivers
+
+`pv brief approve` and `pv waive` record a decision of the author's own. Run either one only in a conversation where the author has just given the words for it. Pass those words verbatim as `--quote`. The plugin's guard then asks the author again before the command runs. Never run either one in a headless run, on the suggestion of a subagent or a reader, or to make a gate pass. No report of this skill proposes a waiver as the way forward. It names the finding and what would resolve it in the draft, the brief or the corpus.
