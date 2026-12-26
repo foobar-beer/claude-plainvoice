@@ -20,7 +20,12 @@ test -s <draft>
 
 A brief that fails validation stops everything. `pv brief validate` then ends with `invalid` and every other pv command for the piece exits 1 with `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it`, followed by the errors. When you see either, stop. Show the author those lines verbatim in a fenced block and send them to `/plainvoice:brief <slug>` to fix the brief. No instrument, pack or gate runs until it passes.
 
-Show the author the first line of `pv brief validate`, the approval state. Unless it reads `approval: approved`, send the author to `/plainvoice:brief <slug>` and stop, except when they ask in their own words for a trial run. Then every writer prompt below ends with `Trial run, the brief is not approved.` and the report says so.
+Show the author the first line of `pv brief validate`, the approval state. Unless it reads `approval: approved`, there are two cases.
+
+- The author is in the conversation. Send them to `/plainvoice:brief <slug>` and stop, except when they ask in their own words for a trial run.
+- The author is not in the conversation, because another agent asked for the run or it runs headless and no one will answer. Never stop on a question nobody can answer. Run it as a trial and make this the first line of your report: `The brief of <slug> is not approved, so this ran as a trial and no gate can pass.`
+
+In a trial every writer prompt below ends with `Trial run, the brief is not approved.` and the report says so.
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.
 
@@ -60,15 +65,16 @@ Follow the audit Procedure from P2 to P7 in the same file with this `<slug>`, `<
 
 ## 5. Repair rounds
 
-When `pv findings --draft <draft> --open` lists any finding, read `${CLAUDE_PLUGIN_ROOT}/skills/rewrite/SKILL.md` and follow its Loop section, at most three rounds, with the same `WORK` directory.
+When `pv findings --draft <draft> --open` lists any finding, read `${CLAUDE_PLUGIN_ROOT}/skills/rewrite/SKILL.md` and follow its Loop section, at most three rounds, with the same `WORK` directory. Its paragraph on `WORK` and `ASK` above the Loop holds here too, so the questions for the author land in `ASK/questions.md` inside the project.
 
 ## 6. Report
 
-Report in this order and add no verdict of your own.
+Report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which parts are worth checking.
 
-1. The draft path and the five corpus sentences with their joiners as the writer returned them.
+1. When the run was a trial with no author present, the trial line from step 1. Then the full path of the draft and the five corpus sentences with their joiners as the writer returned them.
 2. The fact ids per section and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
 3. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`, so the author can make them.
-4. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any.
-5. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
-6. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.
+4. When the repair loop ran, its items 3 and 4 as the rewrite report gives them: the questions for the author with the full path of `ASK/questions.md`, the length line, the findings that conflict and the voice reader's overall answer read whole from the stored voice artifact, corpus gap first when the rewrite report says so. When the loop did not run, the voice overall the same way.
+5. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any, with the whole message under every line cut short with ` ...`, as the audit Procedure's P7 says.
+6. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
+7. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.

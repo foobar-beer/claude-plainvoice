@@ -107,9 +107,15 @@ pv brief approve --piece <slug> --quote "<the author's words>"
 
 The command records an author decision, so Claude Code asks the author to confirm it. In a session that skips permission prompts, the hook refuses it, so ask the author to run the command themselves with the `!` prefix. Show its output verbatim, which counts how many items of the brief are in the author's own words and how many an agent derived. Tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
 
-## Re-entry: what the draft lacks
+## Re-entry: the author's answers
 
-The rewrite skill stops when a reader asks for something the brief does not hold. Its report lists what the brief lacks, one question per finding, such as whom the reader asks for access. Take each question to the author in turn. Record each answer in the author's exact words as a fact with source type `author`, ref `conversation`, `"verified": true` and a `how` naming where the author said it. Route it to the section that needs it in the outline. When the answer is that the piece should not cover it, record it as an `avoid` entry or a `ban` requirement in the author's words. Then run step 10 again, from `pv brief validate` to `pv brief approve`, since any change clears the earlier approval. After the author approves, `/plainvoice:rewrite <slug>` runs the repair again.
+The rewrite skill ends with a list of questions for the author in `questions.md`, whose full path its report names, under `.plainvoice/work/<slug>-<time>/` in the project. Read that file and take the questions in its order, numbered straight through. When the author answers several at once, keep their order. The questions come in three groups and each group lands in a different place.
+
+- **Facts only you can give.** Record each answer in the author's exact words as a fact with source type `author`, ref `conversation`, `"verified": true` and a `how` naming where the author said it.
+- **Decisions.** A decision about what the piece covers becomes a requirement in the author's words, or an `avoid` entry or a `ban` requirement when the answer is that the piece leaves it out. A decision about length changes `length`.
+- **Sources to point to.** Open the source the author names, quote it and record it as a `doc`, `run` or `web` fact as step 5 says.
+
+Route each new fact to the section that needs it in the outline. Then run step 10 again, from `pv brief validate` to `pv brief approve`, since any change clears the earlier approval. After the author approves, `/plainvoice:rewrite <slug>` runs the repair again.
 
 When the rewrite stopped on the length line, put the same choice to the author here. They either raise `length.max` or name what the piece drops, which you record by marking that fact `may` or taking the item out. Then the author approves again.
 

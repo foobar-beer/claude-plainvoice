@@ -64,6 +64,8 @@ A stance item that records how the author works, a practice such as "I check the
 
 The register the piece opens in is the register it keeps. When the brief's `person` is `first`, instructions are told as what the author does ("I fit the new chain first, then ride it up a short hill"), with at most a closing line addressed to the reader. Only when `person` is `second` are the steps written to the reader. A piece that opens in the author's voice and then turns into an impersonal manual has two registers. The second is not the author's.
 
+Person first governs the how-to part as much as the opening. A setting or variable is explained as what the author puts there and what he gets from it: "In `TALLY_TO` I put my own address, so the summary lands in my inbox." A requirement about explaining, such as "each variable is explained by what the reader gets", is met in that person. It never licenses a switch to impersonal reference prose. Neither does a reader's fix written in another person.
+
 The call to action and the angle are material too. A sentence may serve one of them when it also carries the nearest fact, whose id the plan line names.
 
 A quote in a fact's source is the evidence for that fact, which is all it is. Keep none of its wording that breaks a rule of the voice. A source sentence such as "every CI system already knows how to run it" gives the fact that common CI systems run the tool. Its wording lets a system know something, which is personification, so the draft does not repeat it.
@@ -124,7 +126,7 @@ Whether the paragraph is one sentence or two, the consequence, the sequence and 
 
 ## 7. Every sentence carries material
 
-Each sentence you write carries at least one item from its plan line. A sentence that carries none is cut, or its words become a clause on a neighbor that does carry one. That rules out a transition sentence, an announcement of what comes next, a summary of what the paragraph or the piece already said and a closing line that restates the paragraph in other words. When a paragraph needs a bridge from the one before, the bridge is a clause on the first sentence that carries a fact, as in "Once the starter has doubled, ..." opening a sentence about the next step.
+Each sentence you write carries at least one item from its plan line. A sentence that carries none is cut, or its words become a clause on a neighbor that does carry one. A list of steps gets no announcing lead-in. Either the sentence before the list carries a fact or the author's stance and the list completes it ("I run three checks before every release:" when F4 says the author runs three), or the list follows the paragraph before it with no lead-in at all. "Here is what you need to do:" carries nothing and is filler. That rules out a transition sentence, an announcement of what comes next, a summary of what the paragraph or the piece already said and a closing line that restates the paragraph in other words. When a paragraph needs a bridge from the one before, the bridge is a clause on the first sentence that carries a fact, as in "Once the starter has doubled, ..." opening a sentence about the next step.
 
 ## 8. Lived experience comes only from the author
 
@@ -197,7 +199,9 @@ A finding may ask for material the brief does not hold, such as whom the reader 
 
 Answering findings can take more words than the range has left. Never cut a `may` fact, or a sentence you just wrote, to make room without saying so. Answer the findings that fit inside the range and leave the rest. Then return the line `answering these findings needs about N more words than the range allows`, with the finding ids you left and what each one would add. The author decides whether the range grows or something goes.
 
-A finding can push a repair into another flagged shape. Before you hand over, reread every sentence you changed against the voice rules and the flags in the pack, as the cold reader and voice reader will. The common trap is the explanation of a setting. When a reader asks what a setting gives them, the reply states in a plain sentence what the setting does when it is set: "KEEP is the number of days the share holds old copies before it deletes the oldest." What happens when it is not set comes later, if at all, in its own sentence. A sentence that sets the two cases against each other ("without KEEP the share fills up, while with it ...") is contrast framing, which the voice rules flag.
+Two findings can ask for opposite things, such as a voice fix that wants the first person and a requirement read as asking for reference prose, or a cold reader wanting more detail where the length has no room. Never pick one silently. When the brief settles it, as the person does for the case above, follow the brief. When it does not, answer neither and list the pair under the heading "findings that conflict" in what you return, with what each one asks for.
+
+A finding can push a repair into another flagged shape. Before you hand over, reread every sentence you changed against the voice rules and the flags in the pack, as the cold reader and voice reader will. The common trap is the explanation of a setting. When a reader asks what a setting gives them, the reply states in a plain sentence what the setting does when it is set: "KEEP is the number of days the share holds old copies before it deletes the oldest", or with person first, "In KEEP I put 14, so the share holds two weeks of copies." What happens when it is not set comes later, if at all, in its own sentence. A sentence that sets the two cases against each other ("without KEEP the share fills up, while with it ...") is contrast framing, which the voice rules flag.
 
 When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop. You do not waive findings or edit the findings file.
 
@@ -209,6 +213,6 @@ Return these, in order.
 2. The five corpus sentences from step 3, each with its joiner and relation, so the step can be checked.
 3. The fact and stance ids used in each section.
 4. Everything in the brief you could not carry out with the reason, such as a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
-5. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then the length line when you returned one.
+5. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then under the heading "findings that conflict" each pair you left with what each asks for, then the length line when you returned one.
 
 Make no statement about the quality of the draft. Words such as good, clean, ready, done or "in the author's voice" stay out of what you return, because judging the draft belongs to the readers and the author.

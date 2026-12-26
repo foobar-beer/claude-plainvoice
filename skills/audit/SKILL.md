@@ -40,7 +40,7 @@ The write and rewrite skills read this file and follow this section too. It take
 
 ### P1. Work directory and dials
 
-Make a work directory and keep the path it prints, which is `WORK` below. Then read the dials.
+Make a work directory and keep the path it prints, which is `WORK` below. It sits in the system temp directory because pv writes the packs and findings into it through shell redirects, which the plainvoice hooks refuse inside `.plainvoice/`. Name its full path whenever you point the author to a file in it. Then read the dials.
 
 ```
 mktemp -d -t plainvoice-audit.XXXXXX
@@ -138,10 +138,10 @@ What the author may waive and what only a rewrite answers:
 
 ## 2. Report
 
-When you are running this skill directly, report in this order and add no verdict of your own.
+When you are running this skill directly, report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which lines are worth checking. Every file you point the author to is named with its full path.
 
 1. The draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
 2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it.
-3. The voice reader's overall answer with its confidence and corpus gap, then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
+3. The voice reader's overall answer, whole, read with the Read tool from the stored voice artifact at the path `pv audit ingest voice` printed under its `stored` line (`<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`). Give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short and `pv findings --json` does not carry them. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.
