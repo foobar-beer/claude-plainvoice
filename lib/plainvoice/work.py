@@ -23,7 +23,7 @@ from .voice import PvError, atomic_write
 
 # Every command that prints a pack or a listing takes --out.
 OUT_COMMANDS = (
-    ("voice", "show"), ("corpus", "list"), ("rule", "list"), ("dials", "show"), ("segment",), ("metrics",),
+    ("voice", "show"), ("voice", "metrics"), ("corpus", "list"), ("rule", "list"), ("dials", "show"), ("segment",), ("metrics",),
     ("check",), ("piece", "list"), ("piece", "length"), ("brief", "render"),
     ("brief", "show"), ("audit", "status"), ("findings",), ("gate",), ("pack", "writer"), ("pack", "reader"),
     ("work", "list"),
