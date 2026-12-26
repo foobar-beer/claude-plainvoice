@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
+import timing
 from helpers import FILL, FIXTURES, HUGE, L, expand, load_cases, run_pv
 
 from plainvoice import check as C
@@ -45,7 +46,7 @@ class Bounded(unittest.TestCase):
         started = time.monotonic()
         res = check_text_bounded(text, seconds=2, rules=_rules(SLOW_RULE))
         took = time.monotonic() - started
-        self.assertLess(took, 4)
+        self.assertLess(took, timing.deadline(4))
         self.assertTrue(res.timed_out)
         self.assertIsNone(res.doc)
         self.assertEqual(res.exit_code, 1)
@@ -74,7 +75,7 @@ class Bounded(unittest.TestCase):
         res = check_text_bounded("Fine.\n\n" + STUCK, dials={"limits": {"check_seconds": 2}},
                                  rules=_rules(SLOW_RULE))
         self.assertTrue(res.timed_out)
-        self.assertLess(time.monotonic() - started, 4)
+        self.assertLess(time.monotonic() - started, timing.deadline(4))
 
     def test_the_dial_is_validated(self):
         for bad in (1, 121, "20", True, None):
@@ -128,7 +129,7 @@ class BoundedCli(unittest.TestCase):
         draft.write_text("Plain words open the draft.\n\n" + STUCK + "\n", encoding="utf-8")
         started = time.monotonic()
         r = self.pv("check", draft, code=1)
-        self.assertLess(time.monotonic() - started, 6)
+        self.assertLess(time.monotonic() - started, timing.deadline(6))
         self.assertIn('L3 U-TIMEOUT block: "' + STUCK + '" - pv could not read this draft in 2 seconds; '
                       'the last unit it started was at line 3', r.stdout)
         self.assertIn("    fix: break that line up or fence it", r.stdout)

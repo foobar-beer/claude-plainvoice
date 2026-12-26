@@ -27,6 +27,7 @@ import time
 import unittest
 
 import regex_gen
+import timing
 from helpers import ROOT
 
 from plainvoice import check, cli, detect, evalx, metrics, segment, voice
@@ -223,7 +224,7 @@ class RegexAudit(unittest.TestCase):
         _PATS[:] = [re.compile(r"[ \t]*,"), re.compile(r"^(?:<b(?:\s[^<>]*)?/?>)+$"), re.compile(r"\bok\b")]
         started = time.monotonic()
         slow = audit([0, 1, 2], 3, hard=2.0)
-        self.assertLess(time.monotonic() - started, 30)
+        self.assertLess(time.monotonic() - started, timing.deadline(30))
         self.assertEqual(len(slow), 2, slow)
         self.assertTrue(any("[ \\t]*," in s for s in slow))
         self.assertTrue(any("<b" in s for s in slow))

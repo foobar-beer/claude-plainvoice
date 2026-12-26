@@ -36,7 +36,8 @@ class NineLineQuote(unittest.TestCase):
                            "verified": True, "how": "Read the step in the doc.", "weight": "may"})
         b["assets"].append({"id": "A3", "kind": "code", "purpose": "The reader sees the whole step",
                             "shows": "The Sharpen step:\n\tsoak, angle, burr, flip, burr, hone",
-                            "near": "S1", "capture": "Copied from docs/pipeline.md", "path": "", "status": "ready"})
+                            "near": "S1", "capture": "Copied from docs/pipeline.md", "path": "", "status": "ready",
+                            "content": STEP, "source": {"ref": "docs/pipeline.md", "quote": STEP}})
         b["outline"][0]["assets"].append("A3")
         k.write_brief(b)
         self.brief = b

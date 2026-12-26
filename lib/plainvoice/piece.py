@@ -31,10 +31,12 @@ from pathlib import Path
 
 from . import check as C
 from . import detect
-from .safetext import (RE_UNPRINTABLE, RE_UNPRINTABLE_BUT_NL, UNPRINTABLE, bad_chars_phrase, control_chars, printable,
-                       printable_block, shown_path)
+from .safetext import visible as _visible
+from .safetext import (RE_UNPRINTABLE, RE_UNPRINTABLE_BUT_NL, UNPRINTABLE, bad_chars_phrase, char_class,
+                       control_chars, printable, printable_block, shown_path)
 from .segment import RE_LINKDEF, RE_TABLE_SEP, Unit, count_words, find_span, normalize_ws, segment
-from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
+from .voice import (DIAL_CAPS, FsError, PvError, Store, atomic_write, fs, fs_is_file, fs_resolve, fs_why,
+                    now, project_root, read_capped, read_utf8, resolve_path)
 
 SCHEMA_PIECE = "plainvoice.piece.v1"
 SCHEMA_BRIEF = "plainvoice.brief.v1"
@@ -82,7 +84,8 @@ FINDING_KINDS = ("register",)
 # print these values in a fenced block of their own and keep the lines; one-line places such as gate details
 # and errors print them through printable. Every other field is one line, so a newline there is an error.
 # A derived item's from stays one line too, since it is printed inline after the item it marks.
-MULTILINE_FIELDS = ("facts.source.quote", "stance.quote", "assets.shows", "assets.capture")
+MULTILINE_FIELDS = ("facts.source.quote", "stance.quote", "assets.shows", "assets.capture", "assets.content",
+                    "assets.source.quote")
 MULTILINE_ALLOW = "\n\t\r"
 # A supported unit cites at most this many ids. More is a list written as a sentence, or padding.
 MAX_UNIT_IDS = 3
@@ -92,8 +95,7 @@ FINDING_SEVERITIES = ("block", "warn")
 # Every unit pv segment finds holds words a reader reads, so every kind is in the fact map. A quoted block is
 # someone else's words, but quoting them is a claim that they were said. A heading is often the piece's
 # boldest claim.
-MAP_UNIT_KINDS = ("sentence", "code-lead-in", "list-item", "table-cell", "caption", "heading", "blockquote",
-                  "front-matter")
+MAP_UNIT_KINDS = ("sentence", "code-lead-in", "list-item", "table-cell", "caption", "heading", "blockquote")
 FACT_CLASSES = ("supported", "connective", "structure", "title", "unsupported", "filler", "fabricated-experience")
 # title is for the draft's title, its first H1. Only that unit takes it. It is the piece's name, held to the
 # brief's working title by the requirements reader, so it needs no fact. Every other heading is a label or a
@@ -125,7 +127,7 @@ FACT_CLASS_DEFS = (
                               "`author` and no stance item behind it"),
 )
 WORD_COUNT_NOTE = ("every unit of the body, a quoted block included unless it is a verified quotation of the brief; "
-                   "code assets and front matter left out")
+                   "code assets left out")
 # What the fact map and the voice paragraphs leave out of a draft and why. The facts and voice packs print the
 # line for their reader and the gate counts what this draft holds of each. Text inside an HTML block is in
 # neither: pv cannot read it, so the gate fails while one holds words a reader would see.
@@ -136,14 +138,14 @@ RE_ALT_ATTR = re.compile(r"""\b(?:alt|title|aria-label|placeholder|value|label)\
 HTML_LINE = ("pv cannot read text inside an HTML block, so the gate fails while one holds words a reader would see; "
              "write that text as markdown.")
 LEFT_OUT_LINES = {
-    "facts": "What the map leaves out and why: code assets (commands and output; the sentence that introduces one is "
-             "a unit), front matter keys and values of up to %d words (site metadata; a longer value is a unit) and "
-             "link definitions (addresses no reader sees). The gate fails a draft that holds anything else outside "
-             "a unit. " % LABEL_MAX_WORDS + HTML_LINE,
+    "facts": "What the map leaves out and why: code assets (their text is the brief's, approved by the author and "
+             "shown below with its source; the sentence that introduces one is a unit) and link definitions "
+             "(addresses no reader sees). The gate fails a draft that holds anything else outside a unit. "
+             + HTML_LINE,
     "voice": "What the paragraph question leaves out and why: headings, tables and the captions under images and "
              "tables (labels and data, too short to compare with the corpus passage by passage; raise a finding on "
              "the line when one is off), verified quotations (a quoted block whose text is a quote of the brief is "
-             "someone else's words), code assets and front matter (not prose). A quoted block that is not a "
+             "someone else's words) and code assets (not prose). A quoted block that is not a "
              "verified quotation is the writer's prose and is listed with the paragraphs. " + HTML_LINE,
 }
 # The brief's length, in words, as validation accepts it. A number outside it is refused before any use.
@@ -235,82 +237,8 @@ def wrapped(text, indent="", width=None):
     return lines or [indent + text]
 # A path or ref longer than this is refused by validation before any file system call sees it.
 MAX_PATH_CHARS = 1024
-# The largest draft, brief, artifact or source document pv reads. A larger file, or one that is not a regular
-# file (a device such as /dev/zero, a FIFO), is refused before a byte of it is read.
-MAX_FILE_BYTES = 10 * 1024 * 1024
-
-
-class FsError(PvError):
-    """A file system call on a path an author or a reader supplied failed. The message is one line; why holds the
-    reason alone, for a caller that names the path its own way."""
-
-    def __init__(self, msg, why=None):
-        super().__init__(msg)
-        self.why = why or msg
-
-
-def fs_why(e):
-    """Why a file system call failed, in a few words. Python 3.12 reports a symlink loop in Path.resolve as a
-    RuntimeError and an open or a stat of one as ELOOP."""
-    if isinstance(e, RuntimeError) or getattr(e, "errno", None) == errno.ELOOP:
-        return "a symlink loop"
-    return printable(getattr(e, "strerror", None) or str(e), 120) or type(e).__name__
-
-
-def fs(what, path, fn, *args):
-    """fn(*args) for a path from a brief, an argument or an artifact. Every file system call on such a path goes
-    through here, so a loop, a missing directory or a permission problem is one PvError line, never a traceback."""
-    try:
-        return fn(*args)
-    except FsError:
-        raise
-    except (OSError, RuntimeError, ValueError) as e:
-        raise FsError("cannot read %s %s (%s)" % (what, shown_path(path), fs_why(e)), fs_why(e))
-
-
-def fs_resolve(path, what="the path"):
-    return fs(what, path, lambda: Path(path).resolve())
-
-
-def fs_is_file(path, what="the path"):
-    """Whether path names a regular file. A loop or a permission problem is an error, not False."""
-    def go():
-        try:
-            st = os.stat(path)
-        except FileNotFoundError:
-            return False
-        except NotADirectoryError:
-            return False
-        return stat.S_ISREG(st.st_mode)
-    return fs(what, path, go)
-
-
-def read_capped(path, what, cap=MAX_FILE_BYTES):
-    """The bytes of a regular file of at most cap bytes. Anything else is refused before it is read."""
-    def go():
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise FsError("cannot read %s %s, since it is not a regular file" % (what, shown_path(path)),
-                              "it is not a regular file")
-            if st.st_size > cap:
-                why = "it holds %s bytes, more than the %d MB pv reads" % (_num(st.st_size), cap // (1024 * 1024))
-                raise FsError("cannot read %s %s, since %s" % (what, shown_path(path), why), why)
-            chunks, size = [], 0
-            while True:
-                b = os.read(fd, min(1 << 20, cap + 1 - size))
-                if not b:
-                    break
-                chunks.append(b)
-                size += len(b)
-                if size > cap:
-                    raise FsError("cannot read %s %s, since it grew past the %d MB pv reads" % (
-                        what, shown_path(path), cap // (1024 * 1024)))
-            return b"".join(chunks)
-        finally:
-            os.close(fd)
-    return fs(what, path, go)
+# The largest draft, brief, artifact or source document pv reads (voice.MAX_FILE_BYTES).
+from .voice import MAX_FILE_BYTES  # noqa: E402
 
 
 def read_text_capped(path, what, cap=MAX_FILE_BYTES):
@@ -688,25 +616,10 @@ class Draft:
         return "is not in the draft. Copy it character for character from line %d" % line
 
     def map_units(self):
-        """Every unit the fact map holds: the units pv segment finds and each front matter value of more than
-        LABEL_MAX_WORDS words, which a site shows as a description or a card and pv segment leaves out."""
+        """Every unit the fact map holds: the units pv segment finds. A piece draft holds no front matter."""
         if self._map_units is None:
-            units = [u for u in self.doc.units if u.kind in MAP_UNIT_KINDS]
-            self._map_units = units + self.front_matter_units()
+            self._map_units = [u for u in self.doc.units if u.kind in MAP_UNIT_KINDS]
         return self._map_units
-
-    def front_matter_units(self):
-        lines = [ln.rstrip("\r") for ln in self.lines[:self.n_lines]]
-        n = max([u.n for u in self.doc.units] + [0])
-        out = []
-        for key, a, b, text in front_matter_values(lines):
-            words = count_words(text)
-            if words > LABEL_MAX_WORDS:
-                n += 1
-                start = self.starts[a - 1]
-                out.append(Unit(n=n, kind="front-matter", line=a, end_line=b, para=-1, text=text, start=start,
-                                end=self.starts[b - 1] + len(self.lines[b - 1]), words=words, block=-1))
-        return out
 
     def title_unit(self):
         """The draft's title: its first H1 heading, an ATX "# " line or a setext heading underlined with "=", as a
@@ -714,10 +627,11 @@ class Draft:
         for u in self.doc.units:
             if u.kind != "heading":
                 continue
-            raw = self.lines[u.line - 1] if u.line - 1 < len(self.lines) else ""
-            nxt = self.lines[u.line] if u.line < len(self.lines) else ""
-            if re.match(r" {0,3}#(?:[ \t]|$)", raw) or (not raw.lstrip().startswith("#")
-                                                       and re.match(r" {0,3}=+[ \t]*$", nxt)):
+            raw = self.lines[u.line - 1].rstrip("\r") if u.line - 1 < len(self.lines) else ""
+            # A setext heading's text may run over several lines; its underline is the line after the last.
+            under = self.lines[u.end_line].rstrip("\r") if u.end_line < len(self.lines) else ""
+            if re.match(r" {0,3}#(?:[ \t]|$)", raw) or (not re.match(r" {0,3}#{1,6}(?:[ \t]|$)", raw)
+                                                       and re.match(r" {0,3}=+[ \t]*$", under)):
                 return u
         return None
 
@@ -763,7 +677,7 @@ class Draft:
 
     def left_out(self, brief=None, scan=None):
         """What this draft holds that the fact map or the voice paragraphs leave out, as {reader: [phrase]}. The
-        code assets, link definitions and front matter come from the scan of the raw lines, so an indented
+        code assets and link definitions come from the scan of the raw lines, so an indented
         footnote paragraph, which the scan refuses, is never counted as code."""
         sc = scan or scan_draft(self, brief)
         doc = self.doc
@@ -771,12 +685,11 @@ class Draft:
         count = lambda kind: sum(1 for b in blocks if b.kind == kind)
         code = len(sc.code_assets)
         verified = len(quotations(self, brief)[0])
-        front = ["front matter"] if sc.front_matter else []
-        facts = ([_plural(code, "code asset")] if code else []) + front + (
+        facts = ([_plural(code, "code asset")] if code else []) + (
             [_plural(sc.link_definitions, "link definition")] if sc.link_definitions else [])
         voice = ["%s" % _plural(n, word) for n, word in (
             (count("heading"), "heading"), (count("caption"), "caption"), (count("table"), "table"),
-            (verified, "verified quotation"), (code, "code asset")) if n] + front
+            (verified, "verified quotation"), (code, "code asset")) if n]
         return {"facts": facts, "voice": voice}
 
     def html_text(self):
@@ -805,7 +718,8 @@ class Draft:
 
     def numbered(self):
         width = len(str(max(1, self.n_lines)))
-        return "\n".join("%*d  %s" % (width, n, self.lines[n - 1].rstrip("\r")) for n in range(1, self.n_lines + 1))
+        return "\n".join("%*d  %s" % (width, n, visible(self.lines[n - 1].rstrip("\r")))
+                         for n in range(1, self.n_lines + 1))
 
 
 # What a piece draft may hold -----------------------------------------------
@@ -813,10 +727,10 @@ class Draft:
 # The gate's condition "the draft holds only what pv reads" rests on a scan of the raw lines that is kept
 # deliberately simple and does not use pv segment. A piece is markdown prose with a few kinds of block. A fence
 # is the block of a code asset of the brief, with the asset's marker on the line above it. A comment stands
-# alone on its line. A link definition is the strict one-line form, front matter sits at line 1 and code is
+# alone on its line. A link definition is the strict one-line form, there is no front matter and code is
 # never indented. The scan names whatever breaks one of those rules. Then every line holding a letter or a
 # digit has to be inside a unit pv segment reports, a code asset, a whole-line comment, a link definition or
-# the front matter. A line where the scan and pv segment disagree is then in neither, so it fails.
+# nothing else. A line where the scan and pv segment disagree is then in neither, so it fails.
 
 RE_FENCE_OPEN = re.compile(r"(`{3,}|~{3,})(.*)$")
 RE_QUOTE_MARK = re.compile(r" {0,3}> ?")
@@ -832,16 +746,11 @@ RE_WORD_CHAR = re.compile(r"[^\W_]")
 RE_HTML_START = re.compile(r"</?[A-Za-z][\w-]*(?:\s|/?>|$)|<[!?]")
 # A title in an inline link or image: [text](destination "title").
 RE_MD_TITLE = re.compile(r"\]\(\s*(?:<[^>\n]*>|[^)\s]+)\s+(\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))\s*\)")
-RE_FM_KEY = re.compile(r"[\"']?([A-Za-z0-9_][\w .-]*?)[\"']?\s*(?::(?=\s|$)|=)\s*(.*)$")
-RE_FM_ITEM = re.compile(r"-(?:\s+(.*))?$")
-YAML_BLOCK = ("|", ">", "|-", ">-", "|+", ">+")
+# A first line that opens front matter in some renderer or static site generator (YAML ---, TOML +++, JSON or
+# Hugo ;;;) or that renders as a thematic break. pv strips all whitespace before matching it.
+RE_FRONT_OPENER = re.compile(r"(?:-{3,}|\+{3,}|;{3,}|\*{3,}|_{3,}|(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})")
 # Asset kinds whose block in the draft may be a fence (IN_DRAFT_KINDS).
 FENCE_ASSET_KINDS = ("code", "chart", "diagram")
-# A fence whose info string names text holds prose, so three sentences in one fail "code assets hold code".
-PROSE_INFO = ("", "text", "markdown", "md", "txt", "plain", "plaintext")
-CODE_PROSE_WORDS = 6
-CODE_PROSE_LINES = 3
-RE_PROSE_END = re.compile(r"[.!?][\"'\u201d\u2019)\]*_]*$")
 
 
 def _indent(s):
@@ -874,71 +783,6 @@ def _whole_comment(s):
         and t.count("-->") == 1
 
 
-def _fm_unquote(v):
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-        return v[1:-1]
-    return v
-
-
-def front_matter_span(lines):
-    """(first, last) line of the front matter, which only line 1 can open, or None."""
-    if lines and lines[0].strip() in ("---", "+++"):
-        delim = lines[0].strip()
-        for j in range(1, len(lines)):
-            t = lines[j].strip()
-            if t == delim or (delim == "---" and t == "..."):
-                return 1, j + 1
-    return None
-
-
-def front_matter_values(lines):
-    """(key, first line, last line, text) for every string value of the front matter, read as simple YAML or
-    TOML: a key with a value, a value continued on indented lines, a block scalar and the items of a list."""
-    span = front_matter_span(lines)
-    if span is None:
-        return []
-    out, cur = [], None
-
-    def close():
-        if cur and cur[3]:
-            out.append((cur[0], cur[1], cur[2], normalize_ws(" ".join(cur[3]))))
-
-    key = "front matter"
-    for idx in range(span[0], span[1] - 1):
-        s, ln = lines[idx], idx + 1
-        if not s.strip() or s.lstrip().startswith("#"):
-            continue
-        col = _indent(s)[0]
-        body = s.strip()
-        if cur is not None and cur[5] and col > cur[4]:
-            cur[3].append(body)
-            cur[2] = ln
-            continue
-        item = RE_FM_ITEM.match(body)
-        m = RE_FM_KEY.match(body)
-        if item and not m:
-            close()
-            cur = [key, ln, ln, [_fm_unquote(item.group(1) or "")], col, False]
-            continue
-        if m:
-            close()
-            key, value = m.group(1).strip(), m.group(2).strip()
-            if value in YAML_BLOCK:
-                cur = [key, ln, ln, [], col, True]
-            else:
-                cur = [key, ln, ln, [_fm_unquote(value)] if value else [], col, False]
-            continue
-        if cur is not None and col > cur[4]:
-            cur[3].append(body)
-            cur[2] = ln
-            continue
-        close()
-        cur = [key, ln, ln, [body], col, False]
-    close()
-    return out
-
-
 def fence_assets(brief):
     """Ids of the assets of the brief whose block in the draft may be a fence."""
     out = []
@@ -949,6 +793,33 @@ def fence_assets(brief):
     return out
 
 
+# Characters a draft may not hold anywhere. A bidi control shows text in an order no reader of pv sees; a
+# zero-width or other invisible character hides words or splits them; a control does either. A tab is allowed.
+RE_DRAFT_HIDDEN = re.compile(char_class(UNPRINTABLE - {0x09}))
+# Every image in a draft, inline or reference style, outside code spans. Its target is checked separately.
+RE_ANY_IMAGE = re.compile(r"!\[(?:[^\]\\]|\\.)*\](?:\(\s*(?:<([^>]*)>|([^)\s]*))[^)]*\)|\[[^\]]*\])?")
+# A data: URL as the target of an image, a link, a link definition or an autolink.
+RE_DATA_URL = re.compile(r"(?:\]\(\s*<?|\]:\s*<?|<)\s*data:", re.I)
+RE_CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
+IMAGE_ASSET_KINDS = ("screenshot", "chart", "diagram")
+
+
+def image_assets(brief):
+    """Ids of the assets of the brief an image may show."""
+    return [a["id"] for a in (brief or {}).get("assets") or [] if isinstance(brief, dict)
+            and isinstance(a, dict) and isinstance(a.get("id"), str) and a.get("kind") in IMAGE_ASSET_KINDS]
+
+
+# The info string of a code asset's fence: nothing, or one word naming the language, as Markdown renderers read it.
+RE_FENCE_INFO = re.compile(r"[A-Za-z0-9_+#.-]{0,32}")
+
+
+def visible(text):
+    """Text with every character a draft may not hold written as <U+XXXX>, so a pack or a message never prints
+    a bidi control or an invisible character raw. Tabs and line breaks stay."""
+    return _visible(text)
+
+
 class DraftScan:
     """What scan_draft found in a draft's raw lines."""
 
@@ -957,7 +828,6 @@ class DraftScan:
         self.allowed = {}         # line -> what holds it outside a unit
         self.reported = set()     # lines a problem already names
         self.code_assets = []     # {"id", "line", "end", "info", "body"} for each declared fence
-        self.front_matter = None  # (first, last) line
         self.titles = []          # (line, title) of each inline link or image title
         self.footnotes = 0        # indented footnote continuation lines
         self.link_definitions = 0
@@ -973,13 +843,26 @@ def scan_draft(draft, brief=None):
     sc = DraftScan()
     lines = [ln[:-1] if ln.endswith("\r") else ln for ln in draft.lines[:draft.n_lines]]
     n = len(lines)
-    span = front_matter_span(lines)
+    for k, ln_text in enumerate(lines):
+        hidden = sorted({"U+%04X" % ord(c) for c in RE_DRAFT_HIDDEN.findall(ln_text)})
+        if hidden:
+            sc.fail(k + 1, "line %d holds %s, which a reader does not see or sees reordered, so the text shown is not "
+                           "the text pv reads; remove %s" % (k + 1, _join_and(hidden), "it" if len(hidden) == 1
+                                                             else "them"))
+    if getattr(draft, "raw", b"").startswith(b"\xef\xbb\xbf"):
+        # A byte order mark is U+FEFF too. pv and most renderers drop it, but it is a zero-width character, so a
+        # draft starts without one; the writer saves the file as UTF-8 with no BOM.
+        sc.fail(1, "line 1 starts with U+FEFF, a byte order mark; a draft holds no zero-width character, so save "
+                   "the file as UTF-8 without a BOM")
+    image_ids = image_assets(brief)
+    images_used = {}
     start = 0
-    if span:
-        sc.front_matter = span
-        for k in range(span[0], span[1] + 1):
-            sc.allowed[k] = "front matter"
-        start = span[1]
+    if lines and RE_FRONT_OPENER.fullmatch(lines[0].strip()):
+        # A piece draft holds no front matter. Every renderer reads this line differently (a rule, the start of
+        # YAML or TOML), so pv refuses it rather than guess. The publication's metadata lives in the brief.
+        sc.fail(1, "line 1 is %s, which opens front matter or draws a rule; a piece draft holds no front matter, "
+                   "so the publication's metadata lives in the brief. Start the draft with its title"
+                % _short(lines[0].strip(), 20))
     ids = fence_assets(brief)
     used = {}
     stack = []          # content columns of the open list items
@@ -1046,7 +929,12 @@ def scan_draft(draft, brief=None):
                 prev = lines[i - 1] if i > 0 else ""
                 aid = next((x for x in ids if _whole_comment(prev)
                             and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(x), prev)), None)
-                if aid and aid not in used:
+                if aid and aid not in used and not RE_FENCE_INFO.fullmatch(info):
+                    sc.fail(ln, 'line %d gives the fence of code asset %s the info string "%s", which is more than '
+                                'a language; a code asset\'s fence carries at most one word, its language. Anything '
+                                'you want to say about the code goes outside the fence'
+                            % (ln, aid, _short(visible(info), 40)), block)
+                elif aid and aid not in used:
                     used[aid] = ln
                     sc.code_assets.append({"id": aid, "line": ln, "end": last, "info": info,
                                            "body": lines[i + 1:last - 1]})
@@ -1087,7 +975,10 @@ def scan_draft(draft, brief=None):
             m = RE_LINKDEF_STRICT.match(content)
             dest = m.group(2)[1:-1] if m and m.group(2).startswith("<") else (m.group(2) if m else "")
             if m and not para and dest and RE_DESTINATION.match(dest):
-                if m.group(3):
+                if dest.strip().lower().startswith("data:"):
+                    sc.fail(ln, "line %d links a data: URL, whose content no reader of pv sees; link a file of the "
+                                "project instead" % ln)
+                elif m.group(3):
                     sc.fail(ln, 'line %d gives a link definition the title %s, which a reader sees as a tooltip '
                                 'and pv does not read; drop the title' % (ln, _short(m.group(3), 60)))
                 else:
@@ -1104,6 +995,27 @@ def scan_draft(draft, brief=None):
             continue
         for m in RE_MD_TITLE.finditer(content):
             sc.titles.append((ln, m.group(1)[1:-1]))
+        bare = RE_CODE_SPAN.sub(lambda m: " " * len(m.group(0)), content)
+        if RE_DATA_URL.search(bare):
+            sc.fail(ln, "line %d links a data: URL, whose content no reader of pv sees; link a file of the project "
+                        "instead" % ln)
+        elif RE_ANY_IMAGE.search(bare):
+            prev = next((lines[j] for j in range(i - 1, -1, -1) if lines[j].strip()), "")
+            aid = next((x for x in image_ids if _whole_comment(prev)
+                        and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(x), prev)), None)
+            shown = len(RE_ANY_IMAGE.findall(bare))
+            if aid is None or i == 0 or not lines[i - 1].strip() == prev.strip():
+                sc.fail(ln, "line %d shows an image that is no asset of the brief; declare it as an asset of kind "
+                            "screenshot, chart or diagram and put its marker (<!-- A1 -->) on the line directly "
+                            "above the image" % ln)
+            elif shown > 1:
+                sc.fail(ln, "line %d shows %d images under the marker of %s; an image asset is one image, so give "
+                            "each its own asset and marker" % (ln, shown, aid))
+            elif aid in images_used:
+                sc.fail(ln, "line %d shows image asset %s again, whose image is on line %d; an image asset is shown "
+                            "once" % (ln, aid, images_used[aid]))
+            else:
+                images_used[aid] = ln
         if not depth and eff < 4:
             item = RE_LIST_MARK.match(content)
             if item:
@@ -1149,25 +1061,10 @@ def draft_problems(draft, brief=None, scan=None):
     return sc, sorted(problems)
 
 
-def code_asset_prose(asset):
-    """Why a code asset reads as prose, or None. A line reads as a sentence when it holds 6 words or more and
-    ends in sentence punctuation."""
-    body = [ln.strip() for ln in asset["body"] if ln.strip()]
-    prose = [ln for ln in body if count_words(ln) >= CODE_PROSE_WORDS and RE_PROSE_END.search(ln)]
-    info = (asset["info"].split() or [""])[0].lower()
-    if body and len(prose) * 2 > len(body):
-        return "%d of its %d lines read as sentences" % (len(prose), len(body))
-    if info in PROSE_INFO and len(prose) >= CODE_PROSE_LINES:
-        return "it is fenced as %s and holds %d lines that read as sentences" % (
-            "plain text" if not info else info, len(prose))
-    return None
-
-
-CODE_ASSET_RULE = ("A code asset holds code: commands, configuration, a log or output. Its fence carries the "
-                   "language. The asset's marker stands on the line above it. A fence whose lines read as "
-                   "sentences (more than half of them hold %d words or more and end in sentence punctuation) fails "
-                   "the gate. So does a fence marked text, markdown, md or txt, or with no language, that holds %d "
-                   "such lines. Write prose outside the fence." % (CODE_PROSE_WORDS, CODE_PROSE_LINES))
+CODE_ASSET_RULE = ("A code asset's text is the brief's. Its fence holds the asset's content exactly, line for "
+                   "line, under the asset's marker. Paste it and do not change a character; the fence may carry "
+                   "one word after its opening backticks, the language. The gate compares the two after line endings and trailing spaces and fails on "
+                   "the first line that differs. Anything you want to say about the code goes outside the fence.")
 
 
 # What the writer pack tells the writer a draft may hold. Each rule is one the gate's condition "the draft holds
@@ -1181,8 +1078,7 @@ DRAFT_RULES = (
     "- A comment stands alone on its line and closes there. The characters <!-- and --> appear nowhere else, not "
     "even in a code span.",
     "- A link definition is [label]: destination on a line of its own, with no title.",
-    "- Front matter sits at line 1. A front matter value of more than %d words is a unit the fact reader maps."
-    % LABEL_MAX_WORDS,
+    "- No front matter. The draft starts with its title; the publication's metadata lives in the brief.",
     "- No HTML. pv does not read it.",
     "- A quoted block is someone else's words only when its text is a quote of the brief (a fact's source.quote or "
     "a stance quote). Any other quoted block is your prose and pv reads it as such. Verified quotations may hold "
@@ -1239,8 +1135,45 @@ def piece_check(draft, store, brief, **kw):
     quoted blocks. Every quoted block left in that text is the writer's prose. It always runs under the time
     limit of limits.check_seconds, so a draft that cannot be read in time gets a U-TIMEOUT block finding and
     fails, never a command that hangs."""
-    return C.check_with_voice(check_text_for(draft, brief), store, bounded=True, path=str(draft.path),
-                              source_sha=draft.sha, include_quotes=True, **kw)
+    res = C.check_with_voice(check_text_for(draft, brief), store, bounded=True, path=str(draft.path),
+                             source_sha=draft.sha, include_quotes=True, **kw)
+    return authors_words(res, draft, brief)
+
+
+def stance_spans(draft, brief):
+    """(start, end, stance id) of each place the draft reproduces a stance quote of the brief, whitespace aside."""
+    out = []
+    for o in (brief or {}).get("stance") or [] if isinstance(brief, dict) else []:
+        q = o.get("quote") if isinstance(o, dict) else None
+        if not isinstance(q, str) or not isinstance(o.get("id"), str) or quote_words(q) < MIN_QUOTE_WORDS:
+            continue
+        rx = re.compile(r"\s+".join(re.escape(t) for t in q.split()))
+        out += [(m.start(), m.end(), o["id"]) for m in rx.finditer(draft.text)]
+    return out
+
+
+def authors_words(res, draft, brief):
+    """A pv check finding whose words all lie inside a stance quote the draft reproduces is the author's own
+    phrase. It becomes a candidate with the note "the author's words, stance O2", never a block or a warn. A read
+    code (U-) and the locked floor (F-DASH, F-ATTR) are left as they are."""
+    spans = stance_spans(draft, brief)
+    if not spans or res is None:
+        return res
+    for k, f in enumerate(res.findings):
+        if f.get("severity") == "candidate" or str(f.get("code", "")).startswith("U-") \
+                or f.get("code") in detect.LOCKED_BLOCK:
+            continue
+        a, b = f.get("start"), f.get("end")
+        sid = next((sid for x, y, sid in spans if isinstance(a, int) and isinstance(b, int) and x <= a and b <= y),
+                   None)
+        if sid is None:
+            continue
+        f["severity"] = "candidate"
+        f["note"] = "the author's words, stance %s" % sid
+        f["message"] = "%s (the author's words, stance %s)" % (f.get("message") or "", sid)
+        if k < len(res.hits):
+            res.hits[k].severity = "candidate"
+    return res
 
 
 def check_for_cli(draft_path, store, **kw):
@@ -1266,8 +1199,6 @@ def problems_detail(scan, problems, shown=6):
     if not problems:
         held = [_plural(n, w) for n, w in ((len(scan.code_assets), "code asset"), (scan.comments, "comment"),
                                            (scan.link_definitions, "link definition")) if n]
-        if scan.front_matter:
-            held.append("front matter")
         return "every line with words is in a unit" + (", or in %s" % _join_and(held) if held else "")
     out = "; ".join(msg for _, msg in problems[:shown])
     if len(problems) > shown:
@@ -1692,6 +1623,7 @@ def validate_brief(brief, root, store=None):
                 E("%s path %s %s" % (w, shown_path(a["path"]), why))
         if a.get("status") not in ASSET_STATUSES:
             E("%s status must be one of %s" % (w, ", ".join(ASSET_STATUSES)))
+        _validate_asset_content(a, w, root, E, W)
         if a.get("status") == "ready" and root is not None and _nonempty(a.get("path")) \
                 and not asset_path_problem(root, a["path"]):
             ok, why = asset_file_ok(root, a["path"])
@@ -1805,6 +1737,104 @@ def priority_sentence(brief):
     """The priority as a plain sentence: what gives way first when voice, facts and length conflict."""
     order = priority(brief)
     return "when they conflict, %s gives way first, %s next and %s last." % (order[-1], order[-2], order[0])
+
+
+def is_content_asset(a):
+    """Whether an asset is a fenced block whose text the brief holds: code, chart or diagram with no path."""
+    return isinstance(a, dict) and a.get("kind") in FENCE_ASSET_KINDS and not _nonempty(a.get("path"))
+
+
+def content_lines(text):
+    """The lines of a block's text as pv compares them: line endings and trailing whitespace dropped, blank lines
+    at the end left out."""
+    out = [ln.rstrip() for ln in str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
+def _validate_asset_content(a, w, root, E, W):
+    """content and source of an asset. The text of a code asset is the brief's, so the author's approval covers
+    it and the gate holds the draft's fence to it line by line."""
+    content, src = a.get("content"), a.get("source")
+    if not is_content_asset(a):
+        for k in ("content", "source"):
+            if k in a:
+                E("%s carries %s, but only a fenced asset (code, chart or diagram with no path) has fixed text; a %s "
+                  "is written by the writer and mapped by the fact reader, so remove %s"
+                  % (w, k, printable(a.get("kind"), 20) if a.get("kind") in ASSET_KINDS else "file asset", k))
+        return
+    if content is None:
+        if a.get("kind") == "code":
+            E("%s is a code asset with no content. Its text is part of the brief, so the author's approval covers it "
+              "and the gate holds the draft's fence to it: add \"content\" with the lines of the block exactly as "
+              "the draft shows them. When they come from a document, add \"source\": {\"ref\": <file>, "
+              "\"quote\": <the lines in that file>} as well. Approve the brief again after the change" % w)
+        return
+    if not isinstance(content, str) or not content_lines(content):
+        E("%s content must hold the lines of the block, as a non-empty string" % w)
+        return
+    if src is None:
+        W("%s has no source, so its content rests on the author's word" % w)
+        return
+    if not isinstance(src, dict) or set(src) - {"ref", "quote"} or not _nonempty(src.get("ref")) \
+            or not _nonempty(src.get("quote")):
+        E('%s source must be {"ref": <file in the project>, "quote": <the lines of the content in that file>}' % w)
+        return
+    if src["ref"].lstrip().startswith("~") or len(src["ref"]) > MAX_PATH_CHARS:
+        E("%s source.ref must be a path from the project root or an absolute path of at most %d characters"
+          % (w, MAX_PATH_CHARS))
+        return
+    if root is None:
+        return
+    path = _resolve_ref(root, src["ref"])
+    try:
+        found = fs_is_file(path, "source.ref")
+        body = read_text_capped(path, "source.ref") if found else None
+    except FsError as e:
+        E("%s source.ref %s cannot be read (%s)" % (w, shown_path(src["ref"]), e.why))
+        return
+    if body is None:
+        E("%s source.ref %s does not exist (resolved as %s)" % (w, shown_path(src["ref"]), shown_path(path)))
+    elif normalize_ws(src["quote"]) not in normalize_ws(body):
+        E("%s source.quote is not in %s. Copy the lines from the file exactly" % (w, shown_path(src["ref"])))
+
+
+def unchecked_assets(brief, root):
+    """Ids of the content assets whose text pv cannot confirm: no source, or a source quote pv did not find."""
+    out = []
+    for a in (brief or {}).get("assets") or [] if isinstance(brief, dict) else []:
+        if not is_content_asset(a) or not isinstance(a.get("content"), str):
+            continue
+        errs = []
+        _validate_asset_content(a, "", root, errs.append, errs.append)
+        if errs:
+            out.append(printable(a.get("id")))
+    return out
+
+
+def fence_mismatch(asset, brief):
+    """Why a code asset's fence in the draft is not the content of its asset in the brief, or None."""
+    a = next((x for x in (brief or {}).get("assets") or [] if isinstance(x, dict) and x.get("id") == asset["id"]),
+             None)
+    content = a.get("content") if isinstance(a, dict) else None
+    if not isinstance(content, str) or not content_lines(content):
+        return ("its asset in the brief has no content, so pv cannot tell what the block holds; add content to %s "
+                "(pv brief validate says how)" % asset["id"])
+    want, have = content_lines(content), content_lines("\n".join(asset["body"]))
+    for k in range(max(len(want), len(have))):
+        w = want[k] if k < len(want) else None
+        h = have[k] if k < len(have) else None
+        if w != h:
+            line = asset["line"] + 1 + k
+            if h is None:
+                return "the block ends at draft line %d, but the brief's content goes on with \"%s\"" % (
+                    line - 1, _short(w, 60))
+            if w is None:
+                return "line %d holds \"%s\", past the end of the brief's content" % (line, _short(h, 60))
+            return "line %d holds \"%s\" where the brief's content has \"%s\"" % (
+                line, _short(h, 60), _short(w, 60))
+    return None
 
 
 def _field_kind(field):
@@ -1977,8 +2007,9 @@ def _p(value):
     return printable("" if value is None else value)
 
 
-def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
-    """The brief as markdown, every value on its own line made printable. parts limits the sections for packs."""
+def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None, draft=None):
+    """The brief as markdown, every value on its own line made printable. parts limits the sections for packs.
+    With a draft each asset also says where the draft holds it, as the gate finds it."""
     b = brief if isinstance(brief, dict) else {}
     parts = parts or ("frame", "audience", "purpose", "requirements", "stance", "facts", "assets", "outline",
                       "avoid")
@@ -2085,11 +2116,23 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
             out.append("- (none)")
         for a in assets:
             out.append("- %s %s, %s" % (_p(a.get("id")), _p(a.get("kind")), _p(a.get("status"))))
+            if draft is not None and draft.exists and isinstance(a.get("id"), str):
+                at = asset_reference(draft, a)
+                out.append("  - %s" % ("in the draft at line %d" % at if at else "not in the draft yet"))
             for k in ("purpose", "shows", "near", "capture", "path"):
                 if _multi(a.get(k)) and "assets." + k in MULTILINE_FIELDS:
                     out += ["  - %s:" % k, ""] + _fenced(a[k]) + [""]
                 elif a.get(k):
                     out.append("  - %s: %s" % (k, _p(a[k])))
+            if isinstance(a.get("content"), str):
+                out += ["  - content, the block's text exactly:", ""] + _fenced(a["content"]) + [""]
+            src = a.get("source") if isinstance(a.get("source"), dict) else None
+            if src is not None:
+                out.append("  - source: %s" % _p(src.get("ref")))
+                if isinstance(src.get("quote"), str):
+                    out += ["  - quote:", ""] + _fenced(src["quote"]) + [""]
+            elif is_content_asset(a) and isinstance(a.get("content"), str):
+                out.append("  - source: none, the content rests on the author's word")
     stance_text = {o.get("id"): o.get("claim") for o in b.get("stance") or [] if isinstance(o, dict)}
     if "outline" in parts:
         out += ["", "## Outline", ""]
@@ -2264,12 +2307,39 @@ def restatement_problem(code, restatement, excerpt):
             else "the sentence in your own words")
     if not isinstance(restatement, str) or not restatement.strip():
         return "is missing; a %s finding carries restatement, %s" % (code, what)
-    if count_words(restatement) < RESTATEMENT_MIN_WORDS:
-        return "holds %s; a restatement is at least %d words, %s" % (
-            _plural(count_words(restatement), "word"), RESTATEMENT_MIN_WORDS, what)
-    if isinstance(excerpt, str) and normalize_ws(restatement).lower() == normalize_ws(excerpt).lower():
-        return "is the excerpt copied, which restates nothing; give %s" % what
+    words = word_list(restatement)
+    if len(set(words)) < RESTATEMENT_MIN_WORDS:
+        return "holds %s; a restatement is at least %d different words, %s" % (
+            _plural(len(set(words)), "different word"), RESTATEMENT_MIN_WORDS, what)
+    if isinstance(excerpt, str):
+        share = shared_in_order(words, word_list(excerpt))
+        if share * 100 >= RESTATEMENT_MAX_SHARED * len(words):
+            return ("shares %d of its %d words in order with the sentence, %d%% or more, so it repeats the sentence "
+                    "and restates nothing; give %s" % (share, len(words), RESTATEMENT_MAX_SHARED, what))
     return None
+
+
+RE_WORD = re.compile(r"[^\W_]+(?:['\u2019][^\W_]+)*")
+# A restatement may share fewer than this share of its words, in order, with the sentence it restates.
+RESTATEMENT_MAX_SHARED = 60
+
+
+def word_list(text):
+    """The words of a text, lower case, without punctuation."""
+    return [w.lower() for w in RE_WORD.findall(text if isinstance(text, str) else "")]
+
+
+def shared_in_order(a, b):
+    """How many words of a appear in b in the same order: the longest common subsequence of the two."""
+    if not a or not b:
+        return 0
+    prev = [0] * (len(b) + 1)
+    for x in a:
+        cur = [0]
+        for j, y in enumerate(b):
+            cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1]
 
 
 def _follow_finding_ok(w, f, ex, start, draft, P):
@@ -2568,18 +2638,8 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             P("%s would_author_write_it %r must be yes, no or cannot tell" % (w, verdict))
         if not _nonempty(p.get("why")):
             P(w + " why must say what the compared passages do that the paragraph does or does not do")
-        if "reused_from" in p:
-            rf = p.get("reused_from")
-            files = {e.get("file") for e in ctx.store.index() if isinstance(e, dict)} if ctx.store is not None \
-                else set()
-            if not _nonempty(rf):
-                P(w + " reused_from must name the corpus file the paragraph is reused from, or be left out")
-            elif rf not in files:
-                P("%s reused_from %s is not a file of the corpus index (pv corpus list shows them)"
-                  % (w, printable(rf)))
-            if verdict != "cannot tell":
-                P("%s names reused_from, so it is answered cannot tell, since the author's own words cannot be judged "
-                  "against themselves" % w)
+        if "reused_from" in p or is_reused(p):
+            _validate_reused(w, p, para, verdict, ctx, P)
         elif verdict == "cannot tell" and quote_words(p["why"]) < MIN_QUOTE_WORDS:
             P("%s is cannot tell, so why must say in at least %d different words what the corpus lacks to tell"
               % (w, MIN_QUOTE_WORDS))
@@ -2623,6 +2683,50 @@ def _weak_no(f):
 # names the corpus file in reused_from. The reader cannot judge the author's words against themselves, so it is
 # cannot tell. The gate and pv findings count it on its own.
 REUSED_PREFIX = "reused from corpus"
+
+
+# A paragraph reused from the corpus shares at least this many words in a row with the corpus file.
+REUSED_RUN_WORDS = 8
+
+
+def word_runs(words, n):
+    return {tuple(words[k:k + n]) for k in range(len(words) - n + 1)}
+
+
+def _validate_reused(w, p, para, verdict, ctx, P):
+    """A paragraph said to be reused from the corpus: answered cannot tell, with a why of at least 3 words and a
+    run of REUSED_RUN_WORDS words in a row that pv finds in the named corpus file, or in some corpus file when
+    the reader names none."""
+    rf = p.get("reused_from")
+    if verdict != "cannot tell":
+        P("%s names reused_from, so it is answered cannot tell, since the author's own words cannot be judged "
+          "against themselves" % w)
+    if isinstance(p.get("why"), str) and len(word_list(p["why"])) < RESTATEMENT_MIN_WORDS:
+        P("%s is reused from the corpus, so why must say in at least %d words where the author wrote it"
+          % (w, RESTATEMENT_MIN_WORDS))
+    index = [e for e in ctx.store.index() if isinstance(e, dict)] if ctx.store is not None else []
+    if "reused_from" in p:
+        if not _nonempty(rf):
+            P(w + " reused_from must name the corpus file the paragraph is reused from, or be left out")
+            return
+        if rf not in {e.get("file") for e in index}:
+            P("%s reused_from %s is not a file of the corpus index (pv corpus list shows them)" % (w, printable(rf)))
+            return
+        names = [rf]
+    else:
+        names = [e.get("file") for e in index if isinstance(e.get("file"), str)]
+    text = " ".join(u.text for u in ctx.draft.doc.units if u.para == para)
+    runs = word_runs(word_list(text), REUSED_RUN_WORDS)
+    for name in names:
+        try:
+            body = read_text_capped(ctx.store.corpus_dir / name, "a corpus file")
+        except (PvError, OSError):
+            continue
+        if runs & word_runs(word_list(body), REUSED_RUN_WORDS):
+            return
+    P("%s is said to be reused from %s, but pv finds no %d words in a row it shares with %s; answer it as a "
+      "paragraph of the draft" % (w, printable(rf) if "reused_from" in p else "the corpus", REUSED_RUN_WORDS,
+                                 "that file" if "reused_from" in p else "any corpus file"))
 
 
 def is_reused(p):
@@ -3150,6 +3254,12 @@ def _validate_coldread(art, ctx, P):
           % len(noact))
     if act == "yes" and noact:
         P("answers.would_i_act is yes, so no COLD-NOACT finding belongs in the artifact")
+    blocks = [f for f, _ in located if f.get("severity") == "block" and f["code"] != "COLD-NOACT"]
+    if act == "yes" and blocks:
+        P("answers.would_i_act is yes, but %s %s block finding%s of your own; a reader stopped by a block would not "
+          "act, so answer no or resolve them in your reading" % (
+              _join_and([printable(f.get("id"), 40) for f in blocks]), "is a" if len(blocks) == 1 else "are",
+              "" if len(blocks) == 1 else "s"))
     objs = ans.get("objections")
     n_obj = sum(1 for f, _ in located if f["code"] == "COLD-OBJECTION")
     if isinstance(objs, list) and n_obj != len(objs):
@@ -3179,10 +3289,17 @@ def _validate_could_not_restate(v, findings, ctx, P):
         if not isinstance(line, int) or isinstance(line, bool) or not 1 <= line <= ctx.draft.n_lines:
             P("%s line %r must be a line of the draft (1 to %d)" % (w, line, ctx.draft.n_lines))
             continue
+        if line in lines:
+            P("%s names line %d again; list each sentence you could not restate once" % (w, line))
+            continue
         lines.add(line)
         if not _nonempty(e.get("why")):
             P(w + " why must say what stopped you restating it")
-        why = restatement_problem("COLD-UNPARSEABLE", e.get("restatement"), None)
+        on_line = next((f.get("excerpt") for f, _ in located if f["line"] == line
+                        and isinstance(f.get("excerpt"), str)), None)
+        if on_line is None:
+            on_line = ctx.draft.lines[line - 1] if line - 1 < len(ctx.draft.lines) else None
+        why = restatement_problem("COLD-UNPARSEABLE", e.get("restatement"), on_line)
         if why:
             P("%s restatement %s" % (w, why))
         if not any(f["code"] == "COLD-UNPARSEABLE" and f["line"] == line for f, _ in located):
@@ -3277,14 +3394,24 @@ class Rejected(Exception):
         return "\n".join(lines)
 
 
-def set_aside(path):
+def set_aside(path, root=None):
     """Move a rejected artifact file to <name>.rejected-<n>.json beside it, n the first number not taken, so a
-    retry starts from a new file and not from a patch of the rejected one. Returns (new path, None) or (None, why
-    it stayed)."""
+    retry starts from a new file and not from a patch of the rejected one. pv moves only a regular file, not a
+    symlink, that lies inside a work directory pv work new made in this project; any other file stays where it
+    is, so a wrong path never moves a draft, a record or a corpus file. Returns (new path, None) or (None, why it
+    stayed)."""
+    from . import work as W
     p = Path(path)
     try:
-        if not stat.S_ISREG(os.lstat(p).st_mode):
-            return None, "it is not a regular file"
+        st = os.lstat(p)
+    except OSError as e:
+        return None, fs_why(e)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "it is a symlink or not a regular file, which pv never moves"
+    if W.work_dir_of(p, root or project_dir()) is None:
+        return None, ("pv moves a rejected file only inside a work directory it made (pv work new --piece <slug>), "
+                      "so it leaves this one where it is")
+    try:
         base = p.name[:-5] if p.name.endswith(".json") else p.name
         for n in range(1, 10000):
             target = p.with_name("%s.rejected-%d.json" % (base, n))
@@ -3655,6 +3782,8 @@ def earlier_draft(piece, ref):
     """(sha, Draft) of an earlier draft pv read: the audit snapshot whose sha starts with ref. A prefix of at
     least 7 characters names it when one snapshot matches."""
     ref = (ref or "").strip().lower()
+    if not ref:
+        raise PvError("--since takes the sha of an earlier draft; it is empty")
     if not re.fullmatch(r"[0-9a-f]{7,64}", ref):
         raise PvError("--since takes the sha of an earlier draft, at least 7 hex characters as pv prints them")
     found = []
@@ -3736,8 +3865,26 @@ def mark_since(rows, draft, piece, earlier):
     return counts
 
 
-def since_line(sha, counts):
-    return "since draft %s: %s" % (sha[:12], ", ".join("%d %s" % (counts[m], m) for m in SINCE_MARKS))
+def changed_outside_pv(piece, sha):
+    """The readers whose stored artifact for a draft sha is there but no longer the file pv recorded."""
+    adir = piece.audit_dir(sha)
+    hashes = recorded_hashes(piece)
+    return [inst for inst in INSTRUMENTS if (adir / ("%s.json" % inst)).is_file()
+            and not is_recorded(piece, adir / ("%s.json" % inst), hashes)]
+
+
+def changed_note(sha, changed):
+    """The note that an earlier artifact was edited outside pv and so marks nothing, or ""."""
+    if not changed:
+        return ""
+    return ("the %s artifact%s of draft %s %s changed outside pv, so pv does not use %s to mark findings"
+            % (_join_and(changed), "" if len(changed) == 1 else "s", sha[:12], "was" if len(changed) == 1 else
+               "were", "it" if len(changed) == 1 else "them"))
+
+
+def since_line(sha, counts, changed=()):
+    line = "since draft %s: %s" % (sha[:12], ", ".join("%d %s" % (counts[m], m) for m in SINCE_MARKS))
+    return semicolon(line, changed_note(sha, changed)) if changed else line
 
 
 def waive(finding_id, quote, draft_path=None):
@@ -4108,12 +4255,13 @@ def evaluate(piece, store=None):
             "holds" if len(hidden) == 1 else "hold", _plural(n_hidden, "word")))
     scan, problems = draft_problems(draft, brief)
     add("the draft holds only what pv reads", not problems, problems_detail(scan, problems))
-    prose_assets = [(a, code_asset_prose(a)) for a in scan.code_assets]
-    prose_assets = [(a, why) for a, why in prose_assets if why]
-    add("code assets hold code", not prose_assets,
-        "; ".join("%s at line %d reads as prose, %s; write the text outside the fence" % (a["id"], a["line"], why)
-                  for a, why in prose_assets) if prose_assets else
-        (_plural(len(scan.code_assets), "code asset") if scan.code_assets else "no code asset"))
+    differ = [(a, fence_mismatch(a, brief)) for a in scan.code_assets]
+    differ = [(a, why) for a, why in differ if why]
+    add("code assets hold code", not differ,
+        "; ".join("%s at line %d is not its content in the brief, %s" % (a["id"], a["line"], why)
+                  for a, why in differ) if differ else
+        ("%s, each the content of its asset in the brief" % _plural(len(scan.code_assets), "code asset")
+         if scan.code_assets else "no code asset"))
     words = piece_words(draft, brief)
     rng = _word_range(brief)
     if rng is None:
@@ -4405,8 +4553,13 @@ def evaluate(piece, store=None):
             _plural(n_cw, "word"), "is" if n_cw == 1 else "are",
             ", ".join("%s at line %d holds %d" % (a["id"], a["line"], w) for a, w in cw)))
     unchecked = unchecked_facts(brief, piece.root)
-    if unchecked:
-        res.info.append(unchecked_line(unchecked))
+    rests = [unchecked_line(unchecked)] if unchecked else []
+    ua = unchecked_assets(brief, piece.root)
+    if ua:
+        rests.append("%s on the author's word (%s)" % (
+            "1 code asset rests" if len(ua) == 1 else "%d code assets rest" % len(ua), ", ".join(ua)))
+    if rests:
+        res.info.append("; ".join(rests))
     for inst in ("check",) + FINDING_SOURCES:
         n = sum(1 for r in rows if r["instrument"] == inst and r["severity"] == "warn" and r["status"] == "open"
                 and (inst == "check" or inst in arts))
@@ -4428,8 +4581,10 @@ def evaluate(piece, store=None):
     if prev is not None:
         counts = mark_since([dict(r) for r in rows if r["status"] == "open"], draft, piece, prev)
         n = counts["new on unchanged text"]
-        res.info.append("%s raised on text unchanged since draft %s, the one read before this; pv findings "
-                        "--since %s marks each" % (_plural(n, "open finding"), prev[0][:12], prev[0][:12]))
+        line = ("%s raised on text unchanged since draft %s, the one read before this; pv findings --since %s "
+                "marks each" % (_plural(n, "open finding"), prev[0][:12], prev[0][:12]))
+        changed = changed_outside_pv(piece, prev[0])
+        res.info.append(semicolon(line, changed_note(prev[0], changed)) if changed else line)
     applied = [r for r in rows if r["status"] == "waived" and (r["instrument"] == "check" or r["instrument"] in arts)]
     res.waivers = [_waiver_row(r) for r in applied]
     if ov_w is not None:
@@ -4806,9 +4961,13 @@ def artifact_rules(inst, ctx):
               "you gave up. A reader who would not act stops the piece.",
               "Each entry in `objections` has one `COLD-OBJECTION` warn finding.",
               "A follow finding (%s) quotes the whole sentence it is about as its `excerpt` and carries "
-              "`restatement`, the sentence in your own words in at least %d words. For `COLD-UNPARSEABLE` it may "
-              "say what you could not resolve. No other finding carries `restatement`."
-              % (", ".join("`%s`" % c for c in FOLLOW_CODES), RESTATEMENT_MIN_WORDS),
+              "`restatement`, the sentence in your own words: at least %d different words, fewer than %d%% of them "
+              "shared in order with the sentence. For `COLD-UNPARSEABLE` it may say what you could not resolve. No "
+              "other finding carries `restatement`."
+              % (", ".join("`%s`" % c for c in FOLLOW_CODES), RESTATEMENT_MIN_WORDS, RESTATEMENT_MAX_SHARED),
+              "Every line appears once in `could_not_restate`; its restatement follows the same rule.",
+              "`would_i_act` is `yes` only when the artifact holds no block finding: a reader a block stopped would "
+              "not act.",
               "Every entry in `could_not_restate` has a `COLD-UNPARSEABLE` finding on its line and every "
               "`COLD-UNPARSEABLE` finding has an entry on its line. The list is empty when you could restate every "
               "sentence.",
@@ -4999,7 +5158,13 @@ def cmd_brief_validate(args):
 
 def cmd_brief_render(args):
     p = _piece_arg(args)
-    _out(render_brief(load_valid_brief(p), p.slug, piece=p))
+    path = getattr(args, "draft", None)
+    if path is not None and not str(path).strip():
+        raise PvError("--draft takes the path of the piece's draft; it is empty")
+    draft = Draft(path) if path else (Draft(p.draft_path) if fs_is_file(p.draft_path, "the draft") else None)
+    if path and not draft.exists:
+        raise PvError("the draft %s does not exist" % shown_path(path))
+    _out(render_brief(load_valid_brief(p), p.slug, piece=p, draft=draft))
     return 0
 
 
@@ -5263,7 +5428,8 @@ def cmd_findings(args):
     if not d.exists:
         raise PvError("the draft %s does not exist" % shown_path(p.draft_rel))
     store = resolve_store()
-    earlier = earlier_draft(p, args.since) if getattr(args, "since", None) else None
+    earlier = earlier_draft(p, args.since) if getattr(args, "since", None) is not None else None
+    changed = changed_outside_pv(p, earlier[0]) if earlier else []
     rows, arts, _, ctx = collect_findings(p, d, store)
     since = mark_since(rows, d, p, earlier) if earlier else None
     shown = [r for r in rows if r["status"] == "open"] if args.open else rows
@@ -5275,7 +5441,7 @@ def cmd_findings(args):
                "missing": missing, "overall": reader_overall(arts), "findings": shown, "unreadable": odd,
                "untrusted": untrusted}
         if since is not None:
-            doc["since"] = {"draft_sha256": earlier[0], "counts": since}
+            doc["since"] = {"draft_sha256": earlier[0], "counts": since, "changed_outside_pv": changed}
         _out(safe_json(doc))
         return 0
     # An artifact the gate does not count is named first, with the gate's own line, before any of its findings.
@@ -5314,7 +5480,7 @@ def cmd_findings(args):
     nb = sum(1 for r in rows if r["status"] == "open" and r["severity"] == "block")
     _out("%d open (%d block, %d warn), %d waived" % (n_open, nb, n_open - nb, len(rows) - n_open))
     if since is not None:
-        _out(since_line(earlier[0], since))
+        _out(since_line(earlier[0], since, changed))
     return 0
 
 
@@ -5387,6 +5553,9 @@ def register_cli(sub):
         a.add_argument("--piece", required=True, metavar="SLUG")
         if name == "approve":
             a.add_argument("--quote", required=True, help="the author's own words of approval")
+        if name in ("render", "show"):
+            a.add_argument("--draft", metavar="PATH", help="say where this draft holds each asset (the piece's own "
+                                                           "draft is used when it exists)")
         a.set_defaults(func=fn)
 
     p = sub.add_parser("audit", help="audit artifacts of a draft")

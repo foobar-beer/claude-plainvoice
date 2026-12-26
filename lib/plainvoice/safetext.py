@@ -47,6 +47,29 @@ def char_class(points):
 RE_UNPRINTABLE = re.compile(char_class(UNPRINTABLE))
 RE_UNPRINTABLE_BUT_TAB = re.compile(char_class(UNPRINTABLE - {0x09}))
 RE_UNPRINTABLE_BUT_NL = re.compile(char_class(UNPRINTABLE - {0x0A}))
+RE_UNPRINTABLE_BUT_TAB_NL = re.compile(char_class(UNPRINTABLE - {0x09, 0x0A}))
+
+
+def visible(text):
+    """Text with every control, bidi or invisible character written as <U+XXXX>, so output shows what a file
+    holds and never reorders or hides it. Tabs and line breaks stay."""
+    return RE_UNPRINTABLE_BUT_TAB_NL.sub(lambda m: "<U+%04X>" % ord(m.group(0)), str(text))
+
+
+def json_escape(ch):
+    """A character as JSON writes it escaped. One beyond U+FFFF, such as a tag character, is a surrogate pair."""
+    cp = ord(ch)
+    if cp <= 0xFFFF:
+        return "\\u%04x" % cp
+    cp -= 0x10000
+    return "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
+
+
+def json_safe(text):
+    """Output text with every control, bidi or invisible character but the tab and the newline written as a
+    JSON escape. Inside a JSON document that is the same value, so a reader of the JSON gets the exact text;
+    on a text line the escape is visible where the character would hide or reorder what follows."""
+    return RE_UNPRINTABLE_BUT_TAB_NL.sub(lambda m: json_escape(m.group(0)), str(text))
 # An error that echoes a path shows at most this much of it.
 PATH_SHOWN = 120
 

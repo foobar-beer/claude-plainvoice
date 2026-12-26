@@ -346,7 +346,8 @@ class BriefValidation(_Base):
         self.assertTrue([e for e in errs if e.startswith("facts[1].claim holds a control or invisible character "
                                                          "(U+000A)") and e.endswith(". The field is one line; only "
                                                          "facts.source.quote, stance.quote, assets.shows, "
-                                                         "assets.capture may span lines")], errs)
+                                                         "assets.capture, assets.content, assets.source.quote may "
+                                                         "span lines")], errs)
         for ch in ("\x1b", "\x85", "\u2028", "\u2029", "\u202e", "\u2066", "\U000e0041", "\u200b"):
             errs, _ = self.validate(lambda b: b["facts"][1]["source"].update(quote="I soak it" + ch + " first."))
             self.assertTrue([e for e in errs if e.startswith("facts[1].source.quote holds a control or invisible "

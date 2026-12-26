@@ -24,6 +24,7 @@ import traceback
 from . import detect
 from . import segment as segment_mod
 from .detect import SEV_RANK, Ctx, Hit, load_json, run_detectors
+from .safetext import visible
 from .segment import segment
 
 EXCERPT_MAX = 90
@@ -111,7 +112,8 @@ def display_excerpt(excerpt):
     if len(ex) > EXCERPT_MAX:
         sp = ex.rfind(" ", 0, EXCERPT_MAX)
         ex, cut = ex[:sp if sp > EXCERPT_MAX // 2 else EXCERPT_MAX].rstrip(), True
-    return ex, cut
+    # A bidi control or an invisible character is shown as <U+XXXX>, never raw, so the line reads as the file is.
+    return visible(ex), cut
 
 
 # The largest draft pv reads, in bytes. piece.MAX_FILE_BYTES holds briefs and artifacts to the same cap.

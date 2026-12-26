@@ -7,15 +7,19 @@ it was and the command fails.
 """
 
 import bisect
+import errno
+import stat
 import datetime as _dt
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
 from pathlib import Path
 
 from . import detect
+from .safetext import printable as _printable, shown_path as _shown_path
 
 SCHEMA_VOICE = "plainvoice.voice.v1"
 SCHEMA_DIALS = "plainvoice.dials.v1"
@@ -77,6 +81,85 @@ def resolve_path(env=None, cwd=None):
     return Path(base).expanduser() / "plainvoice"
 
 
+# The one file helper. Every file a command reads from a path an author, a brief or a reader supplied goes
+# through read_capped: a regular file of at most MAX_FILE_BYTES, so a device such as /dev/zero, a FIFO, a symlink
+# loop or a huge file is one PvError line with exit 2 and never a hang, a MemoryError or a traceback.
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+class FsError(PvError):
+    """A file system call on a path an author or a reader supplied failed. The message is one line; why holds the
+    reason alone, for a caller that names the path its own way."""
+
+    def __init__(self, msg, why=None):
+        super().__init__(msg)
+        self.why = why or msg
+
+
+def fs_why(e):
+    """Why a file system call failed, in a few words. Python 3.12 reports a symlink loop in Path.resolve as a
+    RuntimeError and an open or a stat of one as ELOOP."""
+    if isinstance(e, RuntimeError) or getattr(e, "errno", None) == errno.ELOOP:
+        return "a symlink loop"
+    return _printable(getattr(e, "strerror", None) or str(e), 120) or type(e).__name__
+
+
+def fs(what, path, fn, *args):
+    """fn(*args) for a path from a brief, an argument or an artifact. Every file system call on such a path goes
+    through here, so a loop, a missing directory or a permission problem is one PvError line, never a traceback."""
+    try:
+        return fn(*args)
+    except FsError:
+        raise
+    except (OSError, RuntimeError, ValueError) as e:
+        raise FsError("cannot read %s %s (%s)" % (what, _shown_path(path), fs_why(e)), fs_why(e))
+
+
+def fs_resolve(path, what="the path"):
+    return fs(what, path, lambda: Path(path).resolve())
+
+
+def fs_is_file(path, what="the path"):
+    """Whether path names a regular file. A loop or a permission problem is an error, not False."""
+    def go():
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            return False
+        except NotADirectoryError:
+            return False
+        return stat.S_ISREG(st.st_mode)
+    return fs(what, path, go)
+
+
+def read_capped(path, what, cap=MAX_FILE_BYTES):
+    """The bytes of a regular file of at most cap bytes. Anything else is refused before it is read."""
+    def go():
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FsError("cannot read %s %s, since it is not a regular file" % (what, _shown_path(path)),
+                              "it is not a regular file")
+            if st.st_size > cap:
+                why = "it holds %d bytes, more than the %d MB pv reads" % (st.st_size, cap // (1024 * 1024))
+                raise FsError("cannot read %s %s, since %s" % (what, _shown_path(path), why), why)
+            chunks, size = [], 0
+            while True:
+                b = os.read(fd, min(1 << 20, cap + 1 - size))
+                if not b:
+                    break
+                chunks.append(b)
+                size += len(b)
+                if size > cap:
+                    raise FsError("cannot read %s %s, since it grew past the %d MB pv reads" % (
+                        what, _shown_path(path), cap // (1024 * 1024)))
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+    return fs(what, path, go)
+
+
 def atomic_write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -96,8 +179,8 @@ def atomic_write(path, data):
 
 
 def read_utf8(path):
-    """A text file as UTF-8 with its line endings kept and a leading BOM dropped."""
-    text = Path(path).read_bytes().decode("utf-8")
+    """A text file as UTF-8 with its line endings kept and a leading BOM dropped, read through read_capped."""
+    text = read_capped(path, "the file").decode("utf-8")
     return text[1:] if text.startswith("\ufeff") else text
 
 
@@ -602,7 +685,7 @@ class Store:
         if provenance not in PROVENANCES:
             raise PvError("provenance must be one of %s; machine text never enters the corpus"
                           % ", ".join(PROVENANCES))
-        data = Path(src).read_bytes() if not isinstance(src, bytes) else src
+        data = read_capped(src, "the corpus file") if not isinstance(src, bytes) else src
         try:
             data.decode("utf-8")
         except UnicodeDecodeError:
@@ -829,11 +912,17 @@ class Store:
         if missing:
             raise PvError("unknown rule id: %s" % ", ".join(missing))
         labels = [l for l in labels if l]
+        draft_ref = None
+        if draft:
+            # The draft goes through the one file helper: a device, a FIFO, a loop or a file over the cap is one
+            # line and exit 2. A draft that no longer exists is allowed; the capture then reads the line alone.
+            draft_ref = str(fs_resolve(draft, "the draft"))
+            if fs("the draft", draft, os.path.lexists, draft) and fs("the draft", draft, os.path.exists, draft):
+                read_capped(draft, "the draft")
         # Capture first, against the store as it is now.
         cap = capture or compute_capture(self, text, draft)
         items = self.items()
         split = self.next_split(labels[0] if labels else NO_LABEL, items)
-        draft_ref = str(Path(draft).resolve()) if draft else None
         src = source or (draft_ref or "teach")
         if rewrite is not None and rewrite.strip():
             pairs = self.pairs()
@@ -1266,8 +1355,8 @@ def validate_dials(merged, raw=None):
             errs.append("dial floor.%s must be true or false" % key)
     for sec, key in NUMBER_DIALS:
         val = merged.get(sec, {}).get(key)
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
-            errs.append("dial %s.%s must be a number of zero or more" % (sec, key))
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+            errs.append("dial %s.%s must be a finite number of zero or more" % (sec, key))
         elif (sec, key) in DIAL_CAPS and val > DIAL_CAPS[(sec, key)]:
             errs.append("dial %s.%s must be at most %s; %s" % (
                 sec, key, DIAL_CAPS[(sec, key)],

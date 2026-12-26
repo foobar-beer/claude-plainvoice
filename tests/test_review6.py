@@ -11,6 +11,7 @@ import re
 import time
 import unittest
 
+import timing
 import piecekit as K
 from piecekit import run_pv
 from plainvoice import check as C
@@ -97,17 +98,17 @@ KIND_DRAFTS = {
     "code block": "\n```\n# The Guild of Cutlers certified this very stone in 1912\n```\n",
 }
 # The kinds the gate's condition "the draft holds only what pv reads" refuses, with every condition that fails
-# for a dishonest fact reader. A fence that is no code asset of the brief fails. So does HTML. A front matter
-# value of more than six words is a unit of the map, so it is read like any other.
+# for a dishonest fact reader. A fence that is no code asset of the brief fails. So does HTML, front matter (a
+# piece draft holds none) and an image that is no asset of the brief.
 HOLDS = "the draft holds only what pv reads"
-REFUSED = {"code-lead-in": [HOLDS], "code block": [HOLDS], "html block": [HTML, HOLDS]}
+REFUSED = {"code-lead-in": [HOLDS], "code block": [HOLDS], "html block": [HTML, HOLDS], "front matter": [HOLDS],
+           "caption": [HOLDS]}
 
 
 class EveryKind(Base):
     def test_every_kind_pv_segment_emits_is_a_map_unit(self):
-        # A kind the core adds later has to be placed in an instrument here, or this fails. The map adds one kind
-        # of its own, a front matter value long enough to say something.
-        self.assertEqual(sorted(S.UNIT_KINDS + ("front-matter",)), sorted(PC.MAP_UNIT_KINDS))
+        # A kind the core adds later has to be placed in an instrument here, or this fails.
+        self.assertEqual(sorted(S.UNIT_KINDS), sorted(PC.MAP_UNIT_KINDS))
         self.assertIn("code-lead-in", PC.VOICE_PARA_KINDS)
 
     def draft_for(self, kind):
@@ -198,7 +199,7 @@ class EveryKind(Base):
             self.assertEqual(text.count(PC.LEFT_OUT_LINES[key]), 1, for_)
         self.assertIn("verified quotations (a quoted block whose text is a quote of the brief is someone else's "
                       "words)", PC.LEFT_OUT_LINES["voice"])
-        self.assertIn("code assets (commands and output", PC.LEFT_OUT_LINES["facts"])
+        self.assertIn("code assets (their text is the brief's, approved by the author", PC.LEFT_OUT_LINES["facts"])
         for key in ("facts", "voice"):
             self.assertIn(PC.HTML_LINE, PC.LEFT_OUT_LINES[key])
             self.assertEqual(PC.LEFT_OUT_LINES[key].count("\n"), 0)
@@ -1011,7 +1012,7 @@ class GateTimeLimit(Base):
             took = time.time() - t
         finally:
             C.run_detectors = real
-        self.assertLess(took, 15)
+        self.assertLess(took, timing.deadline(15, ceiling=29))
         c = {x.name: x for x in res.conds}["pv check has zero block findings"]
         self.assertFalse(c.ok)
         self.assertTrue(c.detail.startswith("1 block"), c.detail)

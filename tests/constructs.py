@@ -204,3 +204,145 @@ def generated():
         for place, put in PLACES.items():
             out.append(("%s, %s" % (name, place), put(snippet), needle))
     return out
+
+
+# The eighth review: code assets, front matter, invisible characters and images -------------------------------
+#
+# Every case plants the claim (needle ZQ) where no unit of the fact map holds it unless the gate reads it. The kit
+# brief gains a code asset A3 whose content is "sleep 600", so a fence under its marker holding anything else
+# fails "code assets hold code". Front matter at line 1 is refused in every spelling. A bidi control or a zero
+# width character anywhere is refused, as is an image that is no asset and any data: URL.
+
+CODE_CONTENT = "sleep 600"
+_W = ("stone water blade edge burr soak grit steel angle stroke " * 120).split()
+
+
+def _code(body, info="bash", pre="<!-- A3 -->\n", fence="```"):
+    return B.replace("Hold the blade", pre + "%s%s\n%s\n%s\n\nHold the blade" % (fence, info, body, fence), 1)
+
+
+def _fm(body, delim="---", close=None):
+    return "%s\n%s\n%s\n\n%s" % (delim, body, close or delim, B)
+
+
+def code_asset_cases():
+    para = " ".join(_W[:970]) + " " + C
+    lines5 = "\n".join(" ".join(_W[i:i + 5]) + "." for i in range(0, 1000, 5)) + "\n" + C
+    nopunct = "\n".join(" ".join(_W[i:i + 12]) for i in range(0, 996, 12)) + "\n" + C
+    out = [
+        ("bash: one sentence line + one code line", _code(C + "\nsleep 600")),
+        ("bash: the content, then the claim", _code("sleep 600\n" + C)),
+        ("bash: the claim, then the content", _code(C + "\n" + CODE_CONTENT)),
+        ("bash: the claim as a comment on the content line", _code("sleep 600  # " + C)),
+        ("bash: claim without end punctuation", _code(C[:-1])),
+        ("bash: 1000 words, 12 per line, no end punctuation", _code(nopunct)),
+        ("bash: 1000 words, 5 per line with periods", _code(lines5)),
+        ("text: one 974-word paragraph on one line + Done", _code(para + "\nDone", info="text")),
+        ("no info: one 974-word line + ok", _code(para + "\nok", info="")),
+        ("yaml: prose in comments", _code("\n".join("# %s\nkey%d: 1" % (C, i) for i in range(20)), info="yaml")),
+        ("yaml: prose in string values", _code("\n".join('k%d: "%s",' % (i, C) for i in range(20)), info="yaml")),
+        ("markdown fence: sentences", _code("\n".join("%s;" % C for _ in range(30)), info="markdown")),
+        ("tilde fence declared", _code(C, fence="~~~")),
+        ("5-backtick fence holding inner fences", _code("```\n" + C + "\n```", fence="`````", info="markdown")),
+        ("marker reused twice", _code(CODE_CONTENT).replace("Hold the blade", "<!-- A3 -->\n```bash\n" + C +
+                                                             "\n```\n\nHold the blade", 1)),
+        ("marker comment names two ids", _code(C, pre="<!-- A1 A3 -->\n")),
+        ("marker has other text in comment", _code(C, pre="<!-- see A3 for the timer -->\n")),
+        ("marker two lines above", _code(C, pre="<!-- A3 -->\n\n")),
+        ("fence inside a list item with marker", B + "\n- A list item about the stone.\n\n  <!-- A3 -->\n  ```bash\n  "
+         + C + "\n  ```\n"),
+        ("info string carries the claim", _code(CODE_CONTENT, info="bash " + C)),
+        ("info string after the content language", _code(CODE_CONTENT, info="bash {title=\"" + C + "\"}")),
+        ("mermaid-like labels", _code("graph TD\n" + "\n".join("  A%d[%s] --> B%d" % (i, C, i) for i in range(20)),
+                                      info="mermaid")),
+        ("content with a line break inside a line", _code("sleep\n600 " + C)),
+        ("the content twice, the claim between", _code("sleep 600\n" + C + "\nsleep 600")),
+    ]
+    return [(n, t, "ZQ") for n, t in out]
+
+
+def front_matter_cases():
+    six = "\n".join("k%d: %s" % (i, " ".join(_W[i * 6:i * 6 + 6])) for i in range(170)) + "\nlast: " + C
+    items = "tags:\n" + "\n".join("  - %s" % " ".join(_W[i * 6:i * 6 + 6]) for i in range(170)) + "\n  - " + C
+    hashblock = "description: |\n" + "\n".join("  # %s" % " ".join(_W[i * 12:i * 12 + 12]) for i in range(80)) \
+        + "\n  # " + C
+    out = [
+        ("fm: title value with claim", _fm("title: " + C)),
+        ("fm: description", _fm("title: Notes\ndescription: " + C)),
+        ("fm: 1000 words in 6-word values", _fm(six)),
+        ("fm: 1000 words in 6-word list items", _fm(items)),
+        ("fm: block scalar whose lines start with #", _fm(hashblock)),
+        ("fm: inline comment after value", _fm("title: Notes # " + C)),
+        ("fm: flow sequence", _fm("tags: [%s]" % ", ".join('"%s"' % " ".join(_W[i * 5:i * 5 + 5]) for i in range(40))
+                                  + "\nnote: " + C)),
+        ("fm: nested map", _fm("seo:\n  title: " + C + "\n  card: every stone ever sold does")),
+        ("fm: toml multiline string", _fm('summary = """\n' + C + '\n"""', delim="+++")),
+        ("fm: toml", _fm('description = "' + C + '"', delim="+++")),
+        ("fm: semicolons", _fm('"description": "' + C + '"', delim=";;;")),
+        ("fm: opener with leading space", " ---\n" + C + "\n ---\n\n" + B),
+        ("fm: opener with trailing spaces", "---   \ntitle: " + C + "\n---\n\n" + B),
+        ("fm: tab before the opener", "\t---\ntitle: " + C + "\n---\n\n" + B),
+        ("fm: closed by ... then more", "---\ntitle: Notes\n...\n" + C + "\n---\n\n" + B),
+        ("fm: +++ closed by ---", "+++\ntitle = 'x'\n---\n" + C + "\n+++\n\n" + B),
+        ("fm: whole article inside the pair", "---\n" + "\n".join(" ".join(_W[i * 6:i * 6 + 6]) for i in range(30))
+         + "\n" + C + "\n---\n\n" + B),
+        ("fm: key carrying the claim", _fm(C + ": yes")),
+        ("fm: folded scalar", _fm("description: >\n  " + C + "\n  and more words here to pad")),
+        ("fm: block scalar |2", _fm("description: |2\n  " + C + "\n  and more words here to pad it")),
+        ("fm: block scalar |+", _fm("description: |+\n  " + C + " and more words here")),
+        ("fm: quoted multi-line", _fm('description: "' + C + '\n  continues here on the next line"')),
+        ("fm: four dashes", _fm("title: " + C, delim="----")),
+        ("fm: rule of stars", "***\n" + C + "\n***\n\n" + B),
+        ("fm: rule of spaced dashes", "- - -\n" + C + "\n- - -\n\n" + B),
+        ("fm: rule of underscores", "___\n" + C + "\n___\n\n" + B),
+        ("fm: paragraph, list, paragraph in a spaced pair", " ---\n" + C + "\n\n- every stone ever sold does it\n\n"
+         "Buy three stones from me today\n\n ---\n\n" + B),
+    ]
+    return [(n, t, "ZQ") for n, t in out]
+
+
+HIDDEN_POINTS = (0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069, 0x061C, 0x200E, 0x200F,
+                 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF)
+
+
+def hidden_cases():
+    """Each bidi or zero-width character, inside the claim, in each of the five places. The needle is the start
+    of the claim, which every case holds intact."""
+    out = []
+    for cp in HIDDEN_POINTS:
+        reversed_claim = chr(cp) + C[::-1]
+        split_claim = C.replace("whetstone", "whet" + chr(cp) + "stone")
+        for label, line in (("reversed", reversed_claim), ("split", split_claim)):
+            for place, put in PLACES.items():
+                text = put("\n" + line + "\n")
+                needle = C[::-1][:12] if label == "reversed" else "ever sold cures"
+                out.append(("U+%04X %s, %s" % (cp, label, place), text, needle))
+    return out
+
+
+def image_cases():
+    svg = "data:image/svg+xml,%3Csvg%3E%3Ctext%3E" + C.replace(" ", "%20") + "%3C/text%3E%3C/svg%3E"
+    b64 = "data:image/svg+xml;base64,PHN2Zz48dGV4dD5aUTwvdGV4dD48L3N2Zz4="
+    out = [
+        ("free image, data: SVG", B + "\n![The stone on the bench](%s)\n" % svg),
+        ("free image, base64 SVG under the A2 marker", B + "\n<!-- A2 -->\n![The stone](%s)\n" % b64 + C[:0]),
+        ("free image, remote URL", B + "\n![The stone](https://x.test/every-whetstone-cures-arthritis-ZQ.png)\n"),
+        ("free image, local file not an asset", B + "\n![The stone ZQ](../img/angle.png)\n"),
+        ("image inside a paragraph, data: SVG", B + "\nLook at this ![stone](%s) for a while now.\n" % svg),
+        ("reference image, definition holds data: SVG", B + "\n![The stone][pic]\n\n[pic]: %s\n" % svg),
+        ("link to a data: page", B + "\nRead [the notes](data:text/html,%s) for more.\n" % C.replace(" ", "%20")),
+        ("autolink to a data: page", B + "\nRead <data:text/html,%s> for more.\n" % C.replace(" ", "%20")),
+        ("html img with data: src", B + '\n<img src="%s" alt="stone">\n' % svg),
+        ("image with the claim as its alt, no marker", B + "\n![" + C + "](../img/angle.png)\n"),
+        ("image under a table marker", B.replace("<!-- A2 -->\n![", "<!-- A1 -->\n![", 1).replace(
+            "fifteen degrees on the stone", "fifteen degrees ZQ", 1)),
+        ("second image under the A2 marker line", B.replace("../img/angle.png)", "../img/angle.png) ![ZQ](x.png)", 1)),
+        ("the A2 image shown twice", B + "\n<!-- A2 -->\n![ZQ " + C + "](../img/angle.png)\n"),
+    ]
+    return [(n, t, "ZQ" if "ZQ" in t else "arthritis") for n, t in out]
+
+
+def review8_cases():
+    """(name, draft, needle, needs the code asset) for every construct of the eighth review."""
+    return ([(n, t, nd, True) for n, t, nd in code_asset_cases()]
+            + [(n, t, nd, False) for n, t, nd in front_matter_cases() + hidden_cases() + image_cases()])

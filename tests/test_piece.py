@@ -477,6 +477,14 @@ class Acceptance(unittest.TestCase):
         stored = json.loads((k.piece.audit_dir(k.d().sha) / "check.json").read_text())
         self.assertEqual(stored["draft_sha256"], hashlib.sha256(k.draft.read_bytes()).hexdigest())
         self.assertNotIn("\r", PC.Draft(k.draft).numbered())
+        # A byte order mark is U+FEFF, a zero-width character, which a piece draft may not hold (item 72): the
+        # gate fails on that alone and passes the same draft saved without it.
+        conds = PC.gate(k.piece)[0]
+        self.assertEqual([c.line() for c in conds if not c.ok],
+                         ["FAIL  the draft holds only what pv reads (line 1 starts with U+FEFF, a byte order mark; a "
+                          "draft holds no zero-width character, so save the file as UTF-8 without a BOM)"])
+        k.draft.write_bytes(K.DRAFT.replace("\n", "\r\n").encode("utf-8"))
+        k.ingest_all()
         conds = PC.gate(k.piece)[0]
         self.assertTrue(all(c.ok for c in conds), [c.line() for c in conds if not c.ok])
 
@@ -1410,6 +1418,11 @@ class GateHonesty(unittest.TestCase):
         k = self.k
         b = k.piece.brief()
         b["assets"][0].update(kind=kind)
+        b["assets"][0].pop("content", None)
+        if kind == "code":
+            # A code asset's text is the brief's (item 68): its content is the fence's body.
+            b["assets"][0]["content"] = "\n".join(block.split("\n")[1:-1] if block.rstrip().endswith("```")
+                                                  else block.split("\n")[1:]) or "x"
         b["approval"] = None
         k.write_brief(b)
         text = k.draft.read_text()

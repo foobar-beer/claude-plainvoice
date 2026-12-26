@@ -34,9 +34,17 @@ class _Base(unittest.TestCase):
         return {k: v for k, v in f.items() if v is not None}
 
     def cold(self, *findings, unrestated=()):
+        """A cold artifact holding these findings. A reader who raises a block would not act (item 73), so with a
+        block among them the answer is no and one COLD-NOACT finding, cr090, gives the reason."""
         a = self.k.artifact("coldread")
         a["findings"] = list(findings)
         a["answers"]["could_not_restate"] = list(unrestated)
+        if any(isinstance(f, dict) and f.get("severity") == "block" for f in findings) \
+                and not any(isinstance(f, dict) and f.get("code") == "COLD-NOACT" for f in findings):
+            a["answers"].update(would_i_act="no", why="I could not follow the soak, so I would not try it.")
+            a["findings"].append({"id": "cr090", "code": "COLD-NOACT", "severity": "block",
+                                  "line": self.k.line_of("Hold the blade"), "excerpt": "Hold the blade",
+                                  "message": "I gave up here.", "evidence": [], "fix": None, "status": "open"})
         return a
 
     def unrestated(self, excerpt=SENTENCE):
@@ -83,8 +91,9 @@ class Codes(_Base):
                    env=k.env, cwd=k.root)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         c = self.conds()[OPEN]
-        self.assertTrue(c.ok, c.detail)
-        self.assertEqual(c.detail, "0 open, 1 waived by the author (coldread:cr001)")
+        self.assertEqual(c.detail, "1 open: coldread:cr090, 1 waived by the author (coldread:cr001)")
+        # The reader would not act, which no waiver of a follow finding changes.
+        self.assertFalse(self.conds()[COLD].ok)
 
 
 class Restatement(_Base):
@@ -108,15 +117,44 @@ class Restatement(_Base):
 
     def test_a_restatement_holds_at_least_three_words(self):
         out = self.rejected(self.cold(self.follow(restatement="Soak enough.")))
-        self.assertIn("findings[0] (cr001) restatement holds 2 words; a restatement is at least 3 words", out)
+        self.assertIn("findings[0] (cr001) restatement holds 2 different words; a restatement is at least 3 different "
+                      "words", out)
+        out = self.rejected(self.cold(self.follow(restatement="a a a a a")))
+        self.assertIn("restatement holds 1 different word", out)
         out = self.rejected(self.cold(self.follow(restatement="   ")))
         self.assertIn("restatement is missing", out)
         out = self.rejected(self.cold(self.follow(restatement=["Soak", "it", "enough"])))
         self.assertIn("restatement is missing", out)
 
     def test_the_excerpt_copied_is_no_restatement(self):
-        out = self.rejected(self.cold(self.follow(restatement="  " + SENTENCE.upper() + " ")))
-        self.assertIn("restatement is the excerpt copied, which restates nothing", out)
+        for copied in ("  " + SENTENCE.upper() + " ", SENTENCE[:-1], '"%s"' % SENTENCE, "So ten minutes is plenty."):
+            with self.subTest(copied=copied):
+                out = self.rejected(self.cold(self.follow(restatement=copied)))
+                self.assertIn("in order with the sentence, 60% or more, so it repeats the sentence and restates "
+                              "nothing", out)
+        # Under the share it is the reader's own: 2 of 5 words in order.
+        PC.ingest("coldread", self.cold(self.follow(restatement="Ten soaking minutes suffice here.")),
+                  str(self.k.draft))
+
+    def test_the_share_is_counted_in_order(self):
+        self.assertEqual(PC.shared_in_order(PC.word_list("plenty is minutes ten"), PC.word_list(SENTENCE)), 1)
+        self.assertEqual(PC.shared_in_order(PC.word_list("ten minutes is plenty"), PC.word_list(SENTENCE)), 4)
+
+    def test_would_i_act_yes_is_refused_beside_a_block_of_its_own(self):
+        a = self.k.artifact("coldread")
+        a["findings"] = [self.follow("COLD-NOSTEP")]
+        out = self.rejected(a)
+        self.assertIn("answers.would_i_act is yes, but cr001 is a block finding of your own; a reader stopped by a "
+                      "block would not act, so answer no or resolve them in your reading", out)
+
+    def test_an_entry_is_listed_once_and_its_restatement_is_its_own(self):
+        f = self.follow("COLD-UNPARSEABLE")
+        e = self.unrestated()
+        out = self.rejected(self.cold(f, unrestated=[e, dict(e)]))
+        self.assertIn("answers.could_not_restate[1] names line %d again; list each sentence you could not restate "
+                      "once" % e["line"], out)
+        out = self.rejected(self.cold(f, unrestated=[dict(e, restatement=SENTENCE)]))
+        self.assertIn("answers.could_not_restate[0] restatement shares 4 of its 4 words in order with the sentence", out)
 
     def test_only_follow_findings_carry_a_restatement(self):
         f = self.follow("COLD-STOPPED", severity="warn")
@@ -188,7 +226,7 @@ class CouldNotRestate(_Base):
         for edit, needle in ((dict(line=0), "answers.could_not_restate[0] line 0 must be a line of the draft"),
                              (dict(line=True), "answers.could_not_restate[0] line True must be a line of the draft"),
                              (dict(why=""), "answers.could_not_restate[0] why must say what stopped you restating"),
-                             (dict(restatement="No."), "answers.could_not_restate[0] restatement holds 1 word"),
+                             (dict(restatement="No."), "answers.could_not_restate[0] restatement holds 1 different word"),
                              (dict(restatement=None), "answers.could_not_restate[0] restatement is missing")):
             with self.subTest(edit=edit):
                 e = dict(self.unrestated(), **edit)
@@ -235,7 +273,8 @@ class GateLine(_Base):
         self.assertEqual(c.line(), "PASS  cold reader would act (yes; could not restate 0 sentences)")
         PC.ingest("coldread", self.cold(self.follow("COLD-UNPARSEABLE"), unrestated=[self.unrestated()]),
                   str(self.k.draft))
-        self.assertEqual(self.conds()[COLD].line(), "PASS  cold reader would act (yes; could not restate 1 sentence)")
+        self.assertEqual(self.conds()[COLD].line(), 'FAIL  cold reader would act (no, "I could not follow the soak, '
+                                                    'so I would not try it."; could not restate 1 sentence)')
 
     def test_the_cold_line_when_the_reader_would_not_act(self):
         a = self.cold({"id": "cr001", "code": "COLD-NOACT", "severity": "block", "line": self.k.line_of(SENTENCE),

@@ -6,11 +6,13 @@ import json
 import os
 import re
 import unittest
+from pathlib import Path
 
 import piecekit as K
 from piecekit import run_pv
 from plainvoice import pack as PK
 from plainvoice import piece as PC
+from plainvoice import work as W
 
 LONG_RULE = "r-" + "-".join(["no-antithesis-or-contradiction-framing"] * 3)[:78]
 LONG_MESSAGE = ("The sentence sets up a contrast the author never draws and then reverses it, which is the "
@@ -145,8 +147,16 @@ class Whole(_Base):
 # 61. A rejected artifact is moved aside -------------------------------------------------------------------
 
 class Rejected(_Base):
-    def write(self, name, art):
-        p = self.k.tmp / name
+    """61 and 70. pv moves a rejected file aside only inside a work directory pv work new made."""
+
+    def setUp(self):
+        super().setUp()
+        r = self.pv("work", "new", "--piece", "whetstone")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.work = Path(r.stdout.strip())
+
+    def write(self, name, art, where=None):
+        p = (where or self.work) / name
         p.write_text(json.dumps(art), encoding="utf-8")
         return p
 
@@ -156,7 +166,7 @@ class Rejected(_Base):
         p = self.write("cold.json", bad)
         r = self.pv("audit", "ingest", "coldread", p, "--draft", self.k.draft)
         self.assertEqual(r.returncode, 1)
-        moved = self.k.tmp / "cold.rejected-1.json"
+        moved = self.work / "cold.rejected-1.json"
         self.assertFalse(p.exists())
         self.assertTrue(moved.is_file())
         self.assertEqual(json.loads(moved.read_text()), bad)
@@ -165,7 +175,7 @@ class Rejected(_Base):
         # A second rejection takes the next number.
         p = self.write("cold.json", bad)
         self.pv("audit", "ingest", "coldread", p, "--draft", self.k.draft)
-        self.assertTrue((self.k.tmp / "cold.rejected-2.json").is_file())
+        self.assertTrue((self.work / "cold.rejected-2.json").is_file())
         # The same content fixed only where the rejection named is judged on its own and stored.
         bad["answers"]["would_i_act"] = "yes"
         p = self.write("cold.json", bad)
@@ -178,10 +188,10 @@ class Rejected(_Base):
         bad["answers"]["would_i_act"] = "maybe"
         p = self.write("cold", bad)
         self.pv("audit", "ingest", "coldread", p, "--draft", self.k.draft)
-        self.assertTrue((self.k.tmp / "cold.rejected-1.json").is_file())
+        self.assertTrue((self.work / "cold.rejected-1.json").is_file())
         if os.geteuid() == 0:
             self.skipTest("root moves anywhere")
-        sub = self.k.tmp / "ro"
+        sub = self.work / "ro"
         sub.mkdir()
         p = sub / "cold.json"
         p.write_text(json.dumps(bad), encoding="utf-8")
@@ -194,6 +204,33 @@ class Rejected(_Base):
         self.assertIn("Fix every problem above and ingest again.", r.stdout)
         self.assertIn("the rejected file stays at %s (" % p, r.stdout)
         self.assertTrue(p.exists())
+
+    def test_nothing_outside_a_work_directory_is_ever_moved(self):
+        k = self.k
+        bad = k.artifact("coldread")
+        bad["answers"]["would_i_act"] = "maybe"
+        (k.root / "docs" / "art.json").write_text(json.dumps(bad), encoding="utf-8")
+        hand = W.work_root(k.root) / "whetstone-20200101T000000Z"
+        hand.mkdir()
+        (hand / "cold.json").write_text(json.dumps(bad), encoding="utf-8")
+        link = self.work / "link.json"
+        os.symlink(k.root / "docs" / "art.json", link)
+        stored = next(k.piece.audits_dir.glob("*/voice.json"))
+        targets = [k.draft, k.piece.dir / "log.jsonl", k.piece.brief_file, k.store.path / "voice.json",
+                   next(k.store.corpus_dir.glob("*.md")), k.root / "docs" / "whetstone-notes.md",
+                   k.root / "img" / "angle.png", stored, k.tmp / "outside.json", k.root / "docs" / "art.json",
+                   hand / "cold.json", link]
+        (k.tmp / "outside.json").write_text(json.dumps(bad), encoding="utf-8")
+        for t in targets:
+            with self.subTest(target=str(t)[-40:]):
+                self.assertTrue(os.path.lexists(t), t)
+                before = t.read_bytes() if not t.is_symlink() else os.readlink(t)
+                r = self.pv("audit", "ingest", "coldread", t, "--draft", k.draft)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("the rejected file stays at %s (" % PC.shown_path(t), r.stdout)
+                self.assertTrue(os.path.lexists(t))
+                self.assertEqual(t.read_bytes() if not t.is_symlink() else os.readlink(t), before)
+                self.assertEqual(list(t.parent.glob(t.name.replace(".json", "") + "*.rejected-*")), [])
 
 
 # 62. The corpus keeps its metrics current, the trial banner shows once ------------------------------------
@@ -350,7 +387,7 @@ class Since(_Base):
         self.assertEqual(out[-1], "since draft %s: 1 carried, 1 new on changed text, 1 new on unchanged text"
                          % first[:12])
         doc = json.loads(self.pv("findings", "--draft", k.draft, "--since", first, "--json").stdout)
-        self.assertEqual(doc["since"], {"draft_sha256": first, "counts": {
+        self.assertEqual(doc["since"], {"draft_sha256": first, "changed_outside_pv": [], "counts": {
             "carried": 1, "new on changed text": 1, "new on unchanged text": 1}})
         marks = {f["id"]: f["since"]["mark"] for f in doc["findings"]}
         self.assertEqual(marks, {"voice:v001": "carried", "facts:fx001": "new on changed text",

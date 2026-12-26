@@ -37,7 +37,7 @@ def _p(value, limit=None):
 
 
 def _cell(text):
-    return normalize_ws(text).replace("|", "\\|")
+    return PC.visible(normalize_ws(text)).replace("|", "\\|")
 
 
 # Held-out exclusion --------------------------------------------------------
@@ -338,6 +338,7 @@ def writer_pack(piece, store, exclude_heldout=False):
     out += [""] + position_section(brief)
     out += ["", "## Brief", ""] + brief_block(brief, piece.slug, piece=piece)
     out += ["", "## How the gate reads assets", ""] + asset_convention(brief) + ["", PC.CODE_ASSET_RULE]
+    out += code_assets_to_paste(brief)
     out += ["", "## What a draft may hold", ""] + [PC.printable(x) for x in PC.DRAFT_RULES]
     out += ["", "## How the check artifact is made", "", CHECK_ARTIFACT_LINE]
     rng = PC._word_range(brief)
@@ -353,6 +354,44 @@ def writer_pack(piece, store, exclude_heldout=False):
 CHECK_ARTIFACT_LINE = ("The check artifact comes from `pv check <draft> --json > <file>` followed by "
                        "`pv audit ingest check <file> --draft <draft>`. A caption is a unit of the fact map. It "
                        "gets no voice question, as the paragraph list below says.")
+
+
+def content_assets(brief):
+    return [a for a in (brief.get("assets") if isinstance(brief.get("assets"), list) else [])
+            if PC.is_content_asset(a) and isinstance(a.get("id"), str) and isinstance(a.get("content"), str)]
+
+
+def code_assets_to_paste(brief):
+    """The writer's copy of each fenced asset's text: paste it under the marker and change nothing."""
+    out = []
+    for a in content_assets(brief):
+        out += ["", "### %s, %s: paste under <!-- %s --> exactly" % (_p(a["id"]), _p(a.get("kind"), 20), _p(a["id"])),
+                "", fence(a["content"])]
+    return out
+
+
+def code_assets_for_facts(ctx, brief):
+    """Each code asset of the draft with the brief's content and its source, so the fact reader can judge it."""
+    scan = PC.scan_draft(ctx.draft, brief)
+    if not scan.code_assets:
+        return []
+    by_id = {a["id"]: a for a in content_assets(brief)}
+    out = ["", "## Code assets", "",
+           "A code asset is left out of the map, but its text is part of what the reader reads. Its text is the "
+           "brief's content, which the author approved. Read each one below against the fact sheet and its source. "
+           "When it claims something the sheet does not support, or its source does not hold it, raise a "
+           "FACT-UNSUPPORTED block finding on its line quoting the words."]
+    for sa in scan.code_assets:
+        a = by_id.get(sa["id"], {})
+        src = a.get("source") if isinstance(a.get("source"), dict) else None
+        out += ["", "### %s at lines %d to %d" % (_p(sa["id"]), sa["line"], sa["end"]), "",
+                "The block in the draft, as data:", "", fence(PC.visible("\n".join(sa["body"]))), "",
+                ("Its source is %s, with this quote (pv brief validate checks that the file holds it):"
+                 % _p(src.get("ref"), PC.MAX_PATH_CHARS)
+                 if src else "It has no source, so it rests on the author's word.")]
+        if src and isinstance(src.get("quote"), str):
+            out += ["", fence(src["quote"])]
+    return out
 
 
 def asset_convention(brief):
@@ -457,6 +496,7 @@ def _facts_pack(ctx, name, brief, piece):
         out += ["Unit %d on line %d is the draft's title, its first H1. Class it `title` with no facts; the "
                 "requirements reader holds it to the working title." % (title.n, title.line), ""]
     out += unit_table(ctx.draft)
+    out += code_assets_for_facts(ctx, brief)
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     out += [""] + what_to_return("facts", ctx, "Write this JSON object to the output path you were given.")
     return "\n".join(out) + "\n"

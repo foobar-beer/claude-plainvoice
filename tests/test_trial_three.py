@@ -137,38 +137,104 @@ class Work(_Base):
         r = self.pv("audit", "ingest", "coldread", p, "--draft", self.k.draft)
         self.assertEqual(r.returncode, 0, r.stdout)
 
+    def made(self, stamp, slug="whetstone"):
+        """A directory as pv work new makes it, with its marker, at a given stamp."""
+        d = W.work_root(self.k.root) / ("%s-%s" % (slug, stamp))
+        d.mkdir(parents=True)
+        (d / W.MARKER).write_text(json.dumps({"schema": W.SCHEMA_MARKER, "piece": slug, "created": stamp}),
+                                  encoding="utf-8")
+        return d
+
     def test_list_and_prune(self):
         k = self.k
         base = W.work_root(k.root)
-        base.mkdir(parents=True, exist_ok=True)
         old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime(W.STAMP)
-        (base / ("whetstone-%s" % old)).mkdir()
-        (base / ("whetstone-%s" % old) / "a.md").write_text("x", encoding="utf-8")
+        d_old = self.made(old)
+        (d_old / "a.md").write_text("x", encoding="utf-8")
         fresh = self.new()
+        hand = base / ("whetstone-%s-7" % old)
+        hand.mkdir()                     # named like pv's but without its marker
+        (hand / "mine.md").write_text("mine", encoding="utf-8")
         (base / "not-ours").mkdir()
+        (base / "a-99999999T999999Z").mkdir()
         r = self.pv("work", "list")
         lines = r.stdout.splitlines()
         self.assertEqual(lines[-1], "2 work directories under %s" % base)
         self.assertRegex(lines[0], r"whetstone-%s  piece whetstone, 10\.0 days old, 1 file$" % old)
+        self.assertIn("skipped 1 directory whose name holds no valid UTC time: a-99999999T999999Z", lines)
+        self.assertIn("left alone 2 entries pv work new did not make: not-ours, whetstone-%s-7" % old, lines)
         r = self.pv("work", "prune", "--older-than", "7")
-        self.assertEqual(r.stdout.splitlines(), ["removed %s" % (base / ("whetstone-%s" % old)),
-                                                 "removed 1 work directory older than 7 days; 1 left"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], "removed %s" % d_old)
+        self.assertEqual(r.stdout.splitlines()[-1], "removed 1 work directory older than 7 days; 1 left")
         self.assertTrue(os.path.isdir(fresh))
+        self.assertTrue((hand / "mine.md").is_file())
         self.assertTrue((base / "not-ours").is_dir())
-        r = self.pv("work", "prune", "--older-than", "-1")
+        r = self.pv("work", "prune", "--older-than", "0")
+        self.assertEqual(r.stdout.splitlines()[-1], "removed 1 work directory older than 0 days; 0 left")
+        self.assertTrue((hand / "mine.md").is_file())
+
+    def test_older_than_takes_a_finite_number(self):
+        for bad in ("-1", "nan", "inf", "-inf", "x", "1e999"):
+            with self.subTest(value=bad):
+                r = self.pv("work", "prune", "--older-than=" + bad)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("takes a number of days, 0 or more", r.stderr)
+        r = self.pv("work", "prune", "--older-than", "1")
+        self.assertIn("older than 1 day;", r.stdout)
+
+    def test_a_directory_of_no_piece_and_a_symlinked_one_are_never_removed(self):
+        k = self.k
+        base = W.work_root(k.root)
+        stray = self.made("20200101T000000Z", slug="nopiece")
+        outside = k.tmp / "elsewhere"
+        outside.mkdir()
+        (outside / W.MARKER).write_text(json.dumps({"schema": W.SCHEMA_MARKER, "piece": "whetstone"}),
+                                        encoding="utf-8")
+        (outside / "keep.md").write_text("keep", encoding="utf-8")
+        os.symlink(outside, base / "whetstone-20200101T000000Z")
+        r = self.pv("work", "prune", "--older-than", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(stray.is_dir())
+        self.assertTrue((outside / "keep.md").is_file())
+
+    def test_a_symlinked_work_root_is_neither_listed_nor_pruned(self):
+        k = self.k
+        target = k.tmp / "records"
+        target.mkdir()
+        (target / "keep.md").write_text("keep", encoding="utf-8")
+        W.work_root(k.root).parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, W.work_root(k.root))
+        r = self.pv("work", "list")
+        self.assertIn("pv lists no work directory: %s is a symlink, which pv does not follow" % W.work_root(k.root),
+                      r.stdout)
+        r = self.pv("work", "prune", "--older-than", "0")
         self.assertEqual(r.returncode, 2)
+        self.assertTrue((target / "keep.md").is_file())
+        r = self.pv("work", "new", "--piece", "whetstone")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(os.listdir(target), ["keep.md"])
 
 
 # 67. A paragraph reused from the corpus -------------------------------------------------------------------
 
 class Reused(_Base):
+    def setUp(self):
+        self.k = K.Kit()
+        # The second paragraph of the kit draft, as the author once wrote it, is a corpus file of its own.
+        para = [p for p in self.k.d().voice_paragraphs()][0]
+        self.text = " ".join(u.text for u in self.k.d().doc.units if u.para == para)
+        self.k.store.corpus_add(("# A soak note\n\n" + self.text + "\n").encode("utf-8"), "own-hand", "workshop",
+                                name="soak-note.md")
+        self.k.ingest_all()
+
     def reused(self, a, para, why="Reused from corpus: this is the sink-stone note word for word.", **kw):
         p = next(x for x in a["paragraphs"] if x["para"] == para)
         p.update(would_author_write_it="cannot tell", why=why, **kw)
         return p
 
     def corpus_file(self):
-        return sorted(e["file"] for e in self.k.store.index())[0]
+        return "soak-note.md"
 
     def test_the_gate_and_findings_count_a_reused_paragraph_on_its_own(self):
         k = self.k

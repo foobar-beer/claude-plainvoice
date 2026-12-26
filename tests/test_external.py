@@ -6,6 +6,7 @@ import sys
 import time
 import unittest
 
+import timing
 import piecekit as K
 from piecekit import run_pv
 from plainvoice import external as X
@@ -116,7 +117,7 @@ class External(unittest.TestCase):
         self.generic("import subprocess\nsubprocess.run(['sleep', '30'])\nprint('{}')")
         t0 = time.time()
         status, detail, _ = self.run_ext(timeout=1)
-        self.assertLess(time.time() - t0, 10)
+        self.assertLess(time.time() - t0, timing.deadline(10, ceiling=29))
         self.assertEqual(status, "inconclusive")
         self.assertIn("timed out after 1s", detail)
         self.assertEqual(self.stored()["status"], "inconclusive")

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import check as C
 from . import evalx, metrics as M
-from .safetext import printable, shown_path
+from .safetext import json_safe, printable, shown_path, visible
 from .segment import segment
 from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
 
@@ -38,7 +38,7 @@ def command(fn):
 
 
 def out(text=""):
-    sys.stdout.write(text + "\n")
+    sys.stdout.write(json_safe(text) + "\n")
 
 
 def err(text):
@@ -531,7 +531,7 @@ def cmd_segment(args):
         return 0
     for u in doc.units:
         span = "L%d" % u.line if u.line == u.end_line else "L%d-%d" % (u.line, u.end_line)
-        out("%3d %-12s %-8s p%-3d w%-3d %s" % (u.n, u.kind, span, u.para, u.words, u.text))
+        out("%3d %-12s %-8s p%-3d w%-3d %s" % (u.n, u.kind, span, u.para, u.words, visible(u.text)))
     return 0
 
 
@@ -737,7 +737,7 @@ def main(argv=None):
     # Every read pv runs from here on has a time bound (check.check_text_bounded).
     was_bounded, C.DEFAULT_BOUNDED = C.DEFAULT_BOUNDED, True
     try:
-        if getattr(args, "_pv_out", False) and getattr(args, "out", None):
+        if getattr(args, "_pv_out", False) and getattr(args, "out", None) is not None:
             from . import work
             return work.run_with_out(args.func, args)
         return args.func(args) or 0

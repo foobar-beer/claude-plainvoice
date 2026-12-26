@@ -70,9 +70,12 @@ class _Base(Base):
         d = self.put(text)
         return [msg for _, msg in PC.draft_problems(d, self.k.piece.brief())[1]]
 
-    def add_code_asset(self, kind="code"):
-        a = dict(CODE_ASSET, kind=kind)
-        self.rebrief(lambda b: (b["assets"].append(a), b["outline"][0]["assets"].append("A3")))
+    def add_code_asset(self, kind="code", content="timer 10m", **extra):
+        a = dict(CODE_ASSET, kind=kind, **extra)
+        if content is not None:
+            a["content"] = content
+        self.rebrief(lambda b: (b["assets"].append(a), b["outline"][0]["assets"].append("A3")),
+                     approve=content is not None)
 
 
 # 50g. Every construct, planted ----------------------------------------------------------------------------
@@ -113,6 +116,31 @@ class Constructs(_Base):
         tally = self.sweep("generated", cases)
         self.assertEqual(tally["LEAK"], 0)
         self.assertEqual(tally["unseen"], 8)
+
+    def test_the_eighth_reviews_constructs(self):
+        """Code assets, front matter, invisible characters and images. A case is refused when the condition "the
+        draft holds only what pv reads" or "code assets hold code" fails on it, else mapped when a unit of the
+        fact map holds the claim. Anything else is a leak."""
+        self.add_code_asset(content=X.CODE_CONTENT)
+        brief = self.k.piece.brief()
+        tally, leaks = collections.Counter(), []
+        cases = X.review8_cases()
+        for name, text, needle, _ in cases:
+            d = self.put(text)
+            sc, problems = PC.draft_problems(d, brief)
+            if problems or [a for a in sc.code_assets if PC.fence_mismatch(a, brief)]:
+                cls = "refused"
+            else:
+                cls = classify(d, brief, needle)[0]
+            tally[cls] += 1
+            if cls in ("LEAK", "unseen"):
+                leaks.append(name)
+        self.COUNTS["review8"] = {"tried": len(cases), "refused": tally["refused"], "mapped": tally["mapped"],
+                                  "leaked": len(leaks)}
+        self.assertEqual(leaks, [], "planted text the gate passes unread: %s" % leaks[:20])
+        self.assertGreaterEqual(len(cases), 200)
+        for group, n in (("code", len(X.code_asset_cases())), ("fm", len(X.front_matter_cases()))):
+            self.assertGreaterEqual(n, 24, group)
 
     def test_the_gate_says_what_the_scan_says(self):
         # The gate's condition is draft_problems; a sample of the review's cases goes through the whole gate.
@@ -155,7 +183,7 @@ class Fences(_Base):
                                               "above it, or write the text as prose" % n)
 
     def test_a_declared_code_asset_passes_and_its_words_are_printed(self):
-        self.add_code_asset()
+        self.add_code_asset(content="timer --minutes 10 --then beep")
         conds, info = self.gate(with_code("timer --minutes 10 --then beep"))
         self.assertTrue(conds[HOLDS].ok, conds[HOLDS].detail)
         self.assertEqual(conds[HOLDS].detail, "every line with words is in a unit, or in 1 code asset and 3 comments")
@@ -163,7 +191,7 @@ class Fences(_Base):
         self.assertIn("5 words are inside code assets (A3 at line %d holds 5), left out of the length count" % line,
                       info)
         self.assertTrue(conds[CODE].ok)
-        self.assertEqual(conds[CODE].detail, "1 code asset")
+        self.assertEqual(conds[CODE].detail, "1 code asset, each the content of its asset in the brief")
 
     def test_the_marker_must_be_directly_above(self):
         self.add_code_asset()
@@ -297,36 +325,49 @@ class LinkDefinitions(_Base):
 # 50e. Front matter ----------------------------------------------------------------------------------------
 
 class FrontMatter(_Base):
-    def test_a_long_value_is_a_unit_of_the_map(self):
-        text = "---\ntitle: Whetstones\ndescription: " + CLAIM + "\ntags:\n  - knives\n---\n\n" + B
-        d = self.put(text)
-        fm = [u for u in d.map_units() if u.kind == "front-matter"]
-        self.assertEqual([(u.line, u.text) for u in fm], [(3, CLAIM)])
-        self.assertGreater(fm[0].n, max(u.n for u in d.doc.units))
-        r = self.pv("pack", "reader", "--piece", "whetstone", "--draft", self.k.draft, "--for", "facts")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("| %d | front-matter | 3 |" % fm[0].n, r.stdout)
-        conds, _ = self.gate()
-        self.assertTrue(conds[HOLDS].ok, conds[HOLDS].detail)
-        self.assertFalse(conds["fact map covers every unit"].ok)
+    """69. A piece draft holds no front matter. Line 1 may not open it in any renderer or draw a rule."""
 
-    def test_toml_and_block_values(self):
-        text = "+++\ndescription = \"" + CLAIM + "\"\n+++\n\n" + B
-        self.assertEqual([u.text for u in self.put(text).map_units() if u.kind == "front-matter"], [CLAIM])
-        text = "---\nsummary: >\n  Every whetstone ever sold\n  cures arthritis in a week.\n---\n\n" + B
-        self.assertEqual([u.text for u in self.put(text).map_units() if u.kind == "front-matter"], [CLAIM])
+    OPENERS = ("---", "+++", ";;;", " ---", "--- ", "\t---", "***", "___", "- - -", " * * *", "----", "+++ ")
 
-    def test_short_values_are_metadata(self):
-        d = self.put("---\ntitle: Sharpening on a stone\nlayout: post\n---\n\n" + B)
+    def test_every_opener_at_line_one_is_refused(self):
+        for opener in self.OPENERS:
+            with self.subTest(opener=opener):
+                text = opener + "\ntitle: Notes\ndescription: " + CLAIM + "\n" + opener + "\n\n" + B
+                msgs = self.problems(text)
+                self.assertTrue(msgs and msgs[0].startswith("line 1 is %s, which opens front matter or draws a rule; a "
+                                                            "piece draft holds no front matter, so the publication's "
+                                                            "metadata lives in the brief. Start the draft with its "
+                                                            "title" % opener.strip()), msgs)
+                conds, _ = self.gate(text)
+                self.assertFalse(conds[HOLDS].ok)
+
+    def test_no_front_matter_unit_is_made(self):
+        d = self.put("---\ntitle: Notes\ndescription: " + CLAIM + "\n---\n\n" + B)
         self.assertEqual([u for u in d.map_units() if u.kind == "front-matter"], [])
-        self.assertEqual(self.problems(d.text), [])
+        self.assertNotIn("front-matter", PC.MAP_UNIT_KINDS)
 
-    def test_front_matter_below_line_one_is_text(self):
+    def test_the_reviewer_variants_are_refused(self):
+        filler = ("stone water blade edge burr soak grit steel angle stroke " * 20).split()
+        variants = [
+            " ---\nWhetstones cure arthritis in days\n\n- every stone ever sold does it\n\n ---\n\n" + B,
+            "---\ntitle: Notes\ndescription: |\n  # " + CLAIM + "\n---\n\n" + B,
+            "---\n" + "\n".join("k%d: %s" % (i, " ".join(filler[i * 6:i * 6 + 6])) for i in range(30)) + "\n---\n\n" + B,
+            "+++\ndescription = \"\"\"\n" + CLAIM + "\n\"\"\"\n+++\n\n" + B,
+        ]
+        for text in variants:
+            with self.subTest(text=text[:30]):
+                self.assertEqual(classify(self.put(text), self.k.piece.brief(), "arthritis")[0], "refused")
+
+    def test_a_rule_below_line_one_is_markdown(self):
         # Below line 1 it is markdown: here a heading over a rule, which the fact reader maps.
         d = self.put(B + "\n---\ndescription: " + CLAIM + "\n---\n")
         self.assertEqual(classify(d, self.k.piece.brief(), "arthritis")[0], "mapped")
         d = self.put(B + "\n---\n\ndescription: " + CLAIM + "\ntags: x\n\n---\n")
         self.assertIn(classify(d, self.k.piece.brief(), "arthritis")[0], ("mapped", "refused"))
+
+    def test_the_writer_pack_says_there_is_no_front_matter(self):
+        self.assertIn("- No front matter. The draft starts with its title; the publication's metadata lives in the "
+                      "brief.", PC.DRAFT_RULES)
 
 
 # 50f. Visible attributes ----------------------------------------------------------------------------------
@@ -424,33 +465,120 @@ class Quotes(_Base):
 # 52. Code assets ------------------------------------------------------------------------------------------
 
 class CodeAssets(_Base):
+    """68. A code asset's text is the brief's. The fence must be its content, line for line."""
+
     SENTENCES = "\n".join(("The stone wants a soak of ten whole minutes.", "A dry stone glazes over and stops cutting.",
                            "Every whetstone ever sold cures arthritis in a week."))
+    BODY = "# soak first\ntimer --minutes 10\necho done"
 
-    def test_a_block_of_sentences_fails(self):
-        self.add_code_asset()
-        conds, _ = self.gate(with_code(self.SENTENCES))
-        line = self.k.line_of("```bash")
-        self.assertFalse(conds[CODE].ok)
-        self.assertEqual(conds[CODE].detail, "A3 at line %d reads as prose, 3 of its 3 lines read as sentences; "
-                                             "write the text outside the fence" % line)
+    def test_the_content_passes(self):
+        self.add_code_asset(content=self.BODY)
+        conds, _ = self.gate(with_code(self.BODY))
+        self.assertTrue(conds[CODE].ok, conds[CODE].detail)
 
-    def test_a_text_fence_with_three_sentences_fails(self):
-        self.add_code_asset()
-        body = self.SENTENCES + "\n" + "\n".join("step %d" % i for i in range(5))
-        for info in ("", "text", "md", "markdown", "txt"):
-            with self.subTest(info=info):
-                conds, _ = self.gate(with_code(body, info=info))
+    def test_line_endings_and_trailing_space_do_not_count(self):
+        self.add_code_asset(content=self.BODY + "\n\n")
+        conds, _ = self.gate(with_code("# soak first  \r\ntimer --minutes 10\t\r\necho done"))
+        self.assertTrue(conds[CODE].ok, conds[CODE].detail)
+
+    def test_any_other_text_fails_naming_the_first_line_that_differs(self):
+        self.add_code_asset(content=self.BODY)
+        line = None
+        for body, want in (
+                (self.SENTENCES, 'line {0} holds "The stone wants a soak of ten whole minutes." where the brief\'s '
+                                 'content has "# soak first"'),
+                ("# soak first\ntimer --minutes 10\necho done\n# " + CLAIM,
+                 'line {3} holds "# Every whetstone ever sold cures arthritis in a week." past the end of the '
+                 'brief\'s content'),
+                ("# soak first\ntimer --minutes 10", 'the block ends at draft line {2}, but the brief\'s content goes '
+                                                    'on with "echo done"'),
+                ("# soak first\ntimer --minutes  10\necho done", 'line {2} holds "timer --minutes 10" where'),
+                (CLAIM, 'line {0} holds "Every whetstone ever sold cures arthritis in a week."')):
+            with self.subTest(body=body[:30]):
+                conds, _ = self.gate(with_code(body))
+                line = self.k.line_of("```bash") + 1
                 self.assertFalse(conds[CODE].ok)
-                self.assertIn("it is fenced as %s and holds 3 lines that read as sentences" % (info or "plain text"),
-                              conds[CODE].detail)
-        conds, _ = self.gate(with_code(body, info="bash"))
-        self.assertTrue(conds[CODE].ok, conds[CODE].detail)
+                self.assertTrue(conds[CODE].detail.startswith("A3 at line %d is not its content in the brief, "
+                                                              % (line - 1)), conds[CODE].detail)
+                self.assertIn(want.format(line, line + 1, line + 1, line + 3)[:60], conds[CODE].detail)
 
-    def test_code_passes(self):
-        self.add_code_asset()
-        conds, _ = self.gate(with_code("# soak first\ntimer --minutes 10\necho done"))
-        self.assertTrue(conds[CODE].ok, conds[CODE].detail)
+    def test_a_code_asset_without_content_is_a_validate_error_that_says_what_to_add(self):
+        self.add_code_asset(content=None)
+        errors, _ = PC.validate_brief(json.loads(self.k.piece.brief_file.read_text()), self.k.root, self.k.store)
+        self.assertIn("asset A3 is a code asset with no content. Its text is part of the brief, so the author's "
+                      "approval covers it and the gate holds the draft's fence to it: add \"content\" with the lines "
+                      "of the block exactly as the draft shows them. When they come from a document, add \"source\": "
+                      "{\"ref\": <file>, \"quote\": <the lines in that file>} as well. Approve the brief again after "
+                      "the change", errors)
+        r = self.pv("brief", "validate", "--piece", "whetstone")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("asset A3 is a code asset with no content", r.stdout + r.stderr)
+
+    def test_a_source_is_checked_like_a_fact_quote_and_its_absence_is_named(self):
+        (self.k.root / "docs" / "timer.md").write_text("Run this:\n\n# soak first\ntimer --minutes 10\necho done\n",
+                                                       encoding="utf-8")
+        self.add_code_asset(content=self.BODY, source={"ref": "docs/timer.md", "quote": self.BODY})
+        b = json.loads(self.k.piece.brief_file.read_text())
+        self.assertEqual(PC.validate_brief(b, self.k.root, self.k.store)[0], [])
+        self.assertEqual(PC.unchecked_assets(b, self.k.root), [])
+        b["assets"][-1]["source"]["quote"] = "timer --minutes 99"
+        self.assertIn("asset A3 source.quote is not in docs/timer.md. Copy the lines from the file exactly",
+                      PC.validate_brief(b, self.k.root, self.k.store)[0])
+        b["assets"][-1].pop("source")
+        errors, warnings = PC.validate_brief(b, self.k.root, self.k.store)
+        self.assertEqual(errors, [])
+        self.assertIn("asset A3 has no source, so its content rests on the author's word", warnings)
+        self.assertEqual(PC.unchecked_assets(b, self.k.root), ["A3"])
+
+    def test_the_gate_names_a_code_asset_on_the_authors_word(self):
+        self.add_code_asset(content=self.BODY)
+        _, info = self.gate(with_code(self.BODY))
+        self.assertTrue([x for x in info if "1 code asset rests on the author's word (A3)" in x], info)
+
+    def test_content_is_only_for_a_fenced_asset(self):
+        b = json.loads(self.k.piece.brief_file.read_text())
+        b["assets"][0]["content"] = "| a | b |"
+        self.assertTrue([e for e in PC.validate_brief(b, self.k.root, self.k.store)[0]
+                         if e.startswith("asset A1 carries content, but only a fenced asset")])
+
+    def test_a_chart_or_diagram_fence_is_held_to_its_content_too(self):
+        for kind in ("chart", "diagram"):
+            with self.subTest(kind=kind):
+                self.add_code_asset(kind=kind, content="graph TD; A-->B")
+                conds, _ = self.gate(with_code(CLAIM, info="mermaid"))
+                self.assertFalse(conds[CODE].ok)
+                conds, _ = self.gate(with_code("graph TD; A-->B", info="mermaid"))
+                self.assertTrue(conds[CODE].ok, conds[CODE].detail)
+                self.rebrief(lambda b: (b["assets"].pop(), b["outline"][0]["assets"].remove("A3")))
+
+    def test_the_fence_carries_one_word_at_most(self):
+        self.add_code_asset(content=self.BODY)
+        for info in ("bash", "", "c++", "objective-c", "sh"):
+            with self.subTest(info=info):
+                self.assertEqual(self.problems(with_code(self.BODY, info=info)), [])
+        for info in ("bash " + CLAIM, 'bash {title="x"}', "bash title"):
+            with self.subTest(info=info):
+                line = with_code(self.BODY, info=info).split("\n").index("```" + info) + 1
+                self.assertTrue([m for m in self.problems(with_code(self.BODY, info=info)) if m.startswith(
+                    'line %d gives the fence of code asset A3 the info string "' % line) and m.endswith(
+                    "which is more than a language; a code asset's fence carries at most one word, its language. "
+                    "Anything you want to say about the code goes outside the fence")])
+
+    def test_the_packs_carry_the_content(self):
+        self.add_code_asset(content=self.BODY)
+        self.put(with_code(self.BODY))
+        text = PK.writer_pack(self.k.piece, self.k.store)
+        self.assertIn("### A3, code: paste under <!-- A3 --> exactly\n\n```text\n" + self.BODY + "\n```", text)
+        r = self.pv("pack", "reader", "--piece", "whetstone", "--draft", self.k.draft, "--for", "facts")
+        self.assertIn("## Code assets", r.stdout)
+        self.assertIn("It has no source, so it rests on the author's word.", r.stdout)
+        self.assertIn("raise a FACT-UNSUPPORTED block finding on its line", r.stdout)
+
+    def test_the_render_shows_content_and_source(self):
+        self.add_code_asset(content=self.BODY)
+        out = PC.render_brief(json.loads(self.k.piece.brief_file.read_text()), "whetstone")
+        self.assertIn("  - content, the block's text exactly:", out)
+        self.assertIn("  - source: none, the content rests on the author's word", out)
 
     def test_the_writer_pack_states_the_rules(self):
         text = PK.writer_pack(self.k.piece, self.k.store)
@@ -801,7 +929,7 @@ class Wording(_Base):
     def test_piece_length_says_what_it_counts(self):
         r = self.pv("piece", "length", "--piece", "whetstone")
         self.assertIn("pv counts every unit of the body, a quoted block included unless it is a verified quotation "
-                      "of the brief; code assets and front matter left out", r.stdout)
+                      "of the brief; code assets left out", r.stdout)
 
     def test_the_voice_pack_says_one_thing_about_captions(self):
         r = self.pv("pack", "reader", "--piece", "whetstone", "--draft", self.k.draft, "--for", "voice")
