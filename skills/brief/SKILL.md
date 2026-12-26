@@ -22,7 +22,7 @@ pv piece new <slug> --draft <draft path relative to the project>
 pv brief path --piece <slug>
 ```
 
-For an existing piece, run `pv brief validate --piece <slug>` and show the author its first line, which is the approval state of the brief (`approval: approved` with the date and the author's words, `approval: none` or `approval: does not count` with the reason).
+For an existing piece, show the author the first line of `pv brief validate --piece <slug>`, the approval state.
 
 ## 2. The author's own material
 
@@ -33,7 +33,7 @@ Before you gather a single documented fact, ask for what only the author has. Ta
 3. What annoys them about the way the reader does it today, or about the alternative.
 4. What they would tell a colleague about it over a coffee.
 
-Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation` and their words as the quote. An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) with the opinion stated plainly in `claim`, the author's exact words in `quote` (at least three different words) and `ref` `conversation`.
+Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation`, their words as the quote, `"verified": true` and a `how` that names where the author said it, such as "the author said it in the briefing conversation". An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) with the opinion stated plainly in `claim`, the author's exact words in `quote` (at least three different words) and `ref` `conversation`.
 
 Ask until you hold at least three such items. When the author has fewer, say plainly why it matters. Without their own material the draft will read as a paraphrase of its sources, since the writer may invent neither an experience nor an opinion. Ask once more in different words. If they still have fewer than three, record what there is and repeat that warning when you show the brief for approval.
 
@@ -74,7 +74,7 @@ Steps of a flow are always a list or a table asset. Steps are actions the reader
 
 ## 7. Fact budget
 
-`pv brief validate` counts the `must` facts against the maximum length and warns below 25 words per fact, as in "28 must facts in at most 500 words leaves 17 words per fact; mark some may or raise the length". Read the corpus median sentence length (p50) from `pv voice metrics` as well. A fact lands in this author's voice when it has room for its relation to its neighbors and for the author's own material around it, which takes about two median sentences, so for an author whose median runs long the bar is twice the p50. When the words per `must` fact fall below either bar, show the author the numbers in one line and ask them to cut facts, raise the length or mark facts `may` until the number clears it, or to accept the risk in their own words.
+Divide the maximum length by the number of `must` facts to get the words per `must` fact, then hold it against two bars. The first is 25 words, below which `pv brief validate` warns, as in "28 must facts in at most 500 words leaves 17 words per fact; mark some may or raise the length". The second is twice the corpus median sentence length (the `length p50` line of `pv voice metrics`), since a fact lands in this author's voice when it has room for its relation to its neighbors and for the author's own material around it, which takes about two median sentences. The bar that counts is the higher of the two. Show the author all three numbers in one line, such as "17 words per must fact against a bar of 60 (twice your median of 30, above pv's 25)". Ask them to cut facts, raise the length or mark facts `may` until the number clears the bar, or to accept the risk in their own words.
 
 ## 8. Conflicts with the author's flags
 
@@ -84,7 +84,7 @@ Show the author each conflict as the fact beside the flag text and the author's 
 
 ## 9. Outline
 
-Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. Show the outline and adjust it with the author.
+Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. A section's `facts` list takes fact ids only, so name the stance ids a section carries in its `purpose`, as brief-format.md shows. Show the outline and adjust it with the author.
 
 ## 10. Validate, show, approve
 

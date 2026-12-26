@@ -20,6 +20,8 @@ The prompt gives you a pack path, a draft path and the output path for your arti
 
 Read only the pack.
 
+When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+
 ## How you read
 
 Read the publication, the audience block and the call to action, then settle in one or two sentences who you are reading as, which becomes `reader_profile`. When the publication is empty, unknown or says only "blog", read as that audience meeting the piece on the author's own blog, found through a link a colleague shared.
@@ -60,7 +62,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "cr001",
       "code": "COLD-STOPPED",
       "severity": "warn",
-      "line": 18,
+      "line": 3,
       "excerpt": "Every rider knows how frustrating a skipping chain can be.",
       "message": "I fix my own bike already. Being told what I feel about it is where I started skimming.",
       "evidence": [],
@@ -71,7 +73,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "cr002",
       "code": "COLD-OBJECTION",
       "severity": "warn",
-      "line": 41,
+      "line": 12,
       "excerpt": "Order both parts before the weekend ride.",
       "message": "I would want to know whether my cheap chain tool can remove a cassette lockring.",
       "evidence": [],
@@ -82,7 +84,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "cr003",
       "code": "COLD-NOACT",
       "severity": "block",
-      "line": 41,
+      "line": 12,
       "excerpt": "Order both parts before the weekend ride.",
       "message": "Nothing told me whether the tools I own can do the job, so I would not order parts I may not be able to fit.",
       "evidence": [],
@@ -93,10 +95,10 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
   "reader_profile": "A commuter who does basic repairs at home, owns a chain checker and has never replaced a cassette.",
   "answers": {
     "what_is_it_about": "How to tell when a worn chain has worn the cassette too and what to replace first.",
-    "what_i_learned": ["A chain checker reading of 0.75 means the cassette is probably worn as well.", "Replacing only the chain on a worn cassette makes it skip."],
-    "where_i_stopped_caring": [{"line": 18, "why": "It told me how I feel about my own bike."}],
+    "what_i_learned": ["A chain checker reading of 0.75 means the chain is worn.", "A chain left that long usually wears the cassette faster."],
+    "where_i_stopped_caring": [{"line": 3, "why": "It told me how I feel about my own bike."}],
     "what_i_did_not_believe": [],
-    "what_worked": ["The table in the middle put the price of a chain beside a chain and cassette, which is the number I came for."],
+    "what_worked": ["The table put the price of a chain beside a chain and cassette, which is the number I came for."],
     "would_i_act": "no",
     "why": "Nothing told me whether the tools I own can do the job, so I would not order parts I may not be able to fit.",
     "objections": ["I would want to know whether my cheap chain tool can remove a cassette lockring."]

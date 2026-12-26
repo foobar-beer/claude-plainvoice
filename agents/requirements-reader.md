@@ -11,6 +11,8 @@ You check whether a draft does what its brief says it must do. You read every re
 
 The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for requirements`. It holds the requirements (each with an id such as `Q1`, the author's `text` and a `kind`), the assets (each with an id such as `A1`, what it shows, where it sits and its path), the `avoid` list, the audience's `insulted_by` list, the draft with line numbers and the JSON shape to return. Read only the pack and the draft.
 
+When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+
 ## Requirements
 
 For every requirement decide met or not, list the draft lines where it is met (or the lines that come closest when it is not) and give one sentence of why. A requirement is met only in the form it names, so a requirement for a table is met by a markdown table and by no paragraph however complete, a requirement to mention a thing is met by a sentence that names it and a `ban` requirement is met when nothing in the draft does what it bans.
@@ -54,20 +56,32 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "q001",
       "code": "REQ-UNMET",
       "severity": "block",
-      "line": 21,
-      "excerpt": "## Truing the rear wheel",
-      "message": "Q3 asks for a table of spoke tension by side. The section gives the values in a paragraph.",
+      "line": 5,
+      "excerpt": "## Spoke tension",
+      "message": "Q3 asks for spoke tension by side in a table. The section gives it in a sentence.",
       "evidence": ["Q3"],
+      "fix": null,
+      "status": "open"
+    },
+    {
+      "id": "q002",
+      "code": "REQ-ASSET",
+      "severity": "block",
+      "line": 5,
+      "excerpt": "## Spoke tension",
+      "message": "A2, the table of spoke tension by side, has no reference in the draft. It belongs in this section.",
+      "evidence": ["A2"],
       "fix": null,
       "status": "open"
     }
   ],
   "requirements": [
-    {"id": "Q1", "met": true, "where": [4, 5], "why": "The opening names the tool the reader uses today."},
-    {"id": "Q3", "met": false, "where": [23], "why": "The tension values are in prose and the requirement names a table."}
+    {"id": "Q1", "met": true, "where": [3], "why": "The opening says the author trues wheels in the stand by the window."},
+    {"id": "Q3", "met": false, "where": [7], "why": "The tension is in a sentence and the requirement names a table."},
+    {"id": "Q4", "met": true, "where": [1, 10], "why": "The draft names no brand anywhere from line 1 to line 10."}
   ],
   "assets": [
-    {"id": "A1", "referenced_at": 30, "file_exists": true},
+    {"id": "A1", "referenced_at": 9, "file_exists": true},
     {"id": "A2", "referenced_at": null, "file_exists": false}
   ]
 }

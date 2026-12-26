@@ -30,10 +30,10 @@ When the author answers a voice finding that carries `"analogy": true`, whose me
 Pick a label for the family of the problem. Use the family of the check code when one applies (`floor`, `rhythm`, `contrast`, `personification`, `grammar`, `lexicon`, `layout`) or a label already in the store that `pv voice show` lists. Coin a new short kebab-case label only when neither fits.
 
 ```
-pv teach add --text "<rejected text>" [--rewrite "<their rewrite>"] [--comment "<their words>"] --label <label> [--draft <draft>] --source conversation --fidelity verbatim
+pv teach add --text "<rejected text>" [--rewrite "<their rewrite>"] [--comment "<their words>"] --label <label> [--draft <draft>] --source conversation --fidelity verbatim --json
 ```
 
-It prints the id of the new flag, or of the new pair when you gave a rewrite. Keep that id for step 3. Use `--fidelity paraphrased` only when the exact rejected text cannot be recovered and tell the author when you do. Read the output back and note two things it records about the moment of capture, whether `pv check` had caught the line and whether an audit had passed it.
+It prints the stored item as JSON. Its `id` is the new flag, or the new pair when you gave a rewrite, which you keep for step 3. Use `--fidelity paraphrased` only when the exact rejected text cannot be recovered and tell the author when you do. Read the `capture` object of the output, which records the moment of capture. `check_caught` says whether `pv check` had flagged the line, with the codes in `check_codes`. `audit_seen` says whether an audit had read the draft and `audit_caught` whether a reader had raised the line.
 
 ## 3. The rule
 
@@ -59,14 +59,15 @@ When the shape can be matched by a regular expression, add at least one pattern 
 pv rule update <rule id> --add-pattern "<regex>"
 ```
 
-Test the pattern at once, on the draft and on the author's own corpus.
+Test the pattern at once, on the draft and on every file of the author's own corpus, which sits in `<voice>/corpus/` beside its `index.json` (`<voice>` is the directory `pv voice path` prints). Run the corpus check whatever severity the rule has, because `pv eval` lists only block and warn false alarms and a candidate rule would never show there.
 
 ```
 pv check <draft> --only V-RULE
+pv check <voice>/corpus/<file> --only V-RULE
 pv eval
 ```
 
-Read the false-alarm section of the `pv eval` output. When the new pattern fires on any line of the author's own corpus, show the author each such line verbatim and ask whether to keep the pattern, narrow it or drop it, keeping it only on their answer.
+Every V-RULE hit on a corpus file is the rule firing on the author's own text. Show the author each such line verbatim with its file and ask whether to keep the pattern, narrow it or drop it, keeping it only on their answer.
 
 ## 4. Siblings
 
@@ -83,6 +84,6 @@ For every hit in the same family as the correction, read the whole paragraph aro
 Report in four lines and add nothing after them.
 
 1. What was stored (the flag or pair id, or none for a stated rule) and under which rule id.
-2. Whether `pv check` had caught it at capture and whether an audit had passed it, from the `pv teach add` output, or "stated rule, no line" when there was none.
+2. The capture fields from the `pv teach add --json` output (`check_caught` with `check_codes`, `audit_seen` and `audit_caught`), or "stated rule, no line" when there was none.
 3. How many siblings were found and how many were repaired.
-4. What the rule now matches, with its patterns and the count of corpus false alarms from `pv eval`.
+4. What the rule now matches, with its patterns, the count of V-RULE hits on the corpus files and the count of false alarms from `pv eval`.

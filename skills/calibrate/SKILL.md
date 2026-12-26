@@ -16,10 +16,10 @@ The author's corrections are the richest material you will get. Whenever the aut
 ## 1. Find or create the voice
 
 ```
-pv voice path
+pv voice show
 ```
 
-When a voice exists there, run `pv voice show`, tell the author in a few lines what it holds (corpus files, pairs, flags, rules) and ask whether to extend it.
+`pv voice path` prints a path whether or not a voice exists there, so the test is `pv voice show`. When it prints a voice, tell the author in a few lines what it holds (corpus files, pairs, flags, rules) and ask whether to extend it. When it exits with status 2 and says "no voice at", there is none yet.
 
 When none exists, ask where it should live and what to call it. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. The name is required and is usually the author's name or a short label for the voice. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
 
@@ -92,6 +92,8 @@ From the corpus and from how the author has typed in this conversation, propose 
 ```
 pv rule add --id r-<short-name> --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece [--pattern "<regex>"]
 ```
+
+After each rule with a pattern, run `pv check <voice>/corpus/<file> --only V-RULE` on every corpus file and show the author any hit on their own text, as the teach skill's step 3 does.
 
 Then ask what they hate in machine prose and let them answer in their own words, turning each answer into a rule the same way. When they give an example line with it, store that line as a flag and link the flag to the rule, using the id that `pv teach add` prints.
 

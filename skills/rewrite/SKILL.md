@@ -11,7 +11,7 @@ You run the repair loop on one draft. The writer repairs, fresh readers audit th
 
 The argument is `$ARGUMENTS`, which is a draft path or a piece slug. Resolve the slug and the draft path with `pv piece list`, or with `pv piece find <path>` when you were given a path. A draft that no piece owns has no brief to repair against, so send the author to `/plainvoice:audit <path>` first and stop.
 
-Run `pv brief validate --piece <slug>` and show the author its first line, which is the approval state of the brief, before the loop starts. The writer stops on a brief that is not approved. When it is not, ask the author whether to approve it first through `/plainvoice:brief <slug>` or to run the loop as a trial. Only when the author asks for a trial does every writer prompt below end with `Trial run, the brief is not approved.` The gate keeps the brief condition as a FAIL until the author approves.
+Show the author the first line of `pv brief validate --piece <slug>`, the approval state. Unless it reads `approval: approved`, ask whether to approve first through `/plainvoice:brief <slug>` or run a trial, in which case every writer prompt below ends with `Trial run, the brief is not approved.`
 
 ## 1. Make sure the audit is current
 
@@ -68,4 +68,4 @@ Report in this order and add no verdict of your own.
 3. When findings remain, say plainly that the loop ended with findings open and show `pv findings --draft <draft> --open` verbatim.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. For each FAIL line in that output, one line naming it as a condition this loop cannot repair and what it needs, such as an asset file the author still has to capture, a brief the author still has to approve, a fact that still needs a source or findings the author has to direct after three rounds. "every must fact carried by the draft" needs the missing `must` fact written in, or marked `may` by the author in the brief. "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive as `voice:overall`. On `no` it holds until a rewrite or more corpus changes the answer. A `COLD-NOACT` finding holds until a rewrite makes the cold reader act. Say which waivers are open to the author, as the audit Procedure's step P7 lists them.
-6. Then ask the author to read the piece themselves from top to bottom and to tell you any line that reads wrong to them. Each one goes straight to the teach skill.
+6. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.

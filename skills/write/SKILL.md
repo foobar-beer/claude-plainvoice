@@ -18,7 +18,7 @@ pv brief validate --piece <slug>
 test -s <draft>
 ```
 
-Show the author the first line of `pv brief validate`, which is the approval state of the brief, before anything else. When it reads anything other than `approval: approved`, tell the author the brief needs their approval through `/plainvoice:brief <slug>` and stop, since the writer refuses a brief that is not approved. The one way past this is the author asking in their own words for a trial run on the unapproved brief. Then every writer prompt below ends with `Trial run, the brief is not approved.` and you say in the report that the draft comes from an unapproved brief.
+Show the author the first line of `pv brief validate`, the approval state. Unless it reads `approval: approved`, send the author to `/plainvoice:brief <slug>` and stop, except when they ask in their own words for a trial run. Then every writer prompt below ends with `Trial run, the brief is not approved.` and the report says so.
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.
 
@@ -69,4 +69,4 @@ Report in this order and add no verdict of your own.
 3. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`, so the author can make them.
 4. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any.
 5. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
-6. Then ask the author to read the piece themselves from top to bottom as their reader would and to tell you any line that reads wrong to them. Each one goes straight to the teach skill, in the same turn.
+6. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.

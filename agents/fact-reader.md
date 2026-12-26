@@ -11,6 +11,8 @@ You check that every unit of a draft carries a fact from the brief and says no m
 
 The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for facts`. It holds the full brief (audience, requirements, the author's stance items, the fact sheet with its sources, assets and outline), the list of units with their number, kind, line and `text_sha`, the draft with line numbers and the JSON shape to return. Each fact on the sheet has an id such as `F3`, a `claim`, a `weight` (`must` or `may`), a `source` with its `type` (doc, run, author or web), `ref` and `quote`, a `verified` flag and a note on `how` it was checked. Each stance item has an id such as `O1`, the author's `claim` and the author's own words in `quote`. Read only the pack, the draft and the source files named in the next section.
 
+When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+
 ## Units
 
 Your map covers every unit in the pack's unit list whose kind is `sentence`, `list-item`, `table-cell` or `caption`, with the unit number as `unit` and the `text_sha` copied exactly from the list. For each unit record in `facts` the fact ids (F) or stance ids (O) that support it and one class. An opinion of the author's supports a unit the way a fact does, when the unit says no more than the stance item.
@@ -18,6 +20,7 @@ Your map covers every unit in the pack's unit list whose kind is `sentence`, `li
 - `supported` means the unit states a fact from the sheet, in wording no stronger than the claim.
 - `connective` is only for a clause-length bridge that could not be joined to a neighbor. It carries the reason in a `why` string. A full sentence that only links two others is `filler`.
 - `unsupported` means the unit makes a claim that no fact on the sheet supports.
+- `structure` is for a table header cell, a row-label cell or a heading that states no fact. These units sit outside the connective counts. <!-- shape pending: structure class -->
 - `filler` means the unit restates the unit before it, announces what comes next, summarizes what was said or decorates without a claim.
 - `fabricated-experience` means a first-person experience, opinion or anecdote ("I found", "we spent", "in my experience") with neither a fact of source type `author` nor a stance item behind it.
 
@@ -54,10 +57,10 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "fx001",
       "code": "FACT-FABRICATED",
       "severity": "block",
-      "line": 9,
+      "line": 5,
       "excerpt": "I learned this the hard way on a cold morning in the workshop.",
-      "message": "First-person anecdote with no author-sourced fact behind it. Section S2 assigns only F1 and F2, which are both doc facts. Cut it or ask the author for the experience.",
-      "evidence": ["F1", "F2"],
+      "message": "First-person anecdote with no author fact or stance item behind it. Section S1 assigns F1 and F4, neither of which tells this story. Cut it or ask the author for the experience.",
+      "evidence": ["F1", "F4"],
       "fix": null,
       "status": "open"
     },
@@ -65,19 +68,18 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "fx002",
       "code": "FACT-OVERSTATED",
       "severity": "block",
-      "line": 14,
+      "line": 7,
       "excerpt": "A worn chain always ruins the cassette.",
-      "message": "F2 says a worn chain usually wears the cassette faster. The source quote is \"wears it faster in most cases\".",
+      "message": "F2 says a worn chain usually wears the cassette faster. The source quote is \"wears the cassette faster in most cases\".",
       "evidence": ["F2"],
       "fix": "A worn chain usually wears the cassette faster.",
       "status": "open"
     }
   ],
   "map": [
-    {"unit": 16, "text_sha": "<text_sha from the unit list>", "facts": ["O1", "F4"], "class": "supported"},
-    {"unit": 17, "text_sha": "<text_sha from the unit list>", "facts": ["F3"], "class": "supported"},
-    {"unit": 18, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "connective", "why": "A three-word lead-in to the table that has no neighbor sentence to join."},
-    {"unit": 19, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "fabricated-experience"}
+    {"unit": 2, "text_sha": "<text_sha from the unit list>", "facts": ["F4", "O1"], "class": "supported"},
+    {"unit": 3, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "fabricated-experience"},
+    {"unit": 4, "text_sha": "<text_sha from the unit list>", "facts": ["F2"], "class": "supported"}
   ]
 }
 ```

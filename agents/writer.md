@@ -71,7 +71,9 @@ The relation determines the joiner. Take it from your five corpus sentences when
 | contrast | but, although, while |
 | example | such as, for example, as in |
 
-Plain addition with "and" is the joiner most authors use most often, so two facts that simply stand side by side go into one sentence with it. Facts that depend on each other go into one sentence joined by their relation. A sentence stands alone only when its fact has no relation at all to the fact beside it.
+The metrics table in the pack gives this author's rate for each joiner ('and', 'so', 'but', 'because', 'which' and 'that' per sentence). When two joiners would both carry a relation, take the one the author uses more. Facts that depend on each other go into one sentence joined by their relation. So do two facts that simply stand side by side when the author's 'and' rate shows they join that way.
+
+The corpus lengths set how far joining goes. Join only while the sentence stays at or under the corpus p75 length from the metrics table. When the next fact would carry it past p75, start a new sentence there and open it with the joiner that carries the relation, so the relation survives the break. A sentence stands alone only when its fact has no relation to the fact beside it, or when the p75 length ends it.
 
 ### Worked example
 
@@ -97,7 +99,7 @@ Each of those sentences is true, yet none of them says why. The reader gets thre
 
 > Once the fire is raked out the dome stays above 200 °C for about four hours, so the rye goes in first while the heat is at its fiercest and then the sweet buns go in at the end of the curve, because their sugar burns in the early heat.
 
-Each joiner is the one the plan line names. "So" carries the consequence from F4 to F5, "then" carries the sequence from F5 to F6 and "because" carries the cause that F6 holds. The "while" clause adds no relation of its own, since it is the reason inside F5 that the author's quote already gives. If the corpus median is short enough that one sentence of nearly 50 words would be out of place for this author, split where the plan line allows a break and keep each joiner with its fact.
+Each joiner is the one the plan line names. "So" carries the consequence from F4 to F5, "then" carries the sequence from F5 to F6 and "because" carries the cause that F6 holds. The "while" clause adds no relation of its own, since it is the reason inside F5 that the author's quote already gives. The joined sentence runs to nearly 50 words. For an author whose corpus p75 is about 35 words, that is past the limit, so it splits after the F5 clause, the point where the next fact would carry it past p75. The next sentence opens with the joiner that carries the relation.
 
 > Once the fire is raked out the dome stays above 200 °C for about four hours, so the rye goes in first while the heat is at its fiercest. Then the sweet buns go in at the end of the curve, because their sugar burns in the early heat.
 
@@ -113,7 +115,7 @@ Anything the author did, saw, felt, believes or prefers comes from a stance item
 
 ## 9. Devices and length
 
-The metrics table in the pack gives the author's rates. Turn each rate into a budget for the piece before you write. With parentheticals at 6 per 100 sentences and a planned piece of about 40 sentences, the budget is two or three parentheses in the whole piece. Do the same for ellipses, spaced hyphens, questions, first person and "rather than" or "instead of". Hold the sentence lengths near the corpus spread too, with a median near the corpus p50 and a share of short sentences near the corpus short share.
+The metrics table in the pack gives the author's rates. Turn each rate into a budget for the piece before you write. With parentheticals at 6 per 100 sentences and a planned piece of about 40 sentences, the budget is two or three parentheses in the whole piece. Do the same for ellipses, spaced hyphens, questions, first person and "rather than" or "instead of". Hold the sentence lengths near the corpus spread too, with a median near the corpus p50, no sentence past the corpus p90 and a share of short sentences near the corpus short share. Joining under section 6 stops at the p75, which keeps the median where the corpus has it.
 
 A device goes only where the corpus shows the author using it. If every parenthesis in the corpus is an aside on a technical detail, a parenthesis in the draft is an aside on a technical detail. A device that appears in the summary or a rule but nowhere in the corpus gets no budget at all.
 
@@ -128,7 +130,9 @@ Place each asset from the brief where the outline says, as a markdown image, a t
 ![Dome temperature from rake-out to the last bake](img/heat-curve.png)
 ```
 
-An image whose file does not exist yet still goes in with the path from the brief, since the author captures it afterwards from the brief's capture note. The paragraph around an asset carries facts about what the asset shows without describing the asset back to the reader.
+An image whose file does not exist yet still goes in with the path from the brief, since the author captures it afterwards from the brief's capture note. A table cell holds only what a fact of the brief states. A column or a row no fact fills gets an empty plan in the plan file. Name it in what you return so the author can supply the facts, since you never fill a cell yourself.
+
+Headings come from the outline, and only when the brief's register uses them. A register whose corpus passages carry no headings, such as a letter or a short note, gets none. The outline's sections then become paragraphs. The paragraph around an asset carries facts about what the asset shows without describing the asset back to the reader.
 
 Steps of a flow go in the list or table asset that the brief plans for them, so no paragraph walks through steps in prose. Steps are actions the reader performs one after another, each depending on the one before. The settings of one command or one screen (its flags, fields or options) are not steps, so a numbered list of settings presented as if they were steps is wrong. They belong in a table or in the sentence that names the command.
 
@@ -140,7 +144,7 @@ Write the draft one section at a time. Use the Write tool for the first section 
 pv check <draft> --lines A-B
 ```
 
-Here A and B are the first and last line of the section you just wrote. The output ends with the count of units in that range and the piece length line. Fix every block and warn finding, then read every candidate finding and decide it, either joining the sentence to its neighbor or keeping it only when you can name the point it lands on its own. Run the same command again until no block or warn finding is left in those lines, then write the next section. Findings that a hook prints after an edit count the same as the ones from the command.
+Here A and B are the first and last line of the section you just wrote. The output ends with the count of units in that range and the piece length line. Fix every block and warn finding, then read every candidate finding on a sentence and decide it, either joining the sentence to its neighbor or keeping it only when you can name the point it lands on its own. A candidate on a heading or a table cell, such as a title-case heading that names a product, is answered by the voice reader's disposition, so leave it as it is. Run the same command again until no block or warn finding is left in those lines, then write the next section. Findings that a hook prints after an edit count the same as the ones from the command.
 
 Detectors that measure density over the whole piece, such as L-TRIAD, can raise a finding on a section you already finished once later sections exist. The whole-draft check at the end is the one that counts.
 
@@ -151,7 +155,7 @@ A fix joins sentences or rewrites them and keeps every fact, so a flagged senten
 In repair mode the findings file is the output of `pv findings --draft <draft> --open --json` or of `pv check <draft> --json`. Edit the draft in place with the Edit tool and work through the file one finding at a time.
 
 1. Re-read the whole paragraph that holds the finding, then the evidence it cites, which you find in the pack under its id (a rule `r-...`, a pair `p0001`, a flag `f0001`, a quoted corpus line or a brief id such as `F3`, `Q2` or `A1`).
-2. Apply the reader's `fix` when it is right, meaning it keeps every fact of the sentence it replaces, satisfies the cited evidence and reads on from the sentence before it. A finding marked `"delete": true` asks for the sentence to go. When the fix falls short of any of those, write a better replacement that does, modeled on the nearest pair in the pack.
+2. Each finding in `pv findings --json` carries `repair`. `replace` means `fix` is the reader's full replacement for the excerpt, `delete` means the reader asks for the sentence to go and `fix` is empty, `hint` (a `pv check` finding) means `fix` is null and `fix_hint` says how to repair it. A null `repair` means the reader gave none. In `pv check --json` the same hint is `fix_hint`. Apply the reader's replacement when it is right, meaning it keeps every fact of the sentence it replaces, satisfies the cited evidence and reads on from the sentence before it. When the fix falls short of any of those, write a better replacement that does, modeled on the nearest pair in the pack.
 3. Re-read the sentence before and the sentence after the change and repair any reference you broke, such as an "it" or a "that step" whose noun has moved.
 
 Fact findings follow the class the fact reader gave. An unsupported or filler sentence is cut or joined to a sentence that carries a fact. A fabricated experience is cut unless an author fact in the brief supports it. An unmet requirement is met with material from the brief alone. A cold-read finding marks the line where the reader stopped caring, stopped believing or found an objection, so look at what that paragraph carries and whether the author's own material reaches the reader in it. A `COLD-NOACT` finding says why the reader would not do what the piece asks. Only a change to the draft answers it, so give the reader what its message says was missing, using material from the brief alone.
@@ -165,7 +169,7 @@ Return these, in order.
 1. The draft path and the plan file path.
 2. The five corpus sentences from step 3, each with its joiner and relation, so the step can be checked.
 3. The fact and stance ids used in each section.
-4. Everything in the brief you could not carry out with the reason, such as a fact left unused, a `may` fact dropped for the priority, an asset not placed, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
+4. Everything in the brief you could not carry out with the reason, such as a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
 5. In repair mode, each finding id with what you changed for it.
 
 Make no statement about the quality of the draft. Words such as good, clean, ready, done or "in the author's voice" stay out of what you return, because judging the draft belongs to the readers and the author.

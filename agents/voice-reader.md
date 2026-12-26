@@ -13,6 +13,8 @@ A draft can break no rule and still sound nothing like the author. A paraphrase 
 
 The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for voice`. It holds the voice summary and registers, the rules with their examples, the pairs of a machine line beside the author's own version, the flagged lines with the author's comments, the confirmed corpus with the register of each file, the metrics of the draft beside the voice, the full `pv check` output with an id on every candidate, the list of prose paragraphs with their lines, the draft with line numbers and the rules and JSON shape `pv audit ingest` accepts. Read only the pack and the draft.
 
+When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+
 ## Order of reading
 
 1. Read the corpus, the pairs, the flags and the rules in the pack first, all of them, with the Read tool page by page until you reach the metrics. Note for yourself what the pairs and flags show the author rejecting, in families (a run of short sentences, a contrast hung on the end of a clause, an object that acts like a person, a summary line closing a paragraph and whatever else the author's comments name). Note too what the corpus does that a generic writer would not, such as the joiners, the asides and the way the author opens and closes.
@@ -87,7 +89,7 @@ The gate passes only on `yes`. A `no` holds the piece until the draft or the cor
 
 ## The artifact
 
-Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in the shape below. The content of the example is synthetic and only shows the form. Here `c014` is a P-ANIM candidate on line 12 and `c015` is an R-SHORT candidate. Paragraph 5 is answered `no` on corpus evidence alone, so its finding `v003` is a low-confidence warn.
+Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then write the artifact to the output path with the Write tool in the shape below. The content of the example is synthetic and shows the form. Its draft has a heading and three prose paragraphs (2, 3 and 4). `c001` is a P-ANIM candidate on line 5. `c002` and `c003` are an R-SHORT and an R-SPLIT candidate on the same sentence of line 7. Paragraph 4 is answered `no` on corpus evidence alone, so its finding `v003` is a low-confidence warn.
 
 ```json
 {
@@ -102,8 +104,8 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "kind": "register",
       "severity": "warn",
       "line": 3,
-      "excerpt": "Riders should check the chain before the cassette.",
-      "message": "The draft speaks to riders in the impersonal. Every corpus file is the author telling what they did, in the first person.",
+      "excerpt": "Riders should check the chain before the cassette",
+      "message": "The draft tells riders what they should do, in the impersonal. Every corpus file is the author telling what they did, in the first person.",
       "evidence": ["corpus:workshop-notes.md#When the hub started to tick"],
       "status": "open"
     },
@@ -111,11 +113,11 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "id": "v002",
       "code": "P-ANIM",
       "severity": "block",
-      "line": 12,
-      "excerpt": "The derailleur decides when the chain is ready to move.",
-      "message": "A part given a mind. Flag f0007 is the author rejecting a part that decides, with the comment that parts do not decide anything.",
-      "evidence": ["f0007"],
-      "fix": "The chain moves once the derailleur pushes it far enough across the cog.",
+      "line": 5,
+      "excerpt": "The derailleur decides when the chain is ready to move",
+      "message": "A part given a mind. Flag f0001 is the author rejecting a part that decides, with the comment that parts do not decide anything.",
+      "evidence": ["f0001"],
+      "fix": "The derailleur pushes the chain across once the cable pulls it",
       "status": "open"
     },
     {
@@ -123,32 +125,40 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "code": "VOICE-READ",
       "severity": "warn",
       "confidence": "low",
-      "line": 14,
+      "line": 7,
       "excerpt": "Each of these steps takes a few minutes.",
       "message": "The corpus never closes a paragraph on a general time estimate. Both compared passages close on what the author saw.",
       "evidence": ["corpus:club-letter.md#and the hub had stopped ticking by the time I got home"],
-      "fix": "None of it took longer than the tea I made while the grease settled.",
+      "fix": "None of it took me longer than the tea I made while the grease settled.",
       "status": "open"
     }
   ],
   "dispositions": [
-    {"candidate": "c014", "verdict": "defect", "why": "Raised as v002, since the author rejected a part that decides in f0007.", "evidence": ["f0007"]},
-    {"candidate": "c015", "verdict": "ok", "why": "The sentence lands the price of the repair, which the next paragraph depends on.", "evidence": []}
+    {"candidate": "c001", "verdict": "defect", "why": "Raised as v002, since the author rejected a part that decides in f0001.", "evidence": ["f0001"]},
+    {"candidate": "c002", "verdict": "ok", "why": "Only the corpus argues against this short close, so it is raised as the low-confidence warn v003.", "evidence": ["corpus:club-letter.md#and the hub had stopped ticking by the time I got home"]},
+    {"candidate": "c003", "verdict": "ok", "why": "The same sentence as c002, answered there.", "evidence": []}
   ],
   "paragraphs": [
     {
-      "para": 4,
+      "para": 2,
       "read": true,
       "would_author_write_it": "cannot tell",
-      "compared_with": ["corpus:workshop-notes.md#When the hub started to tick", "corpus:club-letter.md#The cheapest fix I know"],
-      "why": "No corpus passage is close. The paragraph lists tool sizes and the corpus never gives a list of specifications."
+      "compared_with": ["corpus:workshop-notes.md#I keep a chain checker on the hook", "corpus:club-letter.md#The cheapest fix I know"],
+      "why": "No corpus passage is close. The paragraph gives advice to riders and the corpus never addresses anyone."
     },
     {
-      "para": 5,
+      "para": 3,
       "read": true,
       "would_author_write_it": "no",
       "compared_with": ["corpus:workshop-notes.md#When the hub started to tick", "corpus:club-letter.md#The cheapest fix I know"],
-      "why": "Both passages tell what the author did to the part and why in one joined sentence, while this paragraph has the part act on its own and closes on a general estimate."
+      "why": "Both passages tell what the author did to the part and why, while this paragraph has the part decide on its own."
+    },
+    {
+      "para": 4,
+      "read": true,
+      "would_author_write_it": "no",
+      "compared_with": ["corpus:workshop-notes.md#I keep a chain checker on the hook", "corpus:club-letter.md#I rode it round the block twice"],
+      "why": "The first sentence joins its reason the way the author does, but the paragraph closes on a general estimate where both passages close on what the author saw."
     }
   ],
   "overall": {
@@ -156,7 +166,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
     "confidence": "medium",
     "reasons": [
       "The corpus speaks from the workbench in the first person and the draft never does.",
-      "The draft joins facts with semicolons and the corpus joins them with and or so."
+      "The draft has a part act on its own, which flag f0001 rejects."
     ],
     "corpus_gap": "Passages that explain a procedure to someone else, since every corpus file tells what the author did."
   }

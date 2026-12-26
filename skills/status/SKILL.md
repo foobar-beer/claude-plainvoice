@@ -18,6 +18,7 @@ pv piece list
 When the author asks where one piece stands, also run `pv gate --draft <draft>` for its draft and show that output verbatim in its own fenced block. When it shows a FAIL, add one line per FAIL saying only what answers it. These lines are the one addition this skill makes to what pv prints.
 
 - "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive, with `pv waive voice:overall --quote "<the author's words>"`.
-- The same condition on `no`, and "cold reader would act" with its `COLD-NOACT` finding, are answered only by rewriting the draft through `/plainvoice:rewrite <slug>`.
+- The same condition on `no` is answered only by rewriting the draft through `/plainvoice:rewrite <slug>`. So is "cold reader would act" with its `COLD-NOACT` finding.
 - "every must fact carried by the draft" is answered by writing the missing fact in, or by the author marking it `may` in the brief.
+- "connective share within dials" or "connective run within dials" means too many units carry no fact, or too many in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 - Every other FAIL is answered by what its detail names.

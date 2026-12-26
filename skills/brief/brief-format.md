@@ -68,7 +68,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
   - For a verified `doc` fact, `ref` is a path relative to the project or an absolute path. pv confirms that `quote` appears in the file. The match ignores differences of whitespace, so a quote may span a line break in the file. Copy the words exactly otherwise.
   - `verified` false is allowed. pv warns about it and any sentence that uses the fact blocks the gate.
 - `assets` may be empty. Ids look like `A1`. Each has a `kind` from the list above and `purpose`, `shows`, `near` and `capture` as strings that are not empty. A `screenshot` always names its image file in `path`. Any other kind with an empty `path` lives in the draft as a block. A `path` is relative to the project and stays inside it.
-- `outline` ids look like `S1`. Each section has a `heading` and a `purpose`. Its `facts` and `assets` name only ids the brief defines. pv warns about a fact or asset no section uses and about an asset whose `near` is no outline id or heading.
+- `outline` ids look like `S1`. Each section has a `heading` and a `purpose`. Its `facts` and `assets` name only ids the brief defines. `facts` takes fact ids alone, since pv rejects a stance id there ("outline S1 names fact O1, which the brief does not define") and ignores any other key on a section, so a section cannot yet name the stance item it carries. Name the stance id in the section's `purpose` instead, as in "Open on the author's habit and O1". <!-- shape pending: stance ids in outline sections --> pv warns about a fact or asset no section uses and about an asset whose `near` is no outline id or heading.
 - `avoid` is a list of strings, which may be empty.
 - `approval` stays `null` in a brief you write, because only `pv brief approve` writes it and an approval written by hand does not count.
 - An approval quote, like a waiver quote, holds at least three different words of the author's own.
@@ -90,6 +90,6 @@ Two warnings speak to the substance of the brief rather than its form. A first-p
 
 ```json
 {"id": "A1", "kind": "table", "purpose": "The reader compares the cost of replacing one part against both.",
- "shows": "Chain only, cassette only and both, with part prices and labor time.", "near": "S3",
+ "shows": "Chain only, cassette only and both, with part prices and labor time.", "near": "S2",
  "capture": "Prices from the author's last order, labor time from the author.", "path": "", "status": "planned"}
 ```
