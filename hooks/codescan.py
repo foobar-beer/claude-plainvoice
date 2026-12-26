@@ -520,11 +520,10 @@ def _fs_use(code, body):
                        body[m.end():m.end() + 300])
         if lit and lit.group(2) in _FS_NAMES:
             uses.append(("require('%s')" % lit.group(2), lit.group(3), lit.group(4)))
-    for who, attr, then in uses:
+    for who, attr, _ in uses:
         if attr not in FS_READ:
             return "%s.%s" % (who, attr)
-        if attr == "promises" and then and then not in FS_READ:
-            return "%s.promises.%s" % (who, then)
+    # A writer on fs.promises (fs.promises.writeFile) is caught by name in node_writes (_NODE_WRITE_NAME).
     return None
 
 

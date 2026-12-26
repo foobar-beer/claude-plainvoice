@@ -31,9 +31,20 @@ One check resolves at most WORK_BUDGET paths and glob matches. Past that it
 refuses the command, so a script of thousands of glob words stays fast.
 
 author_decisions finds the pv waive and pv brief approve calls a command
-would actually run. It looks only at command position, so a word that only
+would actually run, so the floor guard can put them to the author. It looks
+at command position, at pv behind a program it does not read as a wrapper
+(setsid, flock, ssh) and at code an interpreter runs, so a word that only
 mentions them (a grep pattern, an echo argument, a commit message, a heredoc
-going to a file) is not a call.
+going to a file) is not a call. The values come from pv's own parser.
+
+What this reading does not promise. The parser follows bash and the zsh
+forms the Bash tool meets here (>!, >>!, &>!, $~f, $=f), but no reading of
+shell text sees every write: names built at run time, scripts written
+first and run later, encodings and whole-tree commands all get through.
+That is why it is not the bound. A change it lets through is reported by
+the record watch (recordwatch) after the call. A decision it misses is
+refused by pv itself, which has no ticket from the guard for it
+(plainvoice.consent).
 """
 
 import glob
@@ -73,6 +84,7 @@ WRITER_VERBS = {"rm": "deletes files", "rmdir": "deletes directories", "unlink":
                 "vim": "edits files", "nvim": "edits files", "nano": "edits files", "emacs": "edits files",
                 "perl": "runs a program", "ruby": "runs a program", "php": "runs a program", "deno": "runs a program",
                 "bun": "runs a program", "npx": "runs a program", "npm": "runs a program", "make": "runs a program",
+                "zip": "packs files and can move them into the archive (-m)",
                 "gzip": "replaces files", "gunzip": "replaces files", "bzip2": "replaces files", "xz": "replaces files",
                 "zstd": "writes files", "curl": "fetches a URL and can save it to a file",
                 "wget": "downloads files", "shuf": "writes files",
@@ -128,6 +140,8 @@ EXHAUSTED = ("plainvoice refused this command. It names more paths and globs tha
 NAMES = " It names %s, which is %s."
 TAIL = (" Only pv writes the audit record (pv audit ingest, pv waive and pv external run), so it shows what the "
         "instruments and the author did. The draft and brief.json are changed with the Write and Edit tools.")
+TAIL_TREE = (" pv keeps its own files in the .plainvoice tree and only pv writes them. Put files of your own "
+             "outside .plainvoice.")
 SCRIPT = "a script that names a plainvoice piece"
 NOT_TRUSTED = "`%s` is not a command pv trusts in " + SCRIPT
 READ_HINT = " If it only reads, read the piece with cat, jq, grep, sed -n or pv."
@@ -138,6 +152,9 @@ LEXICAL = "text the guard cannot tell from a path"
 # What to do when the refused command does not name the tree itself.
 APART = " Run `%s` in its own Bash call, apart from the commands that read `.plainvoice`."
 APART_IN_TREE = " Run `%s` in its own Bash call, after a cd out of `.plainvoice`."
+GIT_HINT = (" To read an older version of the record, use git show <commit>:<path> or git log -p. A git command "
+            "that changes a piece's files is the author's to run. One that changes the whole tree, such as a branch "
+            "switch, still runs and the record watch reports what it changed.")
 CANNOT_SEE = "the guard cannot see where `%s` points; write the path out or run the read on its own"
 
 # A .plainvoice path component, also right after an attached short option such as -C.plainvoice.
@@ -168,6 +185,11 @@ def protected_where(real):
         if rest[0] == "pieces" and len(rest) >= 2 and rest[1]:
             return "inside piece %s" % rest[1]
     return None
+
+
+def _names_a_piece(where):
+    """True when a mention's place is a piece, the pieces directory or the whole tree (protected_where)."""
+    return where.startswith(("inside piece ", "the directory of every piece", "the .plainvoice directory"))
 
 
 def under_plainvoice(real):
@@ -531,6 +553,11 @@ class Refusal(Exception):
             return text
         named = NAMES % (self.mention.text, self.mention.where) if self.mention is not None else ""
         if self.write:
+            if self.mention is not None and not _names_a_piece(self.mention.where):
+                # A path such as .plainvoice/work is pv's own, not a piece's audit record.
+                text = REFUSED % (self.what[:1].upper() + self.what[1:]).replace("a plainvoice piece",
+                                                                                "the .plainvoice tree")
+                return text + named + TAIL_TREE
             return text + named + (TAIL if self.mention is not None else "")
         if self.mention is not None:
             return text + named + (self.hint or READ_INSTEAD)
@@ -553,7 +580,10 @@ COMMAND_TEXT_MAX = 120
 
 
 def command_text(simple):
-    """A simple command written back as shell text, for the reason. Long commands are cut."""
+    """The pipeline a simple command is part of, as written, for the reason. Long commands are cut."""
+    written = simple.text()
+    if written:
+        return written if len(written) <= COMMAND_TEXT_MAX else written[:COMMAND_TEXT_MAX - 3] + "..."
     out = []
     for w in simple.words:
         t = w.text
@@ -661,8 +691,15 @@ def _defines(simple):
 def _run(script, st, depth, fn):
     """Calls fn(simple, st, depth) for every simple command, nested scripts first, following cd."""
     for simple in script:
-        for sub in nested(simple, depth):
-            _run(sub, st.child(), depth + 1, fn)
+        subs = nested(simple, depth)
+        if subs:
+            # A script the command runs (bash -c, eval, a substitution) is read in every directory it may
+            # run in, here and wherever env -C or sudo -D in front of the command sends it.
+            child_bases = _nested_bases(simple, st)
+            for sub in subs:
+                child = st.child()
+                child.bases = child_bases
+                _run(sub, child, depth + 1, fn)
         fn(simple, st, depth)
         defined = _defines(simple)
         if defined:
@@ -676,6 +713,15 @@ def _run(script, st, depth, fn):
 
 
 MAX_BASES = 16
+
+
+def _nested_bases(simple, st):
+    words = simple.words
+    _, _, via = command_at(words)
+    if not via:
+        return st.bases
+    found = set(st.bases) | set(_wrapper_bases(words, via, st))
+    return tuple(found) if len(found) <= MAX_BASES else (None,)
 
 
 def _navigate(st, name, args):
@@ -694,13 +740,33 @@ def _navigate(st, name, args):
             else:
                 for t in texts:
                     for b in st.bases:
-                        found.add(resolve(t, b))
+                        found.update(_cd_targets(t, b))
     st.bases = tuple(found) if len(found) <= MAX_BASES else (None,)
+
+
+def _cd_targets(text, base):
+    """The directories cd text may enter from base. A glob gives every directory it matches.
+
+    A glob that matches nothing makes cd fail, so the shell stays where it
+    was, which the caller keeps anyway.
+    """
+    if not any(c in text for c in "*?["):
+        return {resolve(text, base)}
+    names = readers.glob_names(text, [base], _iglob) if base is not None else None
+    if names is None:
+        return {None}
+    out = set()
+    for n in names:
+        r = resolve(n, base)
+        if r is None or os.path.isdir(r):
+            out.add(r)
+    return out
 
 
 # Variables --------------------------------------------------------------------
 
-_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+# zsh writes a flag between $ and the name ($~f globs the value, $=f splits it).
+_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|[~=^]*([A-Za-z_]\w*))")
 _EXACT_REF = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))$")
 UNKNOWN = None
 
@@ -753,13 +819,21 @@ def _collect_values(script):
     return vals
 
 
+_PWD_SUB = re.compile(r"\$\(\s*pwd(?:\s+-[LP])?\s*\)|`\s*pwd(?:\s+-[LP])?\s*`")
+
+
 def _values(word, st, cap=16):
-    """Every text a word may expand to, or None when the guard cannot know them."""
+    """Every text a word may expand to, or None when the guard cannot know them.
+
+    $(pwd) and `pwd` count as $PWD, the only substitutions the guard knows.
+    """
     if not word.dynamic:
         return [word.text]
-    if word.subs or "`" in word.text:
-        return None
     t = word.text
+    if word.subs or "`" in t:
+        t, n = _PWD_SUB.subn("$PWD", t)
+        if n != len(word.subs or ()) or "`" in t or "$(" in t:
+            return None
     refs = list(_VAR_REF.finditer(t))
     rest = _VAR_REF.sub("", t)
     if not refs or "$" in rest:
@@ -768,6 +842,8 @@ def _values(word, st, cap=16):
     for m in refs:
         name = m.group(1) or m.group(2)
         v = st.values.get(name)
+        if v is None and name == "PWD" and name not in st.values and None not in st.bases:
+            v = set(st.bases)  # the directory each command of the script may run in
         if v is None:
             return None
         choices.append(sorted(v))
@@ -820,6 +896,7 @@ def _names_tree(script, st):
     listings = {}
 
     plain = _plain_top(script)
+    roots = []
 
     def look(simple, st, depth):
         if found:
@@ -834,6 +911,12 @@ def _names_tree(script, st):
             if k not in skip and (_word_names_tree(w, st) or _text_reaches_tree(w.text, st, budget, listings)):
                 found.append(w.text)
                 return
+        if name in TREE_REMOVERS:
+            for w in _removed_paths(name, words, i):
+                real = _holds_a_root(w, st, roots)
+                if real:
+                    raise refuse(ROOT_REMOVED % (_label(name, words, i), w.text, real, TREE_REMOVERS[name]),
+                                 tail=False)
         for op, w in simple.redirects:
             if w is not None and op not in ("<<", "<<-") and _word_names_tree(w, st):
                 found.append(w.text)
@@ -845,6 +928,55 @@ def _names_tree(script, st):
 
     _run(script, st, 0, look)
     return bool(found)
+
+
+# Commands that remove or move the directory they are given. Run on the directory that holds the
+# tree, or one above it, they take the record with them and leave no project for the record watch to
+# look at, so the guard reads them as naming the tree (see _check_scoped).
+TREE_REMOVERS = {"rm": "remove", "rmdir": "remove", "mv": "move", "find": "delete"}
+ROOT_REMOVED = ("`%s` gets `%s`, which is %s, the directory that holds the .plainvoice tree or one above it. It "
+                "would %s the record of every piece with it, leaving no project for the record watch to report "
+                "on. The author can do that in a terminal of their own")
+
+
+def _removed_paths(name, words, i):
+    """The words of a command at i that name a directory it may remove or move.
+
+    A path whose last part is . or .. is left out: rm, rmdir and mv refuse
+    it and find does not delete its own starting point when it is "." (find
+    . -name '*.o' -delete stays a plain command). find counts only with
+    -delete, the one action of it that removes.
+    """
+    rest = words[i + 1:]
+    if name == "find" and not any(w.text == "-delete" for w in rest):
+        return []
+    out = []
+    for w in rest:
+        t = w.text
+        if name == "find" and t.startswith(("-", "(", "!")) and not w.quoted:
+            break  # the expression starts here
+        if (t.startswith("-") and not w.quoted) or not t or os.path.basename(t.rstrip("/")) in (".", ".."):
+            continue
+        out.append(w)
+    return out
+
+
+def _holds_a_root(w, st, roots):
+    """The resolved path when the word leads to a directory that holds a .plainvoice tree the guard knows of."""
+    vals = _values(w, st)
+    if not vals:
+        return None
+    if not roots:
+        roots.append(_tree_roots(st.bases))
+    for v in vals:
+        for b in st.bases:
+            real = resolve(v, b) if b else None
+            if real is None:
+                continue
+            top = real.rstrip(os.sep) + os.sep
+            if any(r.startswith(top) for r in roots[0]):
+                return real
+    return None
 
 
 TOKEN_BUDGET = 2000
@@ -974,12 +1106,24 @@ def _not_trusted(name, words, i, simple, st):
     lexical = m is not None and m.where == LEXICAL
     if verb:
         hint = SED_INSTEAD if lexical and name in ("perl", "ruby") else READ_HINT
-        packs = m is not None and _tar_only_reads_tree(name, words, i, st)
+        packs = m is not None and (_tar_only_reads_tree(name, words, i, st) or _zip_only_reads(name, words, i))
         if packs:
             hint = " Copy the piece out of the tree with cp -r in one Bash call and pack the copy in another."
         write = m is not None and not lexical and not packs
         return refuse((NOT_TRUSTED % label) + ". It " + verb, m, write=write, hint=hint)
     return refuse(NOT_TRUSTED % label, m, hint=READ_HINT)
+
+
+def _zip_only_reads(name, words, i):
+    """True when zip only packs what it names (no -m, which moves the files into the archive)."""
+    if name != "zip":
+        return False
+    for w in words[i + 1:]:
+        t = w.text
+        if w.dynamic or t in ("--move", "--mo", "--mov") or (t.startswith("-") and not t.startswith("--")
+                                                           and "m" in t[1:]):
+            return False
+    return True
 
 
 def _tar_only_reads_tree(name, words, i, st):
@@ -1092,6 +1236,8 @@ def _check_simple(simple, st, depth):
             if why.startswith("`git -c"):
                 raise refuse(why + (". Drop the setting or use --no-pager" if "pager" in why else
                                     ". Drop the setting"), tail=False)
+            if "pv trusts in a script" in str(why):
+                raise refuse(str(why), _first_mention(simple, st), hint=GIT_HINT)
             raise _reader_refusal(why, simple, st)
         return
     if re.fullmatch(r"python[0-9.]*", name):
@@ -1271,6 +1417,15 @@ def _check_assignments(simple, words, i, name, via, st, pv):
                 continue
             raise refuse("it sets %s, which can make a command run another program. Drop the setting" % var,
                          tail=False)
+        elif var in ("PLAINVOICE_HOME", "PLAINVOICE_CACHE"):
+            # pv keeps the voice store and its caches there, so neither may lead into a piece.
+            for v in vals if vals is not None else [None]:
+                for b in st.bases:
+                    real = resolve(v, b) if (v and b) else None
+                    where = protected_where(real) if real else "a path the guard cannot resolve"
+                    if where:
+                        raise refuse("it sets %s to `%s`, which is %s. pv writes there, so give it a path "
+                                     "outside the piece" % (var, v if v is not None else w.text, where), tail=False)
         elif var in PATH_VARS:
             if vals is None or any(_TREE.search(v) for v in vals) or any(
                     _reaches_tree(v, b) for v in vals for b in st.bases if b is not None and v):
@@ -1472,18 +1627,28 @@ def _check_shell(name, simple, words, i, st):
 
 
 def _makes_links(script):
-    """True when some command of the script can make a link (ln, tar, unzip, rsync, git, cp -s or cp -l)."""
+    """True when some command of the script can make a link (ln, tar, unzip, rsync, git or cp with -a, -d, -l, -P, -r, -R or -s)."""
     for simple, _ in walk(script):
         i, name, _ = command_at(simple.words)
         if name in LINK_MAKERS:
             return True
         if name == "cp":
             for w in simple.words[i + 1:]:
-                t = w.text
-                if t in ("--link", "--symbolic-link") or (t.startswith("-") and not t.startswith("--")
-                                                         and ("s" in t[1:] or "l" in t[1:])):
+                if w.dynamic or _cp_keeps_links(w.text):
                     return True
     return False
+
+
+# cp options that make a link or copy one as a link. -s and -l make one. -a, -d, -P, -R and -r copy a symlink as
+# a symlink (GNU cp does so for -r and -R unless -L or -H is given).
+CP_LINK_SHORT = set("sldaPRr")
+CP_LINK_LONG = ("--link", "--symbolic-link", "--archive", "--no-dereference", "--recursive", "--preserve")
+
+
+def _cp_keeps_links(t):
+    if t.startswith("--"):
+        return any(t == o or t.startswith(o + "=") or (len(t) > 4 and o.startswith(t)) for o in CP_LINK_LONG)
+    return t.startswith("-") and len(t) > 1 and bool(CP_LINK_SHORT & set(t[1:]))
 
 
 def _tree_roots(bases):
@@ -1549,7 +1714,7 @@ def _check_scoped(name, simple, words, i, st, bases):
     dest_dir = None
     if name == "mv":
         dest_dir = words[target].text if target is not None else (paths[-1].text if len(paths) >= 2 else None)
-    _check_scoped_paths(_label(name, words, i), paths, bases, recursive, dest_dir, SCOPED_VERBS[name])
+    _check_scoped_paths(_label(name, words, i), paths, bases, recursive, dest_dir, SCOPED_VERBS[name], st)
 
 
 SCOPED_VERBS = {"rm": "deletes", "rmdir": "removes", "mv": "moves", "touch": "changes the times of",
@@ -1582,13 +1747,13 @@ def _check_sed_inplace(simple, words, i, st, bases):
     if not operands:
         return False
     _scoped_preamble("sed -i", st, bases)
-    _check_scoped_paths("sed -i", [words[k] for k in operands], bases, False, None, SCOPED_VERBS["sed -i"])
+    _check_scoped_paths("sed -i", [words[k] for k in operands], bases, False, None, SCOPED_VERBS["sed -i"], st)
     return True
 
 
 def _scoped_preamble(name, st, bases):
     if st.links:
-        raise refuse("`%s` runs in a script that can also make links (ln, tar, unzip, rsync, git, cp -s or cp -l), "
+        raise refuse("`%s` runs in a script that can also make links (ln, tar, unzip, rsync, git or cp with -a, -d, -l, -P, -r, -R or -s), "
                      "so a path outside the tree may lead into it" % name)
     if any(b is None for b in bases):
         raise refuse("`%s` runs after a cd the guard cannot follow, so it cannot tell where its paths point" % name)
@@ -1598,21 +1763,35 @@ def _scoped_preamble(name, st, bases):
                      mention=Mention(inside, protected_where(inside) or "inside the .plainvoice tree", inside))
 
 
-def _check_scoped_paths(name, paths, bases, recursive, dest_dir, verb="changes"):
+def _only_pwd(text, st):
+    """True when every variable in text is $PWD and the script does not assign PWD itself."""
+    refs = [m.group(1) or m.group(2) for m in _VAR_REF.finditer(text)]
+    return bool(refs) and all(r == "PWD" for r in refs) and "PWD" not in st.values
+
+
+def _check_scoped_paths(name, paths, bases, recursive, dest_dir, verb="changes", st=None):
     """Refuses unless every path is written out and leads outside the tree, holding none of it.
 
     name labels the call in the reason (rm -rf) and verb says what it does
-    to a path (deletes).
+    to a path (deletes). A word whose only expansion is $PWD ("$PWD"/build)
+    counts as written out, once for each directory the command may run in.
     """
     if not paths:
         return
     roots = _tree_roots(bases)
+    texts_of = []
     for w in paths:
         t = w.text
-        if w.dynamic or w.subs or any(c in t for c in "*?[{") or (t.startswith("~") and resolve(t, None) is None):
+        vals = [t]
+        if w.dynamic and st is not None and _only_pwd(_PWD_SUB.sub("$PWD", t), st):
+            vals = _values(w, st)
+        elif w.dynamic or w.subs:
+            vals = None
+        if not vals or any(any(c in v for c in "*?[{") or (v.startswith("~") and resolve(v, None) is None)
+                               for v in vals):
             raise refuse(SCOPED_LITERAL % (name, t))
-    for w in paths:
-        t = w.text
+        texts_of.extend((v, t) for v in vals)
+    for t, written in texts_of:
         for b in bases:
             texts = [t]
             if name == "mv" and dest_dir is not None and t != dest_dir:
@@ -1632,6 +1811,8 @@ def _check_scoped_paths(name, paths, bases, recursive, dest_dir, verb="changes")
                         raise refuse(what,
                                      Mention(x, protected_where(p) or "inside the .plainvoice tree", p), write=True)
                     if any(r == p or r.startswith(p.rstrip(os.sep) + os.sep) for r in roots):
+                        if name.split()[0] in TREE_REMOVERS:
+                            raise refuse(ROOT_REMOVED % (name, written, p, TREE_REMOVERS[name.split()[0]]), tail=False)
                         raise refuse("`%s` %s a directory that holds the plainvoice tree" % (name, verb),
                                      Mention(x, "a directory that holds the .plainvoice tree", p), write=True)
                     if recursive and os.path.isdir(p) and not os.path.islink(full) and _holds_tree(p):
@@ -1769,43 +1950,135 @@ def _program_text(name, words, i, st):
     return set(progs)
 
 
-# The pv arguments that name a path pv writes to. pv writes everything else it writes inside the
-# piece it is told about, which is its job. A path given here must not lead into a piece.
-#   subcommand          flag      what pv writes there
-#   eval reader-doc     --out     the blind test document
-#   eval reader-doc     --key     the key of the test document
-#   (every subcommand)  --voice   the voice store: corpus, rules, teach items, dials, metrics.json and
-#                                 the habit cache that any command that reads the voice may refresh
+# The pv arguments that name a path pv writes to or keeps. pv writes everything else it writes inside
+# the piece it is told about, which is its job. A path given here must not lead into a piece. The
+# draft path pv piece new records must not lead into the .plainvoice tree at all.
+#   subcommand          flag      what pv does with it                 function       may not lead into
+#   eval reader-doc     --out     writes the blind test document       cmd_reader_doc a piece
+#   eval reader-doc     --key     writes the key of the test document  cmd_reader_doc a piece
+#   (every subcommand)  --voice   writes the voice store: corpus, rules, teach items, dials, metrics.json
+#                                 and the habit cache that any command that reads the voice may refresh
+#   piece new           --draft   records it as the new piece's draft  cmd_piece_new  the tree
 PV_PATH_WRITES = (
-    (("eval", "reader-doc"), "--out", "the blind test document"),
-    (("eval", "reader-doc"), "--key", "the key of the test document"),
-    ((), "--voice", "the voice store and its caches"),
+    (("eval", "reader-doc"), "--out", "writes the blind test document there", "cmd_reader_doc", "piece"),
+    (("eval", "reader-doc"), "--key", "writes the key of the test document there", "cmd_reader_doc", "piece"),
+    ((), "--voice", "writes the voice store and its caches there", None, "piece"),
+    (("piece", "new"), "--draft", "records that path as the draft of the new piece", "cmd_piece_new", "tree"),
 )
+
+PV_PATH_FIX = {
+    "piece": "Give it a path outside the piece",
+    "tree": "A draft lives outside the .plainvoice tree. Give it the path of the draft file",
+}
 
 
 def _check_pv(args, st, bases):
-    """Refuses a pv call that would write a path given on its command line into a piece."""
-    pos = [args[k].text for k in _positional_indexes(args, 0, PV_VALUE_OPTS)]
-    for sub, flag, what in PV_PATH_WRITES:
-        if tuple(pos[:len(sub)]) != sub:
-            continue
-        for k, w in enumerate(args):
-            if w.text == flag and k + 1 < len(args):
-                value = args[k + 1]
-                text = value.text
-            elif w.text.startswith(flag + "="):
-                value, text = w, w.text[len(flag) + 1:]
-            else:
+    """Refuses a pv call that would write a path given on its command line into a piece.
+
+    argparse takes the last of a repeated option and expands a unique
+    prefix (--voi for --voice). So every word that may be read as one of
+    the flags is a candidate. A candidate that leads where the row forbids
+    is then read with pv's own parser (build_parser). The call is refused
+    when pv would act on it in the row's subcommand. A call pv's parser
+    rejects writes nothing.
+    """
+    rows = {flag: (sub, what, func, scope) for sub, flag, what, func, scope in PV_PATH_WRITES}
+    found = []
+    k, n = 0, len(args)
+    while k < n:
+        w = args[k]
+        if w.text == "--" and not w.quoted:
+            break
+        for flag in rows:
+            hit, attached = _pv_flag(w.text, flag)
+            if not hit:
                 continue
-            if value.dynamic or value.subs:
-                raise refuse("`pv %s %s` writes %s to `%s`, a path the guard cannot see. Write the path out"
-                             % (" ".join(sub) or "...", flag, what, value.text), tail=False)
-            for b in bases:
-                real = resolve(text, b) if b else None
-                where = protected_where(real) if real else "a path the guard cannot resolve"
-                if where:
-                    raise refuse("`pv %s` writes %s to `%s`, which is %s. Give it a path outside the piece"
-                                 % (" ".join(sub + (flag,)), what, text, where), tail=False)
+            if attached is not None:
+                found.append((flag, w, attached))
+            elif k + 1 < n:
+                found.append((flag, args[k + 1], args[k + 1].text))
+        k += 1
+    for flag, value, text in found:
+        sub, what, func, scope = rows[flag]
+        label = "pv %s" % " ".join(sub + (flag,))
+        if value.dynamic or value.subs:
+            if func is None or _pv_subcommand(args) in (func, "unknown"):
+                raise refuse("`%s` gets `%s`, a path the guard cannot see. pv %s. Write the path out"
+                             % (label, value.text, what), tail=False)
+            continue
+        for b in bases:
+            real = resolve(text, b) if b else None
+            if real is None:
+                where = "a path the guard cannot resolve"
+            elif scope == "tree":
+                where = "inside the .plainvoice tree" if under_plainvoice(real) else None
+            else:
+                where = protected_where(real)
+            if where and _pv_acts_on(args, flag, text, func):
+                raise refuse("`%s` gets `%s`, which is %s. pv %s. %s" % (label, text, where, what, PV_PATH_FIX[scope]),
+                             tail=False)
+
+
+def _pv_parse(texts):
+    """pv's own parse of texts: the namespace, "exit" when pv stops on its arguments or None when it cannot be asked."""
+    try:
+        from plainvoice.cli import build_parser
+    except Exception:  # noqa: BLE001 (no library to ask)
+        return None
+    import contextlib
+    import io
+    sink = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+            return build_parser().parse_args(texts)
+    except SystemExit:
+        return "exit"
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _func_name(ns):
+    return getattr(getattr(ns, "func", None), "__name__", None)
+
+
+def _pv_subcommand(args):
+    """The function pv runs for args, with every word the guard cannot see read as a plain value.
+
+    "exit" when pv stops on its arguments, "unknown" when the parse cannot tell.
+    """
+    ns = _pv_parse(["x" if (w.dynamic or w.subs) else w.text for w in args])
+    if ns is None:
+        return "unknown"
+    if ns == "exit":
+        return "exit"
+    return _func_name(ns) or "unknown"
+
+
+def _pv_flag(t, flag):
+    """(True, the value written after = or None) when argparse may read the word t as flag."""
+    if not t.startswith("--") or len(t) < 3:
+        return False, None
+    name, eq, val = t.partition("=")
+    if len(name) >= 3 and flag.startswith(name):
+        return True, (val if eq else None)
+    return False, None
+
+
+def _pv_acts_on(args, flag, text, func=None):
+    """True when pv's own parser reads text as the value of flag, in function func when it is given.
+
+    True too when it cannot be asked.
+    """
+    if any(w.dynamic or w.subs for w in args):
+        return func is None or _pv_subcommand(args) in (func, "unknown")
+    ns = _pv_parse([w.text for w in args])
+    if ns is None:
+        return True
+    if ns == "exit":
+        return False  # pv stops on its own arguments and writes nothing
+    if func is not None and _func_name(ns) != func:
+        return False
+    return getattr(ns, flag[2:], None) == text
 
 
 def _is_pv(words, i):
@@ -1833,6 +2106,9 @@ def _pv_args(words, i):
     return None
 
 
+_CODE_RUNNER = re.compile(r"python[0-9.]*|node|perl|ruby|bash|sh|zsh|dash")
+
+
 def _python_c_decision(words, i):
     """A python -c body that imports plainvoice and names waive or approve, else None."""
     if i >= len(words) or not re.fullmatch(r"python[0-9.]*", os.path.basename(words[i].text)):
@@ -1840,7 +2116,7 @@ def _python_c_decision(words, i):
     for k in range(i + 1, len(words) - 1):
         if words[k].text == "-c":
             body = words[k + 1].text
-            if "plainvoice" in body and ("waive" in body or "approve" in body):
+            if _PV_CODE.search(body) and _DECISION_WORD.search(body):
                 return body
             return None
     return None
@@ -1859,63 +2135,146 @@ def _positional_indexes(words, start, value_opts=()):
     return out
 
 
-def _opt(words, name):
-    for k, w in enumerate(words):
-        if w.text == name and k + 1 < len(words):
-            return words[k + 1]
-        if w.text.startswith(name + "="):
-            fake = shellparse.Word()
-            fake.text = w.text[len(name) + 1:]
-            fake.dynamic = w.dynamic
-            return fake
-    return None
-
-
 class Decision:
-    __slots__ = ("kind", "target", "draft", "quote", "note")
+    """A pv waive or pv brief approve a command would run.
 
-    def __init__(self, kind, target=None, draft=None, quote=None, note=None):
-        self.kind, self.target, self.draft, self.quote, self.note = kind, target, draft, quote, note
+    kind is waive, approve or raw. argv holds the words after pv when every
+    one is written out, so the caller can read them with pv's own parser.
+    raw is a call the guard cannot read word for word (a variable, a
+    substitution, plainvoice code in python3 -c). note says what it is.
+    """
+
+    __slots__ = ("kind", "argv", "note", "replaced")
+
+    def __init__(self, kind, argv=None, note=None):
+        self.kind, self.argv, self.note = kind, argv, note
+        self.replaced = False  # run under exec, which puts pv in place of the shell that runs the command
 
 
-def _decision_of(simple):
+_DECISION_WORD = re.compile(r"(?i)waive|approve")
+
+
+def _maybe_decision(texts):
+    """True when the positional words of a pv call could name waive or brief approve, prefixes included."""
+    if not texts:
+        return False
+    first = texts[0]
+    if first and "waive".startswith(first) and len(first) >= 2:
+        return True
+    return first == "brief" and len(texts) > 1 and "approve".startswith(texts[1]) and len(texts[1]) >= 2
+
+
+_PV_CODE = re.compile(r"(?<![\w.-])(?:pv|plainvoice)(?![\w-])")
+
+
+def _decision_of(simple, mentions):
+    d = _read_decision(simple, mentions)
+    if d is not None:
+        d.replaced = any(v[0] == "exec" for v in command_at(simple.words)[2])
+    return d
+
+
+def _read_decision(simple, mentions):
     words = simple.words
-    i, name, _ = command_at(words)
+    i, name, via = command_at(words)
     if name is None:
         return None
     body = _python_c_decision(words, i)
     if body is not None:
-        return Decision("python", note=" ".join(body.split())[:200])
+        return Decision("raw", note="pv or plainvoice code run by python3 -c")
+    if mentions and _CODE_RUNNER.fullmatch(os.path.basename(name)) and any(
+            _PV_CODE.search(t) and _DECISION_WORD.search(t) for t, _ in simple.heredocs):
+        return Decision("raw", note="a %s script read from a heredoc that runs pv" % os.path.basename(name))
     args = _pv_args(words, i)
+    if args is None and i < len(words) and words[i].dynamic and words[i].text.endswith("/pv") and not words[i].subs:
+        args = words[i + 1:]  # "$PLUG"/bin/pv: where pv lives is a variable, its words are written out
     if args is None:
+        if i < len(words) and words[i].dynamic and mentions:
+            return Decision("raw", note="a program named by `%s`, which the guard cannot see" % words[i].text)
+        if mentions:
+            # pv behind a program the guard does not read as a wrapper (setsid, flock, ssh host): its words
+            # are pv's own when they are written out.
+            k = next((k for k in range(i + 1, len(words)) if not words[k].dynamic and words[k].text
+                      and os.path.basename(words[k].text) == "pv"), None)
+            if k is not None:
+                rest = words[k + 1:]
+                if any(w.dynamic or w.subs for w in rest):
+                    return Decision("raw", note="pv run by `%s` with words the guard cannot see" % name)
+                texts = [rest[j].text for j in _positional_indexes(rest, 0, PV_VALUE_OPTS)]
+                if _maybe_decision(texts):
+                    return Decision("pv", argv=[w.text for w in rest])
         return None
-    for w in args:
-        if w.text == "--":
-            break
-        if w.text in ("-h", "--help") and not w.dynamic:
-            return None  # argparse prints the help and stops before it does anything
-    pos = [args[k] for k in _positional_indexes(args, 0, PV_VALUE_OPTS)]
-    texts = [w.text for w in pos]
-    quote = _opt(args, "--quote")
-    if texts[:1] == ["waive"]:
-        target = pos[1] if len(pos) > 1 else None
-        return Decision("waive", target, _opt(args, "--draft"), quote)
-    if texts[:2] == ["brief", "approve"]:
-        return Decision("approve", _opt(args, "--piece"), None, quote)
-    return None
+    if any(v[0] == "xargs" for v in via):
+        return Decision("raw", note="pv with words xargs reads from its input") if mentions else None
+    if any(w.dynamic or w.subs for w in args):
+        return Decision("raw", note="pv with words the guard cannot see") if mentions else None
+    texts = [args[k].text for k in _positional_indexes(args, 0, PV_VALUE_OPTS)]
+    if not _maybe_decision(texts):
+        return None
+    return Decision("pv", argv=[w.text for w in args])
 
 
 def author_decisions(cmd):
     """The pv waive and pv brief approve calls a command would run.
 
-    Returns (decisions, unreadable). unreadable is True when the command did
-    not parse and its text holds pv with waive or approve, so the caller can
-    still put it to the author.
+    Returns (decisions, unreadable). A decision of kind pv still has to be
+    read with pv's own parser (consent.parse_decision), which says whether
+    it is one and what it records. unreadable is True when the command did
+    not parse and its text holds pv with waive or approve, so the caller
+    can still put it to the author.
     """
+    flat = cmd.lower()
+    mentions = bool(_DECISION_WORD.search(flat))
     try:
         script = shellparse.parse(cmd)
-        found = [d for d in (_decision_of(s) for s, _ in walk(script)) if d is not None]
+        found = [d for d in (_decision_of(s, mentions) for s, _ in walk(script)) if d is not None]
     except ParseError:
-        flat = cmd.lower()
-        return [], ("pv" in flat and ("waive" in flat or "approve" in flat))
+        return [], ("pv" in flat and mentions)
     return found, False
+
+
+# A plain pv command ------------------------------------------------------------------
+
+# Readers a plain pv command may pipe its output through. None of them writes a file without a redirect.
+PLAIN_READERS = {"tail", "head", "grep", "jq", "cat", "wc", "sort", "uniq", "cut", "tr", "nl", "column"}
+
+
+def plain_pv(cmd):
+    """True when a command runs pv and nothing else that can write.
+
+    Every simple command is pv, a reader from PLAIN_READERS or cd, every
+    word is written out, nothing runs in a substitution or a nested shell
+    and output goes only to the terminal, a pipe or /dev/null. A change to
+    the tree that such a command makes is pv's own (see recordwatch).
+    """
+    if len(cmd) > MAX_LEN:
+        return False
+    try:
+        script = shellparse.parse(cmd)
+    except ParseError:
+        return False
+    seen = False
+    for simple in script:
+        words = simple.words
+        if not words or simple.funcdef or simple.subs or simple.sep in ("(", ")"):
+            return False
+        if any(w.dynamic or w.subs for w in words):
+            return False
+        head = words[0]
+        if head.quoted and head.text != os.path.basename(head.text):
+            return False
+        if _pv_args(words, 0) is not None and not is_assignment(head.text):
+            seen = True
+        elif head.text == "cd" and len(words) <= 2:
+            pass
+        elif head.text not in PLAIN_READERS:
+            return False
+        for op, w in simple.redirects:
+            if op in ("<", "<<", "<<-", "<<<"):
+                continue
+            if w is not None and op == ">&" and (w.text.isdigit() or w.text == "-"):
+                continue
+            if w is not None and op in (">", ">>", ">|", "&>", "&>>") and w.text == "/dev/null" and not w.dynamic:
+                continue
+            return False
+    return seen

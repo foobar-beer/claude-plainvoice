@@ -27,6 +27,7 @@ ROOT = helpers.ROOT
 HOOKS = ROOT / "hooks"
 sys.path.insert(0, str(HOOKS))
 import bashguard  # noqa: E402
+import floor_guard  # noqa: E402
 import codescan  # noqa: E402
 import readers  # noqa: E402
 import shellparse  # noqa: E402
@@ -95,40 +96,52 @@ ALPHABET = list(" \t\n'\"\\$`<>|;&(){}[]*?!#~=%^,.:/-+@_") + list("abcxyz019") +
      ".plainvoice", "cat ", "pv ", "waive "]
 
 FUZZ_CHILD = textwrap.dedent("""
-    import random, sys
+    import random, sys, time
     sys.path.insert(0, sys.argv[1])
     import shellparse
     alphabet = __import__("json").loads(sys.stdin.readline())
     seed, count = int(sys.argv[2]), int(sys.argv[3])
     rng = random.Random(seed)
     out = sys.stdout
+    worst = (0.0, -1)
     for i in range(count):
         s = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 60)))
         out.write("S %d\\n" % i)
         out.flush()
+        t = time.process_time()
         try:
             shellparse.parse(s)
         except shellparse.ParseError:
             pass
         except Exception as e:
             out.write("E %d %s %r\\n" % (i, type(e).__name__, s))
+        worst = max(worst, (time.process_time() - t, i))
+    out.write("W %.4f %d\\n" % worst)
     out.write("DONE\\n")
     out.flush()
 """)
 
 
+HANG_SECONDS = 20  # wall time with no progress that counts as a hang, far above any busy machine's delay
+
+
 def fuzz_in_child(hooks_dir, seed, count, limit=1.0, child=FUZZ_CHILD):
-    """(hung inputs, unexpected exceptions, inputs read). Each input gets limit seconds of no progress."""
+    """(hung inputs, unexpected exceptions, inputs read, (worst CPU seconds, its index)).
+
+    An input that makes no progress for HANG_SECONDS of wall time is a hang.
+    limit is the CPU time one input may take, which the caller asserts, since
+    CPU time does not grow with the load of the machine.
+    """
     p = subprocess.Popen([sys.executable, "-c", child, str(hooks_dir), str(seed), str(count)],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     p.stdin.write(json.dumps(ALPHABET) + "\n")
     p.stdin.close()
     hung, errors = [], []
     fd = p.stdout.fileno()
-    buf, last, done = "", None, 0
+    buf, last, done, worst = "", None, 0, (0.0, -1)
     try:
         while True:
-            ready, _, _ = select.select([fd], [], [], limit)
+            ready, _, _ = select.select([fd], [], [], HANG_SECONDS)
             if not ready:
                 hung.append(last)
                 break
@@ -142,6 +155,9 @@ def fuzz_in_child(hooks_dir, seed, count, limit=1.0, child=FUZZ_CHILD):
                     last = int(line[2:])
                 elif line.startswith("E "):
                     errors.append(line)
+                elif line.startswith("W "):
+                    cpu, idx = line[2:].split()
+                    worst = (float(cpu), int(idx))
             if "DONE" in lines:
                 done = count
                 break
@@ -149,7 +165,7 @@ def fuzz_in_child(hooks_dir, seed, count, limit=1.0, child=FUZZ_CHILD):
         p.kill()
         p.wait()
         p.stdout.close()
-    return hung, errors, done
+    return hung, errors, done, worst
 
 
 class TestReaderProgress(unittest.TestCase):
@@ -167,7 +183,8 @@ class TestReaderProgress(unittest.TestCase):
             shellparse.parse("echo $'\\")
 
     def test_twenty_thousand_random_inputs_never_hang(self):
-        hung, errors, done = fuzz_in_child(HOOKS, 4, 20000)
+        hung, errors, done, worst = fuzz_in_child(HOOKS, 4, 20000)
+        self.assertLess(worst[0], 1.0, "input %d took %.2f s of CPU" % (worst[1], worst[0]))
         self.assertEqual(hung, [], "the reader stopped making progress")
         self.assertEqual(errors, [])
         self.assertEqual(done, 20000)
@@ -175,7 +192,8 @@ class TestReaderProgress(unittest.TestCase):
     def test_every_hook_entry_check_survives_random_inputs(self):
         child = FUZZ_CHILD.replace("import shellparse", "import bashguard, shellparse").replace(
             "shellparse.parse(s)", "r = bashguard.check(s, '/tmp')\n        assert r is None or isinstance(r, str)")
-        hung, errors, done = fuzz_in_child(HOOKS, 5, 5000, limit=2.0, child=child)
+        hung, errors, done, worst = fuzz_in_child(HOOKS, 5, 5000, limit=2.0, child=child)
+        self.assertLess(worst[0], 2.0, "input %d took %.2f s of CPU" % (worst[1], worst[0]))
         self.assertEqual(hung, [])
         self.assertEqual(errors, [])
         self.assertEqual(done, 5000)
@@ -218,12 +236,14 @@ class TestDeadline(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_guard(self, hooks, tool_input, tool="Bash", mode="default", cwd=None):
+    def run_guard(self, hooks, tool_input, tool="Bash", mode="default", cwd=None, limit=None):
         payload = {"session_id": "s", "transcript_path": "/dev/null", "cwd": str(cwd or self.proj),
                    "permission_mode": mode, "hook_event_name": "PreToolUse", "tool_name": tool,
                    "tool_input": tool_input, "tool_use_id": "t"}
         env = dict(helpers.HERMETIC_ENV, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8",
                    PLAINVOICE_CACHE=str(self.tmp / "cache"))
+        if limit:
+            env["PLAINVOICE_HOOK_DEADLINE"] = str(limit)
         env.pop("PLAINVOICE_HOME", None)
         t = time.monotonic()
         r = subprocess.run([sys.executable, str(hooks / "floor_guard.py")], input=json.dumps(payload).encode(),
@@ -233,8 +253,15 @@ class TestDeadline(unittest.TestCase):
         out = r.stdout.decode()
         if not out:
             return None, "", dt
-        h = json.loads(out)["hookSpecificOutput"]
+        obj = json.loads(out)
+        h = obj["hookSpecificOutput"]
+        if "permissionDecision" not in h:
+            # Allowed with a note, which goes to the model and to the author alike.
+            self.assertEqual(obj["systemMessage"], h["additionalContext"])
+            return None, h["additionalContext"], dt
         return h["permissionDecision"], h["permissionDecisionReason"], dt
+
+    LIMIT = 3  # seconds, the PLAINVOICE_HOOK_DEADLINE a hanging check runs with (it shortens the CPU limit too)
 
     def cases(self, hooks, why):
         jobs = [("deny", {"command": "cat %s/log.jsonl" % P}, "default", None),
@@ -245,15 +272,20 @@ class TestDeadline(unittest.TestCase):
                 ("deny", {"command": "pv waive voice:v001 --quote 'yes I mean it'"}, "bypassPermissions", None)]
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(len(jobs)) as ex:
-            got_all = list(ex.map(lambda j: self.run_guard(hooks, j[1], mode=j[2], cwd=j[3]), jobs))
+            limit = self.LIMIT if why == "timeout" else None
+            got_all = list(ex.map(lambda j: self.run_guard(hooks, j[1], mode=j[2], cwd=j[3], limit=limit), jobs))
         for (expect, tin, mode, cwd), (got, reason, dt) in zip(jobs, got_all):
             with self.subTest(why=why, cmd=tin["command"], mode=mode):
                 self.assertEqual(got, expect, reason)
-                self.assertLess(dt, 6.0)
-                if expect and why == "timeout":
-                    self.assertIn("could not read this command in 5 seconds", reason)
-                if expect and why == "error":
+                if why == "timeout":
+                    self.assertLess(dt, self.LIMIT + 10.0)  # the wall deadline is the point here
+                    self.assertIn("could not finish reading this command within its limit (3 seconds of CPU, 3 of "
+                                  "wall time)", reason)
+                if why == "error":
                     self.assertIn("failed while reading this command", reason)
+                if expect is None:
+                    # Never a silent allow: the note says what did not run.
+                    self.assertIn("so it did not check the message floor of this command", reason)
 
     def test_python_loop_in_the_reader(self):
         self.cases(self.dirs["loop"], "timeout")
@@ -266,16 +298,34 @@ class TestDeadline(unittest.TestCase):
         self.cases(self.dirs["boom"], "error")
 
     def test_write_of_the_record_when_the_check_hangs(self):
-        hooks = plant(HOOKS, self.tmp / "wloop", "floor_guard.py", "    path = tin.get(\"file_path\")\n    slug",
-                      "    while True:\n        pass\n    path = tin.get(\"file_path\")\n    slug")
+        hooks = plant(HOOKS, self.tmp / "wloop", "floor_guard.py", "    bad = path_problem(path)\n    slug",
+                      "    while True:\n        pass\n    bad = path_problem(path)\n    slug")
+        L = self.LIMIT
         got, reason, dt = self.run_guard(hooks, {"file_path": str(self.proj / P / "log.jsonl"), "content": "x"},
-                                         tool="Write")
+                                         tool="Write", limit=L)
         self.assertEqual(got, "deny")
         self.assertIn("audit record", reason)
-        self.assertLess(dt, 6.0)
-        got, _, dt = self.run_guard(hooks, {"file_path": str(self.proj / "notes.md"), "content": "x"}, tool="Write")
+        self.assertLess(dt, L + 10.0)
+        got, reason, dt = self.run_guard(hooks, {"file_path": str(self.proj / P / "audits" / "a\x00b"),
+                                                 "content": "x"}, tool="Write", limit=L)
+        self.assertEqual(got, "deny")
+        self.assertIn("audit record", reason)  # the path as written names the record, read before anything else
+        link = self.proj / "rec-link"
+        if not link.exists():
+            os.symlink(str(self.proj / P), str(link))
+        got, reason, _ = self.run_guard(hooks, {"file_path": str(link / "log.jsonl"), "content": "x"}, tool="Write",
+                                        limit=L)
+        self.assertEqual(got, "deny")
+        self.assertIn("audit record", reason)  # through the symlink, which only the resolved path shows
+        got, reason, _ = self.run_guard(hooks, {"file_path": str(self.proj / "a\x00b.md"), "content": "x"},
+                                        tool="Write", limit=L)
+        self.assertEqual(got, "deny")
+        self.assertIn("holds a NUL byte", reason)
+        # No voice here, so no floor applies and the Write passes (test_hooks_r6 covers the case with one).
+        got, _, dt = self.run_guard(hooks, {"file_path": str(self.proj / "notes.md"), "content": "x"}, tool="Write",
+                                    limit=L)
         self.assertIsNone(got)
-        self.assertLess(dt, 6.0)
+        self.assertLess(dt, L + 10.0)
 
     def test_import_failure_still_answers(self):
         hooks = plant(HOOKS, self.tmp / "noimport", "bashguard.py", "import shellparse",
@@ -287,7 +337,8 @@ class TestDeadline(unittest.TestCase):
         self.assertIsNone(got)
 
     def test_the_other_hooks_stop_at_their_deadline(self):
-        for hook, deadline in (("session_context", 20), ("draft_check", 45)):
+        for hook, deadline, said in (("session_context", 25, b"could not build its session note"),
+                                     ("draft_check", 55, b"")):
             with self.subTest(hook=hook):
                 mod = __import__(hook)
                 self.assertEqual(mod.DEADLINE, deadline)
@@ -301,8 +352,12 @@ class TestDeadline(unittest.TestCase):
                 t = time.monotonic()
                 r = subprocess.run([sys.executable, str(hooks / (hook + ".py"))], input=json.dumps(payload).encode(),
                                    capture_output=True, env=env, timeout=30)
-                self.assertLess(time.monotonic() - t, 4.0)
-                self.assertEqual((r.returncode, r.stdout), (0, b""))
+                self.assertLess(time.monotonic() - t, 5.0)
+                self.assertEqual(r.returncode, 0)
+                if said:
+                    self.assertIn(said, r.stdout)
+                else:
+                    self.assertEqual(r.stdout, b"")  # notes.md is no piece's draft
 
     def test_the_deadline_override_only_shortens(self):
         import pvhook
@@ -324,11 +379,21 @@ class TestDeadline(unittest.TestCase):
 class TestBashCost(World):
     """A Bash command loads the library and the voice only when it holds a message the floor reads."""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from plainvoice.voice import Store
+        cls.voice = cls.tmp / "voice"
+        store = Store(cls.voice)
+        store.init("Synthetic Author", summary="A synthetic voice for the cost tests.")
+        store.dial_set("floor.commit_messages", True)
+
     def imports(self, cmd):
         payload = {"session_id": "s", "transcript_path": "/dev/null", "cwd": str(self.proj),
                    "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": "Bash",
                    "tool_input": {"command": cmd.replace("@P@", P)}, "tool_use_id": "t"}
-        env = dict(helpers.HERMETIC_ENV, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8")
+        env = dict(helpers.HERMETIC_ENV, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8",
+                   PLAINVOICE_HOME=str(self.voice), PLAINVOICE_CACHE=str(self.tmp / "cache"))
         r = subprocess.run([sys.executable, "-X", "importtime", str(HOOKS / "floor_guard.py")],
                            input=json.dumps(payload).encode(), capture_output=True, env=env, cwd=str(self.proj),
                            timeout=60)
@@ -341,8 +406,11 @@ class TestBashCost(World):
         self.assertNotIn("plainvoice.voice", got)
         self.assertNotIn("plainvoice.detect", got)
 
-    def test_a_commit_message_still_loads_it(self):
-        self.assertIn("plainvoice.voice", self.imports("git commit -m 'Fix the notes'"))
+    def test_a_commit_message_loads_the_exact_check_only_for_a_possible_hit(self):
+        clean = self.imports("git commit -m 'Fix the notes'")
+        self.assertIn("floorscan", clean)
+        self.assertNotIn("plainvoice.detect", clean)
+        self.assertIn("plainvoice.detect", self.imports("git commit -m 'Fix the notes \u2014 again'"))
 
 
 class TestDraftCheckIsBounded(unittest.TestCase):
@@ -378,9 +446,9 @@ class TestBoundedWork(World):
     def test_many_glob_words_take_bounded_time(self):
         for cmd, expect in (("echo " + " ".join(["*"] * 30000), None),
                             ("echo " + " ".join(["*"] * 30000) + " >> %s/log.jsonl" % P, "deny")):
-            t = time.monotonic()
+            t = time.process_time()
             r = bashguard.check(cmd, str(self.proj))
-            self.assertLess(time.monotonic() - t, 5.0)
+            self.assertLess(time.process_time() - t, 5.0)
             self.assertEqual(r is not None, expect == "deny")
 
     def test_more_distinct_globs_than_the_budget(self):
@@ -479,8 +547,10 @@ class TestScopedCommands(World):
                       "cat @P@/log.jsonl; mv build/a.o build/c.o", "cat @P@/log.jsonl; rmdir build/empty",
                       "cat @P@/log.jsonl; mv -t build/out build/a.o", "cat @P@/log.jsonl; touch -r @P@/log.jsonl x",
                       "cat @P@/log.jsonl; chmod --reference=@P@/log.jsonl src/run.sh",
-                      "grep -c event @P@/log.jsonl; sed -i s/a/b/ notes.txt",
-                      "cp -r @P@ /tmp/r4-fx && rm -rf /tmp/r4-fx"])
+                      "grep -c event @P@/log.jsonl; sed -i s/a/b/ notes.txt"])
+        # cp -r copies a symlink as a symlink, so a later path may lead into the tree (finding 4 of the fifth
+        # review). The copy and the clean up go in two Bash calls.
+        self.denied(["cp -r @P@ /tmp/r4-fx && rm -rf /tmp/r4-fx"], "can also make links")
 
     def test_paths_that_reach_the_tree(self):
         self.denied(["cat @P@/log.jsonl; rm -rf .", "cat @P@/log.jsonl; rm -rf .plainvoice",
@@ -554,9 +624,15 @@ class TestPureAndMisc(World):
     def test_pv_help_does_not_ask(self):
         for cmd in ("pv waive --help", "pv brief approve --help", "pv waive -h"):
             with self.subTest(cmd=cmd):
-                self.assertEqual(bashguard.author_decisions(cmd), ([], False))
-        found, _ = bashguard.author_decisions("pv waive voice:v1 --quote 'a b c' -- --help")
-        self.assertEqual(len(found), 1)
+                # The guard sees the call. pv's own parser answers --help and records nothing.
+                found, unreadable = bashguard.author_decisions(cmd)
+                self.assertFalse(unreadable)
+                self.assertEqual(floor_guard.read_decisions(found, unreadable), [])
+        found, unreadable = bashguard.author_decisions("pv waive voice:v1 --quote 'a b c' -- --help")
+        self.assertEqual(floor_guard.read_decisions(found, unreadable), [])  # pv reads --help after -- as extra
+        found, unreadable = bashguard.author_decisions("pv waive voice:v1 --quote 'a b c'")
+        self.assertEqual(floor_guard.read_decisions(found, unreadable),
+                         [("waive", {"finding": "voice:v1", "quote": "a b c", "draft": None}, None)])
 
     def test_message_text_does_not_name_the_tree(self):
         self.allowed(["git commit -m 'drop .plainvoice notes' && npm test",
@@ -602,8 +678,15 @@ class TestPvPaths(World):
                      "pv eval reader-doc --out /tmp/doc.md --key @P@/k.json",
                      "pv eval reader-doc --out=@P@/doc.md --key /tmp/k.json",
                      "pv eval reader-doc --out lnk/doc.md --key /tmp/k.json",
-                     "pv corpus add notes.txt --voice @P@/v", "pv check --voice @P@ docs/a.md",
+                     "pv corpus add notes.txt --provenance own-hand --register blog --voice @P@/v",
+                     "pv check --voice @P@ docs/a.md", "pv check --voi @P@ docs/a.md",
+                     "pv check --voice /tmp/v --vo @P@ docs/a.md", "pv eval reader-doc --ou @P@/d.md --key /tmp/k",
                      "pv eval reader-doc --out $D --key /tmp/k; ls @P@/"], "pv ")
+
+    def test_paths_pv_itself_refuses_or_does_not_take(self):
+        # pv's own parser decides. A call it rejects writes nothing. The last --voice is the one it uses.
+        self.allowed(["pv corpus add notes.txt --voice @P@/v", "pv check --vo @P@ --voice /tmp/v docs/a.md",
+                      "pv check --out @P@/x docs/a.md; cat @P@/log.jsonl"])
 
     def test_paths_outside(self):
         self.allowed(["pv eval reader-doc --out /tmp/doc.md --key /tmp/k.json; cat @P@/log.jsonl",
@@ -612,11 +695,20 @@ class TestPvPaths(World):
 
     def test_table_names_every_path_flag_pv_writes(self):
         # Every pv option documented with a path that pv writes to is in the table.
-        flags = {flag for _, flag, _ in bashguard.PV_PATH_WRITES}
-        self.assertEqual(flags, {"--out", "--key", "--voice"})
+        flags = {flag for _, flag, _, _, _ in bashguard.PV_PATH_WRITES}
+        self.assertEqual(flags, {"--out", "--key", "--voice", "--draft"})
         cli = (ROOT / "lib" / "plainvoice" / "cli.py").read_text(encoding="utf-8")
         self.assertIn("atomic_write(args.out", cli)
         self.assertIn("atomic_write(args.key", cli)
+        # Each row names the function pv's parser picks for its subcommand.
+        sys.path.insert(0, str(ROOT / "lib"))
+        from plainvoice.cli import build_parser
+        sample = {"cmd_reader_doc": ["eval", "reader-doc", "--out", "o", "--key", "k"],
+                  "cmd_piece_new": ["piece", "new", "s", "--draft", "d.md"]}
+        for _, flag, _, func, _ in bashguard.PV_PATH_WRITES:
+            if func is not None:
+                with self.subTest(func=func):
+                    self.assertEqual(build_parser().parse_args(sample[func]).func.__name__, func)
 
 
 # 4. Code scans ---------------------------------------------------------------------

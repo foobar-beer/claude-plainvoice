@@ -270,6 +270,24 @@ class HookCase(unittest.TestCase):
         with ThreadPoolExecutor(PARALLEL) as ex:
             return list(ex.map(one, data))
 
+    def cpu_run(self, name, payload):
+        """Run a hook the way hooks.json does (python3 -E -S). Returns (returncode, stdout, stderr, CPU seconds).
+
+        The CPU time is the hook's own and its worker's, from wait4, so it
+        does not grow with the load of the machine the way wall time does.
+        """
+        with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+            p = subprocess.Popen([sys.executable, "-E", "-S", str(HOOKS / ("%s.py" % name))], stdin=subprocess.PIPE,
+                                 stdout=fout, stderr=ferr, env=self.env(), cwd=str(self.proj))
+            p.stdin.write(json.dumps(payload).encode("utf-8"))
+            p.stdin.close()
+            _, status, usage = os.wait4(p.pid, 0)
+            p.returncode = os.waitstatus_to_exitcode(status)
+            fout.seek(0)
+            ferr.seek(0)
+            return (p.returncode, fout.read().decode("utf-8"), ferr.read().decode("utf-8"),
+                    usage.ru_utime + usage.ru_stime)
+
     def payload(self, event, tool=None, tool_input=None, **extra):
         p = {"session_id": "sess-0001", "transcript_path": str(self.home / "t.jsonl"), "cwd": str(self.proj),
              "permission_mode": "default", "hook_event_name": event}
@@ -327,16 +345,27 @@ class TestWiring(unittest.TestCase):
     def test_hooks_json_wires_three_hooks(self):
         cfg = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
         hooks = cfg["hooks"]
-        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "SessionStart"})
-        pre = {g["matcher"]: g["hooks"][0] for g in hooks["PreToolUse"]}
-        self.assertEqual(set(pre), {"Write|Edit", "Bash"})
-        self.assertEqual(hooks["PostToolUse"][0]["matcher"], "Write|Edit")
+        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart"})
+        for groups in hooks.values():
+            for g in groups:
+                # -E -S: no PYTHON* variables and no site directory, which halves the start of each hook.
+                self.assertEqual(g["hooks"][0]["args"][:2], ["-E", "-S"])
+        pre = {g["matcher"]: g["hooks"][0]["args"][-1] for g in hooks["PreToolUse"]}
+        self.assertEqual(pre, {"Write|Edit": "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py",
+                               "Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py"})
+        post = {g["matcher"]: g["hooks"][0]["args"][-1] for g in hooks["PostToolUse"]}
+        self.assertEqual(post, {"Write|Edit": "${CLAUDE_PLUGIN_ROOT}/hooks/draft_check.py",
+                                "Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"})
+        # A Bash call that exits non-zero fires PostToolUseFailure instead of PostToolUse (checked on Claude
+        # Code 2.1.347). A failed command can change the record as well.
+        failed = {g["matcher"]: g["hooks"][0]["args"][-1] for g in hooks["PostToolUseFailure"]}
+        self.assertEqual(failed, {"Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"})
         for groups in hooks.values():
             for g in groups:
                 for h in g["hooks"]:
                     self.assertEqual(h["type"], "command")
                     self.assertEqual(h["command"], "python3")
-                    script = h["args"][0]
+                    script = h["args"][-1]
                     self.assertTrue(script.startswith("${CLAUDE_PLUGIN_ROOT}/hooks/"))
                     self.assertTrue((ROOT / script.split("}/", 1)[1]).is_file(), script)
 
@@ -672,21 +701,24 @@ class TestAuditRecord(HookCase):
         self.assertTrue(any(PC.is_protected_path(p) for p in paths))
         self.assertFalse(all(PC.is_protected_path(p) for p in paths))
 
-    def test_library_is_the_rule_and_the_copy_is_the_fallback(self):
+    def test_the_copy_matches_the_library_rule(self):
+        # The guard holds its own copy of piece.is_protected_path, so a Write never loads the library.
         from plainvoice import piece as PC
         fg = self.floor_guard()
-        target = str(self.proj / ".plainvoice" / "pieces" / "x" / "audits" / "a.json")
-        real = PC.is_protected_path
-        try:
-            PC.is_protected_path = lambda path: False
-            self.assertIsNone(fg.protected_piece_file(target))
-            PC.is_protected_path = lambda path: True
-            self.assertEqual(fg.protected_piece_file(str(self.proj / ".plainvoice" / "pieces" / "y" / "a.md")), "y")
-            del PC.is_protected_path  # the import now fails, so the copy decides
-            self.assertEqual(fg.protected_piece_file(target), "x")
-            self.assertIsNone(fg.protected_piece_file(str(self.proj / "a.md")))
-        finally:
-            PC.is_protected_path = real
+        self.assertEqual(set(fg.FALLBACK_PROTECTED_NAMES), set(PC.PROTECTED_NAMES))
+        pieces = self.proj / ".plainvoice" / "pieces"
+        paths = [pieces / "x" / "audits" / "a.json", pieces / "x" / "audits", pieces / "x" / "log.jsonl",
+                 pieces / "x" / "waivers.json", pieces / "x" / "deep" / "waivers.json", pieces / "x" / "a.md",
+                 pieces / "x" / "brief.json", pieces / "x", pieces, pieces / "log.jsonl", self.proj / "a.md",
+                 self.proj / ".plainvoice" / "work" / "log.jsonl", "~/.plainvoice/pieces/x/log.jsonl",
+                 "rel/.plainvoice/pieces/y/audits/z", ".plainvoice/pieces/y/../y/log.jsonl",
+                 str(pieces / "x" / "audits") + "/", "/.plainvoice/pieces/a/waivers.json",
+                 pieces / "x" / "audits.bak", pieces / "x" / "log.jsonl.tmp"]
+        for p in paths:
+            with self.subTest(path=str(p)):
+                self.assertEqual(fg.is_protected(str(p)), PC.is_protected_path(str(p)))
+        self.assertEqual(fg.protected_piece_file(str(pieces / "x" / "audits" / "a.json")), "x")
+        self.assertIsNone(fg.protected_piece_file(str(self.proj / "a.md")))
 
 
 class TestAuthorDecisions(HookCase):
@@ -699,7 +731,7 @@ class TestAuthorDecisions(HookCase):
         hso = json.loads(out)["hookSpecificOutput"]
         self.assertEqual(hso["hookEventName"], "PreToolUse")
         self.assertEqual(hso["permissionDecision"], "ask")
-        for n in needles + ("Only the author may make this decision", "! prefix"):
+        for n in needles + ("Only the author may make this decision", "a terminal of their own"):
             self.assertIn(n, hso["permissionDecisionReason"])
         return hso["permissionDecisionReason"]
 
@@ -712,7 +744,7 @@ class TestAuthorDecisions(HookCase):
                     'cd x; pv waive voice:v003 --quote "That line is mine"',
                     'echo y | pv waive voice:v003 --quote "That line is mine"'):
             self.asked(self.pre_bash(cmd), "AUTHOR DECISION waive voice:v003",
-                       'with the author\'s words "That line is mine"')
+                       "17 characters, are on the next line:\nThat line is mine\n(end of the quote)")
 
     def test_waive_names_the_draft(self):
         self.asked(self.pre_bash('pv waive --draft drafts/a.md check:c004 --quote "fine as it stands"'),
@@ -722,15 +754,15 @@ class TestAuthorDecisions(HookCase):
         reason = self.asked(self.pre_bash('pv waive voice:v003 --quote "mine"'),
                             "That quote has 1 word and pv refuses fewer than 3")
         self.assertNotIn("That quote has 1 words", reason)
-        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine all mine"'), '"mine all mine"')
+        self.asked(self.pre_bash('pv waive voice:v003 --quote "mine all mine"'), "\nmine all mine\n")
         self.assertNotIn("refuses", self.asked(self.pre_bash('pv waive voice:v003 --quote "mine all mine"')))
 
     def test_brief_approve(self):
         self.asked(self.pre_bash('ls && pv brief approve --piece field-notes --quote "Yes, ship this brief"'),
                    "AUTHOR DECISION approve the brief of piece field-notes",
-                   'with the author\'s words "Yes, ship this brief"')
-        self.asked(self.pre_bash("pv brief approve --piece field-notes"),
-                   "with no quote. pv refuses it without a quote of at least 3")
+                   "\nYes, ship this brief\n(end of the quote)")
+        # pv's own parser refuses a call with no --quote before it records anything, so there is nothing to ask.
+        self.assertAllowed(self.pre_bash("pv brief approve --piece field-notes"))
 
     def test_asks_with_a_voice_too(self):
         self.make_voice()
@@ -745,7 +777,7 @@ class TestAuthorDecisions(HookCase):
     def test_bypass_mode_denies(self):
         r = self.run_hook("floor_guard", self.payload("PreToolUse", "Bash", {"command": 'pv waive v:v1 --quote "x"'},
                                                       permission_mode="bypassPermissions"))
-        self.assertDenied(r, "AUTHOR DECISION waive v:v1", "skips permission prompts", "! prefix")
+        self.assertDenied(r, "AUTHOR DECISION waive v:v1", "skips permission prompts", "a terminal of their own")
 
     def test_other_pv_commands_pass(self):
         for cmd in ("pv check draft.md", "pv brief validate --piece x", "pv findings --draft d.md --open",
@@ -762,7 +794,7 @@ class TestAuthorDecisions(HookCase):
             reason = self.asked(self.pre_bash(cmd))
             if "xargs" not in cmd:
                 self.assertTrue("voice:v003" in reason or "field-notes" in reason, reason)
-        self.asked(self.pre_bash("echo voice:v003 | xargs pv waive"), "a finding read from its input")
+        self.asked(self.pre_bash("echo voice:v003 | xargs pv waive"), "xargs reads from its input")
 
     def test_quoted_mentions_pass(self):
         # Text that only mentions the command is not a call (more in test_hooks_bash).
@@ -836,7 +868,7 @@ class TestBashRecord(HookCase):
 class TestFailOpen(HookCase):
     def test_malformed_stdin_each_hook(self):
         self.make_voice()
-        for name in ("floor_guard", "draft_check", "session_context"):
+        for name in ("floor_guard", "draft_check", "session_context", "record_check"):
             before = self.error_log().count("\n")
             self.assertAllowed(self.run_hook(name, raw="{not json"))
             log = self.error_log()
@@ -848,11 +880,16 @@ class TestFailOpen(HookCase):
         self.assertAllowed(self.run_hook("floor_guard", raw="[1, 2]"))
         self.assertIn("not a JSON object", self.error_log())
 
-    def test_broken_voice_store_fails_open(self):
+    def test_broken_voice_store_says_the_floor_did_not_run(self):
         self.make_voice()
         (self.voice_dir / "dials.json").write_text("{broken", encoding="utf-8")
-        self.assertAllowed(self.pre_write(self.proj / "a.md", "A %s b.\n" % EM))
-        self.assertIn("floor_guard", self.error_log())
+        code, out, err = self.pre_write(self.proj / "a.md", "A %s b.\n" % EM)
+        self.assertEqual(code, 0, err)
+        obj = json.loads(out)
+        self.assertNotIn("permissionDecision", obj["hookSpecificOutput"])
+        for text in (obj["systemMessage"], obj["hookSpecificOutput"]["additionalContext"]):
+            self.assertIn("the floor check of this Write of %s did not run" % (self.proj / "a.md"), text)
+            self.assertIn("dials.json", text)
 
 
 def run3_draft():
@@ -1002,7 +1039,8 @@ class TestSessionContext(HookCase):
             self.piece("piece-%d" % i, "p%d.md" % i, CLEAN + "\n")
         ctx = self.context(self.start(), "SessionStart")
         self.assertLess(len(ctx), 1500)
-        self.assertRegex(ctx, r"Rules \(64\): .*; and \d+ more \(pv rule list\)\.")
+        self.assertRegex(ctx, r"Rules \(64\): .*; \d+ more \(pv rule list\)\.")
+        self.assertNotIn("; and", ctx)
         self.assertIn("plainvoice:teach", ctx)
 
 
@@ -1086,7 +1124,7 @@ class TestSessionGate(unittest.TestCase):
         names = self.failing()
         self.assertGreater(len(names), 2)
         self.assertEqual(self.line(), "Pieces: whetstone (drafts/whetstone.md, gate fails on %d conditions: %s; %s; "
-                                      "and %d more)." % (len(names), names[0], names[1], len(names) - 2))
+                                      "%d more)." % (len(names), names[0], names[1], len(names) - 2))
 
     def test_library_without_evaluate_falls_back_to_gate_summary(self):
         from plainvoice import piece as PC
@@ -1111,7 +1149,11 @@ class TestSessionGate(unittest.TestCase):
 
 
 class TestSpeed(HookCase):
-    """Wall time of each hook on a 2000-word draft. Printed, with a generous ceiling as the assertion."""
+    """CPU time of each hook on a 2000-word draft. Printed, with a ceiling on CPU time as the assertion.
+
+    Wall time grows with the load of the machine, so it is printed but not
+    asserted (finding 11 of the fifth review).
+    """
 
     def test_timings(self):
         self.make_voice()
@@ -1131,26 +1173,31 @@ class TestSpeed(HookCase):
         text = "# Long draft\n\n" + "\n\n".join(paras) + "\n"
         p = self.piece("long", "long.md", text)
         runs = {
-            "floor_guard Write": lambda: self.pre_write(p, text),
-            "floor_guard Edit": lambda: self.pre_edit(p, text[200:260], "a new phrase here"),
-            "floor_guard Bash": lambda: self.pre_bash("ls -la"),
-            "draft_check": lambda: self.run_hook("draft_check", self.payload(
-                "PostToolUse", "Write", {"file_path": str(p), "content": text})),
-            "session_context": lambda: self.run_hook("session_context", self.payload("SessionStart",
-                                                                                     source="startup")),
+            "floor_guard Write": ("floor_guard", self.payload("PreToolUse", "Write", {"file_path": str(p),
+                                                                                    "content": text}), 1.0),
+            "floor_guard Edit": ("floor_guard", self.payload("PreToolUse", "Edit", {
+                "file_path": str(p), "old_string": text[200:260], "new_string": "a new phrase here",
+                "replace_all": False}), 1.0),
+            "floor_guard Bash": ("floor_guard", self.payload("PreToolUse", "Bash", {"command": "ls -la"}), 1.0),
+            "record_check Bash": ("record_check", self.payload("PostToolUse", "Bash", {"command": "ls -la"}), 1.0),
+            "draft_check": ("draft_check", self.payload("PostToolUse", "Write", {"file_path": str(p),
+                                                                                 "content": text}), 8.0),
+            "session_context": ("session_context", self.payload("SessionStart", source="startup"), 3.0),
         }
         report = []
-        for name, fn in runs.items():
-            best = None
+        for name, (hook, payload, ceiling) in runs.items():
+            best = wall = None
             for _ in range(3):
                 t0 = time.perf_counter()
-                code, _, err = fn()
+                code, _, err, cpu = self.cpu_run(hook, payload)
                 dt = time.perf_counter() - t0
                 self.assertEqual(code, 0, err)
-                best = dt if best is None else min(best, dt)
-            report.append("%s %.3fs" % (name, best))
-            self.assertLess(best, 5.0, name)
-        sys.stderr.write("\nhook timings on a %d-word draft (best of 3): %s\n" % (n, "; ".join(report)))
+                best = cpu if best is None else min(best, cpu)
+                wall = dt if wall is None else min(wall, dt)
+            report.append("%s %.3fs CPU (%.3fs wall)" % (name, best, wall))
+            self.assertLess(best, ceiling, name)
+        sys.stderr.write("\nhook timings on a %d-word draft (best of 3, load %.1f): %s\n"
+                         % (n, os.getloadavg()[0], "; ".join(report)))
 
 
 if __name__ == "__main__":

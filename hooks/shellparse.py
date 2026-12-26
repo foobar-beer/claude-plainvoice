@@ -37,7 +37,11 @@ _ANSI = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "
 _BRACE_PLAIN = re.compile(r"[^{}'\"\\$`]+")
 _FD_PREFIX = re.compile(r"[0-9]+(?=[<>])")
 _REDIR = re.compile(r"<<<|<<-|<<|<>|<&|<\(|>>|>&|>\||>\(|<|>")
-_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
+# zsh reads $~name, $=name and $^name as the variable with a flag (glob, split, join).
+_VAR = re.compile(r"\$(?:[~=^]*[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])")
+# zsh's clobber forms, each the same as the bash redirect it is written beside.
+_ZSH_CLOBBER = {">": (">!",), ">>": (">>!", ">>|"), ">&": (">&!", ">&|"), "&>": ("&>!", "&>|"),
+                "&>>": ("&>>!", "&>>|")}
 SEPARATORS = ("&&", "||", ";;", "|&", ";", "&", "|", "(", ")")
 # Words that may stand before [[ in one simple command.
 TEST_LEAD = {"if", "elif", "while", "until", "!", "then", "do", "else", "{", "time"}
@@ -62,7 +66,7 @@ class Word:
 class Simple:
     """One simple command with its words, redirects, heredocs and the operator before it."""
 
-    __slots__ = ("words", "redirects", "heredocs", "subs", "sep", "funcdef")
+    __slots__ = ("words", "redirects", "heredocs", "subs", "sep", "funcdef", "src", "span", "pipe")
 
     def __init__(self, sep=None):
         self.funcdef = None  # the name, when this is the head of a function definition: name ( )
@@ -71,6 +75,15 @@ class Simple:
         self.heredocs = []   # (body, expands)
         self.subs = []       # scripts from process substitution and expanding heredoc bodies
         self.sep = sep       # the operator that came before this command
+        self.src = None      # the text this command was read from, with its place in it
+        self.span = None     # (start, end) of the command in src
+        self.pipe = None     # [start, end] of the pipeline it belongs to in src
+
+    def text(self):
+        """The pipeline this command is part of, as written, or None."""
+        if self.src is None or self.pipe is None:
+            return None
+        return self.src[self.pipe[0]:self.pipe[1]].strip(" \t\n")
 
     def empty(self):
         return not (self.words or self.redirects or self.heredocs or self.subs)
@@ -110,7 +123,7 @@ def parse_text_subs(text, depth=0):
         if k < 0 or (0 <= j < k):
             if text.startswith("$((", j):
                 holder = Word()
-                i = _Parser(text, depth + 1).skip_arith(j + 3, holder)
+                i = _Parser(text, depth + 1).dollar_dparen(j, holder)
                 out.extend(holder.subs)
                 continue
             p = _Parser(text, depth + 1)
@@ -124,6 +137,21 @@ def parse_text_subs(text, depth=0):
     return out
 
 
+def _link_pipes(out):
+    """Gives every command the span of the pipeline it is part of."""
+    prev = None
+    for simple in out:
+        if simple.span is None:
+            continue
+        if prev is not None and simple.sep in ("|", "|&"):
+            simple.pipe = prev.pipe
+            simple.pipe[1] = simple.span[1]
+        else:
+            simple.pipe = [simple.span[0], simple.span[1]]
+        prev = simple
+    return out
+
+
 class _Parser:
     def __init__(self, text, depth):
         if depth > MAX_DEPTH:
@@ -133,6 +161,8 @@ class _Parser:
         self.i = 0
         self.depth = depth
         self.pending = []  # heredocs waiting for the end of the line: (simple, delimiter, strip_tabs, expands)
+        self._arith_one = -1  # where the last $(( came down to one open paren
+        self.seg = 0  # where the command being read started
 
     # Scripts
     def run(self, stop_paren):
@@ -143,6 +173,7 @@ class _Parser:
         at_word_start = True
         in_test = False  # inside [[ ]], where < > && || ( ) are part of the test
         last = -1
+        self.seg = self.i
         while self.i < n:
             if self.i <= last:
                 # Every pass of this loop consumes text. One that does not is a bug, never a hang.
@@ -165,12 +196,13 @@ class _Parser:
                 self.i += 2
                 continue
             if c == "\n":
+                nl = self.i
                 self.i += 1
                 if expect:
                     raise ParseError("a redirect has no target")
                 if self.pending:
                     self.read_heredocs()
-                cur = self.finish(cur, out, "\n")
+                cur = self.finish(cur, out, "\n", nl)
                 at_word_start = True
                 continue
             if c == "#" and at_word_start:
@@ -181,11 +213,12 @@ class _Parser:
                 if expect:
                     raise ParseError("a redirect has no target")
                 self.i += 1
-                self.finish(cur, out, None)
-                return out
+                self.finish(cur, out, None, self.i - 1)
+                return _link_pipes(out)
             if s.startswith("&>", self.i):
                 expect = "&>>" if s.startswith("&>>", self.i) else "&>"
                 self.i += len(expect)
+                self.i += self.clobber(expect)
                 continue
             if c == "(" and not expect and s.startswith("((", self.i) and all(
                     not x.quoted and x.text in TEST_LEAD | {"for"} for x in cur.words):
@@ -200,15 +233,16 @@ class _Parser:
                 if m:
                     cur.funcdef = fname
                     self.i = m.end()
-                    cur = self.finish(cur, out, ";")
+                    cur = self.finish(cur, out, ";", self.i)
                     at_word_start = True
                     continue
             if c in ";&|()":
                 if expect:
                     raise ParseError("a redirect has no target")
                 op = next(o for o in SEPARATORS if s.startswith(o, self.i))
+                end = self.i
                 self.i += len(op)
-                cur = self.finish(cur, out, op)
+                cur = self.finish(cur, out, op, end)
                 at_word_start = True
                 continue
             m = _FD_PREFIX.match(s, self.i) if at_word_start else None
@@ -220,6 +254,7 @@ class _Parser:
                     raise ParseError("a redirect has no target")
                 op = _REDIR.match(s, self.i).group(0)
                 self.i += len(op)
+                self.i += self.clobber(op)
                 if op in ("<(", ">("):
                     sub = _Parser(s, self.depth + 1)
                     sub.i = self.i
@@ -253,13 +288,21 @@ class _Parser:
             for simple, _, _, expands in self.pending:
                 simple.heredocs.append(("", expands))
             self.pending = []
-        self.finish(cur, out, None)
-        return out
+        self.finish(cur, out, None, self.i)
+        return _link_pipes(out)
 
-    @staticmethod
-    def finish(cur, out, sep):
+    def clobber(self, op):
+        """1 when the redirect op just read goes on with zsh's ! or | (>!, >>!, &>|), else 0."""
+        forms = _ZSH_CLOBBER.get(op, ())
+        nxt = self.s[self.i:self.i + 1]
+        return 1 if nxt and op + nxt in forms else 0
+
+    def finish(self, cur, out, sep, end):
+        """Closes the command cur, which ends at end. The next one starts after the operator sep."""
         if not cur.empty():
+            cur.src, cur.span = self.s, (self.seg, end)
             out.append(cur)
+        self.seg = self.i
         return Simple(sep)
 
     def read_heredocs(self):
@@ -372,7 +415,7 @@ class _Parser:
         s = self.s
         start = self.i
         if s.startswith("$((", start):
-            self.i = self.skip_arith(start + 3, w)
+            self.i = self.dollar_dparen(start, w)
             w.dynamic = True
         elif s.startswith("$(", start):
             sub = _Parser(s, self.depth + 1)
@@ -498,6 +541,8 @@ class _Parser:
             if c in "()":
                 depth += 1 if c == "(" else -1
                 i += 1
+                if depth == 1 and c == ")":
+                    self._arith_one = i - 1
                 if depth == 0:
                     return i
                 if flat is not None:
@@ -532,6 +577,25 @@ class _Parser:
                 if flat is not None:
                     flat.append("0")
         raise ParseError("a $(( is never closed")
+
+    def dollar_dparen(self, start, w):
+        """The index after a $(( at start, read as bash reads it.
+
+        It is arithmetic when the two parens that close it stand together
+        and the text is arithmetic. Otherwise bash reads $( with a subshell
+        inside, as in $((rm x) | cat), so the command joins w.subs.
+        """
+        flat = []
+        end = self.skip_arith(start + 3, w, flat)
+        if self._arith_one == end - 2 and not _NOT_ARITH.search("".join(flat)):
+            return end
+        sub = _Parser(self.s, self.depth + 1)
+        sub.i = start + 2
+        try:
+            w.subs.append(sub.run(stop_paren=True))
+        except ParseError:
+            return end  # not a command either, so the arithmetic reading stands
+        return max(end, sub.i)
 
     def arith_command(self):
         """The word of an arithmetic command (( )) at self.i, or None when bash would read two subshells."""

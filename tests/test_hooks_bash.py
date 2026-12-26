@@ -666,18 +666,23 @@ class TestAuthorDecisionMentions(BashCase):
 class TestAuthorDecisionCalls(BashCase):
     """Real calls ask in the default mode and are denied when prompts are skipped."""
 
+    Q = '--quote "keep it as is"'
     CALLS = ['python3 -m plainvoice.cli waive v:v1 --quote "keep it as is"',
              'PYTHONPATH=lib python3 -m plainvoice.cli brief approve --piece field-notes --quote "yes ship it"',
-             'pv brief --piece field-notes approve --quote "yes ship it"',
              'bash -c "pv waive v:v1 --quote \'keep it as is\'"',
-             "sh -c 'cd x && pv brief approve --piece p'",
-             'eval "pv waive v:v1"', 'x=$(pv waive v:v1)', "echo `bin/pv waive v:v1`",
-             "echo v:v1 | xargs pv waive", "ssh host pv waive v:v1",
-             "find . -name x.json -exec pv waive {} \\;",
+             "sh -c 'cd x && pv brief approve --piece p --quote \"yes ship it\"'",
+             'eval "pv waive v:v1 --quote \'keep it as is\'"', 'x=$(pv waive v:v1 %s)' % Q,
+             "echo `bin/pv waive v:v1 %s`" % Q.replace('"', "'"),
+             "echo v:v1 | xargs pv waive", "ssh host pv waive v:v1 %s" % Q,
+             "find . -name x.json -exec pv waive {} %s \\;" % Q,
              "python3 -c 'import plainvoice.cli as c; c.main([\"waive\", \"v:v1\"])'",
-             "env PYTHONPATH=lib python3 /opt/pv/bin/pv waive v:v1",
-             "cat > docs/x.md <<EOF\n$(pv waive v:v1)\nEOF",
-             "p\"v\" wa'ive' v:v1"]
+             "env PYTHONPATH=lib python3 /opt/pv/bin/pv waive v:v1 %s" % Q,
+             "cat > docs/x.md <<EOF\n$(pv waive v:v1 %s)\nEOF" % Q,
+             "p\"v\" wa'ive' v:v1 %s" % Q,
+             "sub=waive; pv $sub v:v1 %s" % Q, "pv ${X:-waive} v:v1 %s" % Q,
+             "set -- waive v:v1; pv \"$@\" %s" % Q, "f() { pv \"$@\"; }; f waive v:v1 %s" % Q,
+             "setsid -w pv brief approve --piece p %s" % Q, "flock notes.txt pv waive v:v1 %s" % Q,
+             "python3 -c 'import subprocess; subprocess.run([\"pv\", \"waive\", \"v:v1\"])'"]
 
     def test_calls_ask(self):
         self.prefetch([(c, "default", None) for c in self.CALLS])
@@ -694,11 +699,20 @@ class TestAuthorDecisionCalls(BashCase):
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd, "bypassPermissions"))
                 self.assertEqual(got, "deny", reason)
-                self.assertIn("! prefix", reason)
+                self.assertIn("a terminal of their own", reason)
+
+    def test_calls_pv_refuses_are_not_asked_about(self):
+        # pv's own parser rejects these before cmd_waive or cmd_brief_approve runs, so nothing is recorded
+        # and there is nothing to ask.
+        for cmd in ("pv waive v:v1", "pv brief --piece field-notes approve --quote 'yes ship it'",
+                    "pv brief approve --piece p", "pv waive --help", "pv brief approve -h"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decision(self.bash(cmd)), (None, ""))
 
     def test_module_forms_name_the_target(self):
         _, reason = self.decision(self.bash(self.CALLS[0]))
-        self.assertIn('AUTHOR DECISION waive v:v1 with the author\'s words "keep it as is"', reason)
+        self.assertIn("AUTHOR DECISION waive v:v1. The words pv records as the author's own, 13 characters, are on "
+                      "the next line:\nkeep it as is\n(end of the quote)", reason)
         _, reason = self.decision(self.bash(self.CALLS[1]))
         self.assertIn("AUTHOR DECISION approve the brief of piece field-notes", reason)
 
@@ -728,9 +742,10 @@ class TestLinearTime(BashCase):
     """Huge single words finish quickly, so no input can stall the guard."""
 
     def timed(self, cmd, mode="default"):
-        start = time.perf_counter()
-        result = self.decision(self.bash(cmd, mode))
-        return time.perf_counter() - start, result
+        """(CPU seconds of the hook, its decision). CPU time does not grow with the load of the machine."""
+        code, out, err, cpu = self.cpu_run("floor_guard", self.payload("PreToolUse", "Bash", {"command": cmd},
+                                                                       permission_mode=mode))
+        return cpu, self.decision((code, out, err))
 
     def test_huge_inputs(self):
         self.make_voice()
@@ -745,8 +760,8 @@ class TestLinearTime(BashCase):
         for name, cmd in cases.items():
             with self.subTest(case=name):
                 took, (got, reason) = self.timed(cmd)
-                self.assertLess(took, 1.0, "%s took %.2f s" % (name, took))
-                print("\n%-32s %.3f s %s" % (name, took, got), end="")
+                self.assertLess(took, 1.0, "%s took %.2f s of CPU" % (name, took))
+                print("\n%-32s %.3f s CPU %s" % (name, took, got), end="")
         _, (got, reason) = self.timed(".plainvoice/" + "a" * 1000000)
         self.assertEqual(got, "deny")
         self.assertIn("longer than 100000 characters", reason)

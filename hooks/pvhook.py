@@ -4,23 +4,32 @@ A hook reads one JSON object on stdin and prints at most one JSON object on
 stdout. One line about any internal error goes to hook-errors.log in the
 plainvoice cache so a silent failure can still be found.
 
-Every hook has a hard deadline of its own, well under the timeout the
-harness gives it. The work runs in a forked child. When the child does not
-finish in time, or fails, the parent kills it and prints the hook's
-fallback decision instead. The fallback is worked out before the fork from
-the raw input with plain string tests, so nothing the child gets stuck on
-can stop it. A harness timeout would let the tool call go ahead unguarded.
-The deadline is what turns a slow or broken check into the fallback. It
-counts from the moment the process started, as /proc gives it, so the
-interpreter start and the imports count against it too.
+Every hook has a hard limit of its own, well under the timeout the harness
+gives it. The work runs in a forked child. The child may spend CPU seconds
+of compute and the whole hook WALL seconds of wall time, counted from the
+moment the process started as /proc gives it, so the interpreter start and
+the imports count too. When the child goes over either limit, or fails,
+the parent kills it and prints the hook's fallback instead. The fallback is
+worked out from the raw input with plain string tests, so nothing the child
+gets stuck on can stop it. Its words say that the check did not run.
+A harness timeout would let the tool call go ahead unguarded.
 
-    hook             deadline   harness timeout   fallback
-    floor_guard      5 s        20 s              deny a Bash command whose text names .plainvoice or
-                                                  that runs inside it; ask about one that names pv with
-                                                  waive or approve; deny a Write or Edit of a piece's
-                                                  audit record; allow the rest
-    draft_check      45 s       60 s              no context
-    session_context  20 s       30 s              no context
+Why two limits. A check costs about the same CPU at any load, while its
+wall time grows with the load of the machine (at a load of 60 on 14 cores a
+tenth of a second of CPU can take two seconds). A wall limit alone either
+refuses honest commands on a busy machine or waits too long on an idle one.
+The CPU limit stops a check that is really stuck. The wall limit only keeps
+the answer inside the harness timeout.
+
+    hook             CPU    wall   harness   fallback
+    floor_guard      6 s    16 s   20 s      deny a Bash command whose text names .plainvoice or that
+                                             runs inside it; ask about one that names pv with waive or
+                                             approve; deny a Write or Edit of a piece's audit record or
+                                             of new text the floor screen cannot clear; otherwise say the
+                                             check did not finish
+    record_check     8 s    16 s   20 s      the record report without the gate's answer
+    draft_check      50 s   55 s   60 s      say the check of the draft did not finish
+    session_context  15 s   25 s   30 s      say the note could not be built, with any record report
 """
 
 import datetime
@@ -98,13 +107,31 @@ def read_input():
     return data
 
 
+def visible(text):
+    """text with every character that does not print written as its escape. A newline stays."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() or c == "\n" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def emit(obj):
     sys.stdout.write(json.dumps(obj))
     sys.stdout.flush()
 
 
-def emit_context(event, text):
-    emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+def emit_context(event, text, notice=None):
+    """Context for the model. notice, when given, is shown to the author too (systemMessage)."""
+    obj = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    if notice:
+        obj["systemMessage"] = notice
+    emit(obj)
+
+
+def context_object(event, text, notice=None):
+    obj = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    if notice:
+        obj["systemMessage"] = notice
+    return obj
 
 
 def enter_cwd(data):
@@ -154,8 +181,26 @@ def process_started():
     return time.monotonic() - age if 0 <= age < 600 else None
 
 
+def child_cpu(pid):
+    """CPU seconds a process has used so far (user and system), from /proc, or None off Linux."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as fh:
+            raw = fh.read()
+        rest = raw[raw.rindex(b")") + 2:].split()
+        return (int(rest[11]) + int(rest[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_PREPARED = [None]  # what prepare returned, for main in the child and for the fallback
+
+
+def prepared():
+    return _PREPARED[0]
+
+
 def _fallback_text(fallback, data, why):
-    if fallback is None or data is None:
+    if fallback is None:
         return None
     try:
         obj = fallback(data, why)
@@ -165,38 +210,45 @@ def _fallback_text(fallback, data, why):
     return None if obj is None else json.dumps(obj)
 
 
-def run(hook, main, deadline=None, fallback=None, started=None):
-    """Run main() under a hard deadline and exit 0 whatever happens.
+def run(hook, main, deadline=None, fallback=None, started=None, cpu=None, prepare=None):
+    """Run main() under hard limits and exit 0 whatever happens.
 
-    fallback(data, why) returns the object to print when main() fails or
-    runs past deadline seconds, or None to print nothing. why is "timeout"
-    or "error". It must be cheap and use only the standard library.
-    started is the time.monotonic() the hook script began at. The earlier
-    of it and process_started() is used, so the interpreter start and the
-    imports count against the deadline too. The parent leaves with
-    os._exit once its answer is written, so tearing the interpreter down
-    costs nothing on the way out.
+    deadline is the wall limit in seconds for the whole hook and cpu the CPU
+    limit for main, which runs in a forked child. fallback(data, why)
+    returns the object to print when main() fails or goes over a limit, or
+    None to print nothing. why is "timeout" or "error". It must be cheap
+    and use only the standard library. prepare(data), when given, runs in
+    the parent before the fork, so its work is done whatever happens to the
+    child. What it returns is prepared(). started is the time.monotonic()
+    the hook script began at. The earlier of it and process_started() is
+    used, so the interpreter start and the imports count against the wall
+    limit too. The parent leaves with os._exit once its answer is written,
+    so tearing the interpreter down costs nothing on the way out.
     """
     try:
-        raw = read_raw()
-        try:
-            data = parse_input(raw)
-        except ValueError:
-            data = None
+        # Input that is not a JSON object ends here: logged below, nothing printed, exit 0.
+        data = parse_input(read_raw())
         deadline = shorter_deadline(deadline)
+        cpu = shorter_deadline(cpu)
+        if prepare is not None:
+            try:
+                _PREPARED[0] = prepare(data)
+            except Exception as exc:  # noqa: BLE001 (the check itself still runs)
+                log_error(hook, exc)
         if deadline is None or not hasattr(os, "fork"):
             _run_here(hook, main)
             sys.exit(0)
         began = [t for t in (started, process_started()) if t is not None]
         left = deadline - (time.monotonic() - min(began)) if began else deadline
-        out, status = _run_child(hook, main, max(left, 0.05))
+        out, status = _run_child(hook, main, max(left, 0.05), cpu)
         if status == "ok":
             if out:
                 sys.stdout.buffer.write(out)
                 sys.stdout.flush()
         else:
             if status == "timeout":
-                log_error(hook, Expired("no answer within %g seconds" % deadline))
+                log_error(hook, Expired("no answer within %g seconds of CPU or %g of wall time" % (
+                    cpu if cpu is not None else deadline, deadline)))
             text = _fallback_text(fallback, data, status)
             if text:
                 sys.stdout.write(text)
@@ -221,8 +273,15 @@ def _run_here(hook, main):
         log_error(hook, exc)
 
 
-def _run_child(hook, main, deadline):
-    """(what the child printed, "ok", "error" or "timeout")."""
+POLL = 0.05  # how often the parent looks at the child's CPU time
+
+
+def _run_child(hook, main, deadline, cpu=None):
+    """(what the child printed, "ok", "error" or "timeout").
+
+    The child is stopped after deadline seconds of wall time or cpu seconds
+    of its own CPU time, whichever comes first.
+    """
     end = time.monotonic() + deadline
     sys.stdout.flush()
     r, w = os.pipe()
@@ -255,10 +314,13 @@ def _run_child(hook, main, deadline):
             if left <= 0:
                 timed_out = True
                 break
-            ready, _, _ = select.select([r], [], [], left)
+            ready, _, _ = select.select([r], [], [], min(left, POLL) if cpu is not None else left)
             if not ready:
-                timed_out = True
-                break
+                used = child_cpu(pid) if cpu is not None else None
+                if used is not None and used > cpu:
+                    timed_out = True
+                    break
+                continue
             b = os.read(r, 65536)
             if not b:
                 break
