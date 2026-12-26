@@ -1,4 +1,7 @@
+import os
+import signal
 import unittest
+from unittest import mock
 
 from helpers import FIXTURES, L, L2, expand, load_cases
 
@@ -8,11 +11,27 @@ from plainvoice.check import check_text, check_text_bounded
 CASES = load_cases()
 
 
+def _crash_on(word):
+    """A detector that kills its own process when the draft holds word. It runs in a forked reader."""
+    def crash(ctx):
+        if word in ctx.doc.source:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return iter(())
+    return crash
+
+
 def run_case(case, text):
     kw = {"dials": case.get("dials"), "rules": case.get("rules"), "voice_metrics": case.get("voice_metrics")}
+    if "max_findings" in case:
+        kw["max_findings"] = case["max_findings"]
     if "bounded_seconds" in case:
         # U-TIMEOUT comes only from a bounded read.
         return check_text_bounded(expand(text), seconds=case["bounded_seconds"], **kw)
+    if "crash_on" in case:
+        # U-ERROR comes only from a reader that dies. The planted detector runs last, in the forked reader.
+        funcs = detect.FUNCS + [(("U-ERROR",), _crash_on(case["crash_on"]))]
+        with mock.patch.object(detect, "FUNCS", funcs), mock.patch.dict(os.environ, {"PV_WORKER": ""}):
+            return check_text_bounded(expand(text), seconds=20, **kw)
     return check_text(expand(text), **kw)
 
 

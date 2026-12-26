@@ -2,39 +2,32 @@
 
 check_text reads a draft in the calling process and has no time bound. A
 backtracking regex engine cannot be proven linear by testing, so pv itself
-never relies on that. check_text_bounded runs the same read in a child
-process and stops it after limits.check_seconds; the CLI turns that on for
-every check it runs (DEFAULT_BOUNDED), so a draft that cannot be read in
-time gets one U-TIMEOUT block finding and can never pass.
+never relies on that. check_text_bounded reads under limits.check_seconds,
+and every read a pv command makes goes through it or through bound.Read
+(bound describes exactly what the limits guarantee). A draft that cannot be
+read in time gets one U-TIMEOUT block finding and cannot pass.
 """
 
 import bisect
 import copy
 import hashlib
 import json
-import mmap
-import os
-import pickle
-import select
-import signal
-import struct
-import time
 import traceback
 
-from . import detect
-from . import segment as segment_mod
+from . import bound, detect
 from .detect import SEV_RANK, Ctx, Hit, load_json, run_detectors
 from .safetext import visible
 from .segment import segment
 
 EXCERPT_MAX = 90
 
-# When True, check_with_voice and the voice store's own reads go through check_text_bounded. The pv
-# CLI sets it at startup; library callers get plain check_text unless they ask for the bound.
+# When True, check_with_voice goes through check_text_bounded. Every pv worker sets it (see bound);
+# library callers get plain check_text unless they ask for the bound.
 DEFAULT_BOUNDED = False
 CHECK_SECONDS = 20  # the shipped limits.check_seconds
 CHECK_SECONDS_RANGE = (2, 120)
 TIMEOUT_EXCERPT = 120
+MAX_FINDINGS = 20000
 
 
 def default_dials():
@@ -84,17 +77,29 @@ def excerpt_span(doc, h):
         b = max(b, h.end)
     else:
         a, b = u.start, max(u.end, h.end)
-    if b - a <= EXCERPT_MAX:
+    # Lengths are measured with every run of blanks as one character (see segment.Squeeze), so a draft
+    # wrapped at any width gets the excerpt of the same draft on one line.
+    sq = doc.squeeze
+    if sq.at(b) - sq.at(a) <= EXCERPT_MAX:
         return a, b
-    span = h.end - h.start
-    pad = max(0, (EXCERPT_MAX - span) // 2)
-    s = max(a, h.start - pad)
-    e = min(b, max(h.end, s + EXCERPT_MAX))
+    hs, he = sq.at(h.start), sq.at(h.end)
+    pad = max(0, (EXCERPT_MAX - (he - hs)) // 2)
+    s0, e0 = sq.lo(hs - pad), sq.hi(he + pad)
+    s = max(a, s0)
+    e = min(b, max(h.end, sq.hi(sq.at(s) + EXCERPT_MAX)))
     src = doc.source
-    while s > a and not src[s - 1].isspace() and s > h.start - pad - 15:
+    while s > a and not src[s - 1].isspace() and s > s0 - 15:
         s -= 1
-    while e < b and not src[e].isspace() and e < h.end + pad + 15:
+    while e < b and not src[e].isspace() and e < e0 + 15:
         e += 1
+    # A cut never starts or ends inside the markup between two lines of a block, such as a quote's '>'.
+    gaps = doc.gaps
+    i = bisect.bisect_right(gaps, (s, len(src) + 1)) - 1
+    if i >= 0 and gaps[i][0] <= s < gaps[i][1]:
+        s = min(gaps[i][1], e)
+    i = bisect.bisect_left(gaps, (e, -1)) - 1
+    if i >= 0 and gaps[i][0] < e <= gaps[i][1]:
+        e = max(gaps[i][0], s)
     return s, e
 
 
@@ -161,8 +166,9 @@ def read_draft(path):
 class CheckResult:
     """The findings of one read.
 
-    doc is the segmented draft, or None when a bounded read ran out of time
-    (timed_out is then True). warnings and units_read work either way.
+    doc is the segmented draft, or None when the read ran in a worker of its
+    own or did not finish (timed_out is then True). warnings and units_read
+    work either way.
     """
 
     def __init__(self, doc, findings, path=None, hits=None, source_sha=None, text=None, warnings=None,
@@ -349,16 +355,19 @@ def _number(parts):
 
 def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, lines=None, path=None,
                lexicon=None, habits=None, include_quotes=False, habits_for=None, source_sha=None,
-               _on_doc=None, _on_part=None):
-    """Check text and return a CheckResult. This read has no time bound (see check_text_bounded).
+               max_findings=None, quotes_as_prose=None, _on_doc=None, _on_part=None):
+    """Check text and return a CheckResult. This read has no time bound of its own (see check_text_bounded).
 
     dials are merged over the shipped defaults. rules default to the shipped
     universal rules when None. lines is an optional (first, last) filter.
     habits is a corpus profile from Store.habit_profile; with it the author's
-    own habits are never reported above candidate. _on_doc and _on_part are
-    for check_text_bounded, which streams the read from its child process.
+    own habits are never reported above candidate. max_findings (default
+    MAX_FINDINGS) caps the findings; past it the rest are counted and one
+    U-FLOOD block finding says where the read stopped. quotes_as_prose names
+    blockquotes to read as the draft's own prose (see segment.segment). _on_doc
+    and _on_part let a bounded read stream what it has finished.
     """
-    doc = segment(text)
+    doc = segment(text, quotes_as_prose=quotes_as_prose)
     if _on_doc is not None:
         _on_doc(doc)
     merged = deep_merge(default_dials(), dials or {})
@@ -371,53 +380,39 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
         parts.extend(part)
         if _on_part is not None and part:
             _on_part(part)
-    run_detectors(ctx, only, on_group=group_done)
+    cap = MAX_FINDINGS if max_findings is None else max_findings
+    flood = run_detectors(ctx, only, on_group=group_done, limit=cap)
+    if flood.dropped:
+        line = doc.line_of(flood.first_dropped)
+        a, b = _line_span(text, line)
+        msg = ("pv kept %s findings and stopped reading at the next one, at line %d; the draft may hold many "
+               "more" % (format(cap, ","), line))
+        part = [_stop_row(text, "U-FLOOD", msg, "fix the findings pv listed and check again", line, a, b)]
+        parts.extend(part)
+        if _on_part is not None:
+            _on_part(part)
     kept, findings = _number(parts)
     return CheckResult(doc, findings, path, kept, source_sha)
 
 
 def check_seconds(dials=None):
     """limits.check_seconds from dials over the shipped defaults, held to CHECK_SECONDS_RANGE."""
-    v = (dials or {}).get("limits", {}).get("check_seconds") if isinstance(dials, dict) else None
+    return _limit(dials, "check_seconds", CHECK_SECONDS, CHECK_SECONDS_RANGE)
+
+
+def command_seconds(dials=None):
+    """limits.command_seconds from dials over the shipped defaults, held to COMMAND_SECONDS_RANGE."""
+    return _limit(dials, "command_seconds", bound.COMMAND_SECONDS, bound.COMMAND_SECONDS_RANGE)
+
+
+def _limit(dials, key, fallback, rng):
+    v = (dials or {}).get("limits", {}).get(key) if isinstance(dials, dict) else None
     if v is None:
-        v = default_dials().get("limits", {}).get("check_seconds", CHECK_SECONDS)
+        v = default_dials().get("limits", {}).get(key, fallback)
     if isinstance(v, bool) or not isinstance(v, (int, float)):
-        v = CHECK_SECONDS
-    lo, hi = CHECK_SECONDS_RANGE
+        v = fallback
+    lo, hi = rng
     return min(max(float(v), lo), hi)
-
-
-def _send(fd, obj):
-    data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-    view = memoryview(struct.pack("!Q", len(data)) + data)
-    while view:
-        view = view[os.write(fd, view):]
-
-
-def _child(fd, text, kw, progress):
-    """The read in the child process. Never returns."""
-    global DEFAULT_BOUNDED
-    code = 0
-    try:
-        DEFAULT_BOUNDED = False
-        segment_mod.PROGRESS = progress
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-
-        def on_doc(doc):
-            _send(fd, ("doc", len(doc.units), list(doc.warnings)))
-        res = check_text(text, _on_doc=on_doc, _on_part=lambda part: _send(fd, ("part", part)), **kw)
-        _send(fd, ("done", res))
-    except BaseException as e:  # noqa: BLE001, everything is reported to the parent
-        code = 1
-        try:
-            try:
-                _send(fd, ("raise", e))
-            except Exception:  # noqa: BLE001, an exception that does not pickle
-                _send(fd, ("error", traceback.format_exc()))
-        except BaseException:  # noqa: BLE001
-            pass
-    finally:
-        os._exit(code)
 
 
 def _line_span(text, line):
@@ -435,104 +430,197 @@ def _line_span(text, line):
     return a, b
 
 
-def _timeout_result(text, seconds, line, parts, units, warnings, path, source_sha):
-    a, b = _line_span(text, max(1, line))
+def _stop_row(text, code, msg, fix, line, a, b):
+    """The (sort key, hit, finding) of a finding about the read itself, at line, cut to TIMEOUT_EXCERPT."""
     e = min(b, a + TIMEOUT_EXCERPT)
     while e < b and e < a + TIMEOUT_EXCERPT + 30 and not text[e].isspace():
         e += 1
-    msg = ("pv could not read this draft in %s seconds; the last unit it started was at line %d"
-           % (("%g" % seconds), line))
-    fix = "break that line up or fence it"
-    h = Hit("U-TIMEOUT", "block", a, e, msg, fix, whole=True)
-    f = {"id": None, "instrument": "check", "code": "U-TIMEOUT", "rule_id": None, "severity": "block",
+    h = Hit(code, "block", a, e, msg, fix, whole=True)
+    f = {"id": None, "instrument": "check", "code": code, "rule_id": None, "severity": "block",
          "line": line, "end_line": line, "excerpt": text[a:e], "message": msg, "fix_hint": fix,
          "start": a, "end": e}
-    # Findings already complete are kept in draft order, keyed by their offsets in the file (the U-TIMEOUT
-    # hit has no normalized offsets, since the segmented draft never reached this process).
-    rows = [((f2["start"], f2["code"], f2["end"]), h2, f2) for _, h2, f2 in parts]
-    rows.append(((a, "U-TIMEOUT", e), h, f))
+    return (a, code, e), h, f
+
+
+def stopped_result(text, code, msg, fix, line, rows=(), units=0, warnings=(), path=None, source_sha=None,
+                   timed_out=True):
+    """A CheckResult for a read that did not finish, with the findings in rows and one block finding of code.
+
+    rows are (sort key, hit, finding) of the detectors that had finished,
+    keyed by offsets in text. The new finding sits at line (line 1 when 0).
+    """
+    line = max(1, line)
+    a, b = _line_span(text, line)
+    rows = list(rows) + [_stop_row(text, code, msg, fix, line, a, b)]
     kept, findings = _number(rows)
-    return CheckResult(None, findings, path, kept, source_sha, text=text, warnings=warnings,
-                       units_read=units, timed_out=True)
+    return CheckResult(None, findings, path, kept, source_sha, text=text, warnings=list(warnings),
+                       units_read=units, timed_out=timed_out)
 
 
-def check_text_bounded(text, seconds=None, **kw):
-    """check_text in a child process that is stopped after seconds of wall time.
+def timeout_message(seconds, line):
+    return ("pv could not read this draft in %s seconds; the last unit it started was at line %d"
+            % (("%g" % seconds), max(1, line)))
 
-    seconds defaults to limits.check_seconds of kw["dials"] over the shipped
-    defaults. When the read finishes in time the result is the one check_text
-    gives. When it does not, the child is killed and the result holds every
-    finding of the detectors that had finished, plus one U-TIMEOUT block
-    finding that names the line the reader had reached, so the draft fails.
-    Where the platform cannot fork, the read runs in this process without a
-    bound and the result carries a warning that says so.
+
+TIMEOUT_FIX = "break that line up or fence it"
+
+
+def check_text_bounded(text, seconds=None, label=None, **kw):
+    """check_text with a time limit of seconds (limits.check_seconds of kw["dials"] by default).
+
+    When the read finishes in time the findings are the ones check_text
+    gives. When it does not, the result holds the findings of every detector
+    that had finished, plus one U-TIMEOUT block finding that names the line
+    the reader had reached, so the draft cannot pass; timed_out is then
+    True and doc None.
+
+    Inside a pv worker (every pv command runs in one, see bound) the read
+    runs in that worker and doc is the segmented draft. Anywhere else the
+    read runs in a worker of its own, which is stopped GRACE seconds after
+    the limit if it has not stopped itself. doc is None then. A worker that
+    dies without a result gives one U-ERROR block finding instead.
+    label names the text in a message about the read (the path by default).
     """
     if seconds is None:
         seconds = check_seconds(kw.get("dials"))
-    # What every read loads once (the lexicon and its compiled patterns) is loaded here, before the fork,
-    # so it stays loaded in this process and the next bounded read does not pay for it again.
-    if kw.get("lexicon") is None:
-        detect.load_lexicon()
-    if not hasattr(os, "fork"):
-        res = check_text(text, **kw)
-        res.warnings.append("this platform cannot fork, so the read had no time bound")
-        return res
-    shared = mmap.mmap(-1, 8)
-    progress = memoryview(shared).cast("i")
-    progress[0] = 1
-    r, w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r)
-        _child(w, text, kw, progress)
-    os.close(w)
-    deadline = time.monotonic() + seconds
-    buf = bytearray()
-    parts, units, warnings = [], 0, []
-    result = None
+    label = label or kw.get("path") or "the draft"
+    share = kw.pop("_share", False)
+    quotes = kw.get("quotes_as_prose")
+    if quotes and quotes is not True:
+        kw["quotes_as_prose"] = [[int(lo), int(hi)] for lo, hi in quotes]  # a worker gets kw as JSON
+    if bound.in_worker():
+        return _read_here(text, seconds, label, kw, share)
+    return _read_in_worker(text, seconds, label, kw)
+
+
+def _read_here(text, seconds, label, kw, share):
+    parts, info = [], {"units": 0, "warnings": []}
+
+    def on_doc(doc):
+        info["units"], info["warnings"] = len(doc.units), list(doc.warnings)
+
+    def on_part(part):
+        parts.extend(part)
+        if share:
+            _send_rows(bound.emit, part)
+    r = bound.Read(label, seconds)
+    with r:
+        return check_text(text, _on_doc=on_doc, _on_part=on_part, **kw)
+    bound.note_failure(r.stop_message())
+    return stopped_result(text, "U-TIMEOUT", timeout_message(seconds, r.line), TIMEOUT_FIX, r.line, parts,
+                          info["units"], info["warnings"], kw.get("path"), kw.get("source_sha"))
+
+
+ROWS_PER_MESSAGE = 500
+
+
+# The fields a Hit shares with its finding, which a row sends once.
+SHARED = ("code", "severity", "message", "fix_hint", "rule_id")
+
+
+def _row(key, h, f):
+    if all(getattr(h, k) == f[k] for k in SHARED):
+        return [list(key), [h.start, h.end, h.whole, h.key], f]
+    return [list(key), vars(h), f]
+
+
+def _send_rows(emit, part):
+    """The finished findings of one detector, sent to the watching process so a stop can keep them."""
+    for k in range(0, len(part), ROWS_PER_MESSAGE):
+        emit({"t": "part", "rows": [_row(*row) for row in part[k:k + ROWS_PER_MESSAGE]]})
+
+
+def rows_from(message, into, cap=MAX_FINDINGS + 1):
+    """Add the rows of a part message to into, as (sort key, Hit, finding), up to cap plus the read codes."""
+    for key, hd, f in message["rows"]:
+        if len(into) < cap or f["code"] in detect.READ_CODES:
+            if isinstance(hd, list):
+                h = Hit(f["code"], f["severity"], hd[0], hd[1], f["message"], f["fix_hint"], f["rule_id"], hd[2],
+                        hd[3])
+            else:
+                h = Hit(**hd)
+            into.append((tuple(key), h, f))
+
+
+def serve_check(job, emit):
+    """The read of a library check_text_bounded call, inside its worker (see bound.serve)."""
+    kw = dict(job["kw"])
+    if kw.get("lines") is not None:
+        kw["lines"] = tuple(kw["lines"])
+
+    def on_doc(doc):
+        emit({"t": "doc", "units": len(doc.units), "warnings": list(doc.warnings)})
+
+    def on_part(part):
+        _send_rows(emit, part)
+    r = bound.Read(job["label"], job["read_seconds"])
     try:
-        while result is None:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            ready, _, _ = select.select([r], [], [], left)
-            if not ready:
-                continue
-            chunk = os.read(r, 1 << 20)
-            if not chunk:
-                break
-            buf += chunk
-            while len(buf) >= 8:
-                (n,) = struct.unpack("!Q", buf[:8])
-                if len(buf) < 8 + n:
-                    break
-                msg = pickle.loads(bytes(buf[8:8 + n]))
-                del buf[:8 + n]
-                kind = msg[0]
-                if kind == "doc":
-                    units, warnings = msg[1], msg[2]
-                elif kind == "part":
-                    parts.extend(msg[1])
-                elif kind == "done":
-                    result = msg[1]
-                elif kind == "raise":
-                    raise msg[1]
-                else:
-                    raise RuntimeError("the check failed in its child process:\n" + msg[1])
-    finally:
-        line = progress[0]
-        if result is None:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        os.waitpid(pid, 0)
-        os.close(r)
-        progress.release()
-        shared.close()
-    if result is not None:
-        return result
-    return _timeout_result(text, seconds, line, parts, units, warnings, kw.get("path"), kw.get("source_sha"))
+        with r:
+            check_text(job["text"], _on_doc=on_doc, _on_part=on_part, **kw)
+    except Exception as e:  # noqa: BLE001, sent to the caller, which raises it again
+        emit({"t": "raise", "type": type(e).__name__, "module": type(e).__module__, "message": str(e),
+              "trace": traceback.format_exc()})
+        return 1
+    emit({"t": "timeout", "line": r.line} if r.timed_out else {"t": "done"})
+    return 0
+
+
+def _raise_again(msg):
+    import builtins
+    from .voice import PvError
+    cls = PvError if msg["type"] == "PvError" else getattr(builtins, msg["type"], None)
+    exc = None
+    if isinstance(cls, type) and issubclass(cls, Exception):
+        try:
+            exc = cls(msg["message"])
+        except TypeError:  # an exception class that wants other arguments
+            exc = None
+    if exc is not None:
+        raise exc
+    raise RuntimeError("the check failed in its worker:\n" + msg["trace"])
+
+
+def _read_in_worker(text, seconds, label, kw):
+    if kw.get("lexicon") is None:
+        # Loaded here, so a forked worker starts with it and the next read does not load it again.
+        detect.load_lexicon()
+    if not bound.forks():
+        if kw.get("habits_for") is not None or kw.get("lexicon") not in (None, detect.load_lexicon()):
+            raise TypeError("habits_for and a lexicon of your own need a reader that can fork")
+        kw = {k: v for k, v in kw.items() if k != "lexicon"}
+    rows, info, tail = [], {"units": 0, "warnings": []}, {}
+    cap = (MAX_FINDINGS if kw.get("max_findings") is None else kw["max_findings"]) + 1
+
+    def on_message(m):
+        t = m["t"]
+        if t == "doc":
+            info["units"], info["warnings"] = m["units"], m["warnings"]
+        elif t == "part":
+            rows_from(m, rows, cap)
+        else:
+            tail[t] = m
+    job = {"kind": "check", "text": text, "kw": kw, "label": label, "read_seconds": seconds}
+    out = bound.run_job(job, on_message, seconds + bound.GRACE, seconds)
+    if "raise" in tail:
+        _raise_again(tail["raise"])
+    path, sha = kw.get("path"), kw.get("source_sha")
+    if "done" in tail:
+        kept, findings = _number(rows)
+        return CheckResult(None, findings, path, kept, sha, text=text, warnings=info["warnings"],
+                           units_read=info["units"])
+    # A reader that starts late (a fresh interpreter on a busy machine) can meet the job's deadline before its
+    # read's own limit. It says so ("stopped") and exits. That too is this read running out of time.
+    stopped = out.how == "exit" and out.stopped_msg is not None
+    if "timeout" in tail or out.how == "timeout" or stopped:
+        if "timeout" in tail:
+            line = tail["timeout"]["line"]
+        else:
+            line = (out.stopped_msg.get("line") if stopped else out.line) or 0
+        return stopped_result(text, "U-TIMEOUT", timeout_message(seconds, line), TIMEOUT_FIX, line, rows,
+                              info["units"], info["warnings"], path, sha)
+    msg = "pv's reader sent more than pv accepts" if out.how == "flood" else out.crash_message()
+    return stopped_result(text, "U-ERROR", msg, "check again; if it stops again, report the draft", out.line,
+                          rows, info["units"], info["warnings"], path, sha)
 
 
 def check_with_voice(text, store=None, habits=True, voice_rules=True, bounded=None, **kw):
@@ -545,14 +633,21 @@ def check_with_voice(text, store=None, habits=True, voice_rules=True, bounded=No
     only the floor and the detectors at their shipped dials report.
 
     bounded runs the read through check_text_bounded with the store's
-    limits.check_seconds. None means DEFAULT_BOUNDED, which the CLI sets.
+    limits.check_seconds. None means DEFAULT_BOUNDED, which every pv worker
+    sets. With habits True, a corpus file left out of the habits (it could
+    not be read in time, or its read failed) is named in the warnings.
     """
     run = check_text_bounded if (DEFAULT_BOUNDED if bounded is None else bounded) else check_text
+    if run is check_text:
+        kw.pop("_share", None)
     if store is None:
         return run(text, rules=None if voice_rules else [], **kw)
     prof = store.habit_profile() if habits is True else (habits or None)
-    return run(text, dials=store.dials_override(), rules=store.rules(),
-               voice_metrics=store.metrics_values(), habits=prof, **kw)
+    res = run(text, dials=store.dials_override(), rules=store.rules(),
+              voice_metrics=store.metrics_values(), habits=prof, **kw)
+    if habits is True:
+        res.warnings.extend(store.habit_notes())
+    return res
 
 
 def explain(code=None):

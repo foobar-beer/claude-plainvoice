@@ -14,6 +14,7 @@ import json
 import random
 from pathlib import Path
 
+from .bound import run_read
 from .check import check_with_voice, display_excerpt
 from .detect import metric_sentences
 from .segment import normalize_ws, segment
@@ -111,7 +112,7 @@ def false_alarms(store):
     for e, text in store.corpus_texts():
         files += 1
         seen = {}
-        # The segmented text is built where the judge runs, which is the child process of a bounded read.
+        # The judge runs inside the check's own read, so segmenting here is under the same limit.
         docs = []
 
         def judge(h, name=e["file"], text=text, seen=seen, docs=docs):
@@ -141,9 +142,9 @@ def false_alarms(store):
             "warns_per_1000": per(len(warns)), "candidates_per_1000": per(cands)}
 
 
-def _side(text, store, habits):
+def _side(text, store, habits, label):
     fs = isolated_findings(text, store, habits=habits)
-    words = max(segment(text).word_count(), 1)
+    words = max(run_read(label, segment, text).word_count(), 1)
     bw = sum(1 for f in fs if f["severity"] in ("block", "warn"))
     cand = len(fs) - bw
     return {"words": words, "block_warn": bw, "candidates": cand,
@@ -159,8 +160,8 @@ def pair_direction(store, pairs):
     out = []
     for p in pairs:
         habits = store.habit_profile(leave_out=p["own"])
-        m = _side(p["machine"], store, habits)
-        o = _side(p["own"], store, habits)
+        m = _side(p["machine"], store, habits, "the machine side of pair %s" % p["id"])
+        o = _side(p["own"], store, habits, "the own side of pair %s" % p["id"])
         diff = round(m["bw_per_100"] - o["bw_per_100"], 2)
         out.append({"id": p["id"], "machine": m, "own": o, "diff": diff,
                     "cand_diff": round(m["cand_per_100"] - o["cand_per_100"], 2)})
@@ -176,7 +177,8 @@ def report(store):
     pairs = [i for i in items if i["_kind"] == "pair"]
     held = [i for i in items if i.get("split") == "heldout"]
     dev = [i for i in items if i.get("split") == "dev"]
-    corpus_sentences = sum(len(metric_sentences(segment(t))) for _, t in store.corpus_texts())
+    corpus_sentences = sum(len(metric_sentences(run_read("corpus file %s" % e["file"], segment, t)))
+                           for e, t in store.corpus_texts())
     labels = {}
     for i in items:
         labels.setdefault(primary_label(i), {"heldout": 0, "dev": 0})[i.get("split", "dev")] += 1
@@ -194,6 +196,7 @@ def report(store):
         "sizes": {"items": len(items), "flags": len(items) - len(pairs), "pairs": len(pairs),
                   "heldout": len(held), "dev": len(dev), "labels": labels,
                   "corpus_files": len(store.eligible_corpus()), "corpus_sentences": corpus_sentences},
+        "warnings": store.habit_notes(),
     }
 
 
@@ -204,6 +207,8 @@ def _label_order(rows):
 def render(rep):
     L = []
     L.append("plainvoice eval for %s" % rep["voice"])
+    for w in rep.get("warnings") or []:
+        L.append("warning: %s" % w)
     L.append("")
     L.append("1. Prospective capture (recorded when the author flagged each line, never recomputed)")
     L.append("   the headline is the catch beyond R-SHORT; any code includes a short-line hit that proves little")
@@ -298,7 +303,7 @@ def _corpus_runs(store):
     """Runs of one to four consecutive sentences inside one corpus paragraph."""
     runs = []
     for e, text in store.corpus_texts():
-        doc = segment(text)
+        doc = run_read("corpus file %s" % e["file"], segment, text)
         for b in doc.blocks:
             if b.kind not in ("paragraph", "list-item", "blockquote"):
                 continue
@@ -326,7 +331,7 @@ def reader_doc(store, seed=1729, fill=None):
     planted = []
     for i in items:
         text = normalize_ws(_item_text(i))
-        doc = segment(text)
+        doc = run_read("held-out item %s" % i["id"], segment, text)
         planted.append({"kind": "planted", "ref": i["id"], "label": primary_label(i), "text": text,
                         "sentences": max(1, len(doc.units)), "words": doc.word_count()})
     if not planted:
@@ -371,7 +376,38 @@ def reader_doc(store, seed=1729, fill=None):
     return doc, key
 
 
+def _key_problem(key):
+    """Why key is not a reader key as reader_doc writes one, or None."""
+    if not isinstance(key, dict):
+        return "the key is not a JSON object"
+    for f in ("planted", "corpus"):
+        if not isinstance(key.get(f), int) or isinstance(key.get(f), bool):
+            return "the key has no whole number under %r" % f
+    if not isinstance(key.get("items"), list):
+        return "the key has no list under 'items'"
+    for n, it in enumerate(key["items"]):
+        where = "item %d of the key" % n
+        if not isinstance(it, dict):
+            return "%s is not a JSON object" % where
+        if it.get("kind") not in ("planted", "corpus"):
+            return "%s has kind %s, not planted or corpus" % (where, json.dumps(it.get("kind"))[:40])
+        for f in ("line", "end_line"):
+            if not isinstance(it.get(f), int) or isinstance(it.get(f), bool) or it[f] < 1:
+                return "%s has no line number under %r" % (where, f)
+        if it["end_line"] < it["line"]:
+            return "%s ends before it starts" % where
+        if it["kind"] == "planted" and not isinstance(it.get("label"), (str, type(None))):
+            return "%s has a label that is not text" % where
+    return None
+
+
 def score_reader(key, artifact):
+    """Score a reader artifact against a key from reader_doc. A key or artifact of another shape is a PvError."""
+    problem = _key_problem(key)
+    if problem:
+        raise PvError("%s; give the key file pv eval reader-doc wrote" % problem)
+    if not isinstance(artifact, dict) or not isinstance(artifact.get("findings", []), (list, type(None))):
+        raise PvError("the artifact is not a JSON object with a list under 'findings'")
     findings = artifact.get("findings") or []
     flagged_lines = set()
     for f in findings:
@@ -388,7 +424,7 @@ def score_reader(key, artifact):
         hit = bool(span & flagged_lines)
         hits[it["kind"]] += hit
         if it["kind"] == "planted":
-            r = per_label.setdefault(it["label"] or NO_LABEL, [0, 0])
+            r = per_label.setdefault(it.get("label") or NO_LABEL, [0, 0])
             r[0] += hit
             r[1] += 1
     stray = sorted(flagged_lines - item_lines)

@@ -39,7 +39,8 @@
   },
   "severity": {},
   "limits": {
-    "check_seconds": 20
+    "check_seconds": 20,
+    "command_seconds": 60
   },
   "facts": {
     "connective_max_share": 0.10,

@@ -193,7 +193,7 @@ def check_listing(ctx):
     if lines:
         lines.append("")
     lines += ["%d block" % c["block"], "%d warn" % c["warn"], "%d candidate" % c["candidate"],
-              "%d units read" % len(res.doc.units)]
+              "%d units read" % res.units_read]
     return "\n".join(lines)
 
 

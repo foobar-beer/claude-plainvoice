@@ -78,64 +78,90 @@ def compute_units(doc, short_words=8):
 
 
 def compute_docs(docs, short_words=8):
-    return _compute([(d, metric_sentences(d)) for d in docs], short_words)
+    return finish([gather(d, short_words) for d in docs], short_words)
 
 
 def _compute(pairs, short_words):
+    return finish([gather(doc, short_words, ss) for doc, ss in pairs], short_words)
+
+
+def gather(doc, short_words=8, ss=None):
+    """What the metrics count in one segmented Doc. finish turns a list of these into the metrics.
+
+    A command that measures many files gathers each one under a read of
+    its own, so a file that is slow to measure is named by its read.
+    """
     lex = load_lexicon()
+    ss = metric_sentences(doc) if ss is None else ss
     lens = []
     para_counts = []
     runs_max = 0
     counts = dict(paren=0, ell=0, hyph=0, q=0, rather=0, instead=0, fp=0, num=0, spelled=0,
                   overt=0, zero=0, comma_and=0)
     joiners = {j: 0 for j in JOINERS}
-    for doc, ss in pairs:
-        run = 0
-        prev = None
-        flow = {u.n: brk for u, brk in doc.flow()}
-        per_para = {}
-        for u in ss:
-            mt = doc.masked[u.start:u.end]
-            lens.append(u.words)
-            per_para[u.para] = per_para.get(u.para, 0) + 1
-            # Units of one block continue each other; otherwise the flow decides.
-            brk = False if prev is not None and u.block == prev.block else flow.get(u.n, True)
-            if brk and prev is not None:
-                run = 0
-            if u.words <= short_words:
-                run += 1
-                runs_max = max(runs_max, run)
-            else:
-                run = 0
-            prev = u
-            depth_pairs = 0
-            stack = 0
-            for c in mt:
-                if c == "(":
-                    stack += 1
-                elif c == ")" and stack:
-                    stack -= 1
-                    depth_pairs += 1
-            counts["paren"] += depth_pairs
-            counts["ell"] += len(RE_ELLIPSIS.findall(mt))
-            counts["hyph"] += len(RE_SPACED_HYPHEN.findall(mt))
-            if u.text.rstrip("*_)\"' ").endswith("?"):
-                counts["q"] += 1
-            counts["rather"] += len(RE_RATHER.findall(mt))
-            counts["instead"] += len(RE_INSTEAD.findall(mt))
-            if FIRST_PERSON.search(mt):
-                counts["fp"] += 1
-            toks = [t.lower() for t in RE_TOK.findall(mt)]
-            for j in JOINERS:
-                joiners[j] += toks.count(j)
-            counts["num"] += len(RE_NUMBER.findall(mt))
-            counts["spelled"] += sum(1 for t in toks if t in lex.number_words
-                                     or (("-" in t) and all(p in lex.number_words or p == "one"
-                                                            for p in t.split("-"))))
-            counts["overt"] += overt_relatives(mt)
-            counts["zero"] += len(zero_relatives(mt))
-            counts["comma_and"] += len(RE_COMMA_AND.findall(mt))
-        para_counts.extend(per_para.values())
+    run = 0
+    prev = None
+    flow = {u.n: brk for u, brk in doc.flow()}
+    per_para = {}
+    for u in ss:
+        mt = doc.masked[u.start:u.end]
+        lens.append(u.words)
+        per_para[u.para] = per_para.get(u.para, 0) + 1
+        # Units of one block continue each other; otherwise the flow decides.
+        brk = False if prev is not None and u.block == prev.block else flow.get(u.n, True)
+        if brk and prev is not None:
+            run = 0
+        if u.words <= short_words:
+            run += 1
+            runs_max = max(runs_max, run)
+        else:
+            run = 0
+        prev = u
+        depth_pairs = 0
+        stack = 0
+        for c in mt:
+            if c == "(":
+                stack += 1
+            elif c == ")" and stack:
+                stack -= 1
+                depth_pairs += 1
+        counts["paren"] += depth_pairs
+        counts["ell"] += len(RE_ELLIPSIS.findall(mt))
+        counts["hyph"] += len(RE_SPACED_HYPHEN.findall(mt))
+        if u.text.rstrip("*_)\"' ").endswith("?"):
+            counts["q"] += 1
+        counts["rather"] += len(RE_RATHER.findall(mt))
+        counts["instead"] += len(RE_INSTEAD.findall(mt))
+        if FIRST_PERSON.search(mt):
+            counts["fp"] += 1
+        toks = [t.lower() for t in RE_TOK.findall(mt)]
+        for j in JOINERS:
+            joiners[j] += toks.count(j)
+        counts["num"] += len(RE_NUMBER.findall(mt))
+        counts["spelled"] += sum(1 for t in toks if t in lex.number_words
+                                 or (("-" in t) and all(p in lex.number_words or p == "one"
+                                                        for p in t.split("-"))))
+        counts["overt"] += overt_relatives(mt)
+        counts["zero"] += len(zero_relatives(mt))
+        counts["comma_and"] += len(RE_COMMA_AND.findall(mt))
+    para_counts.extend(per_para.values())
+    return {"lens": lens, "paras": para_counts, "runs_max": runs_max, "counts": counts, "joiners": joiners}
+
+
+def finish(parts, short_words=8):
+    """The metrics of the Docs gathered into parts (see gather), with short_words as gather had it."""
+    lens, para_counts, runs_max = [], [], 0
+    counts = dict(paren=0, ell=0, hyph=0, q=0, rather=0, instead=0, fp=0, num=0, spelled=0,
+                  overt=0, zero=0, comma_and=0)
+    joiners = {j: 0 for j in JOINERS}
+    for g in parts:
+        lens.extend(g["lens"])
+        para_counts.extend(g["paras"])
+        runs_max = max(runs_max, g["runs_max"])
+        for k, v in g["counts"].items():
+            counts[k] += v
+        for k, v in g["joiners"].items():
+            joiners[k] += v
     n = len(lens)
     words = sum(lens)
     srt = sorted(lens)

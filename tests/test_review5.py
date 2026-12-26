@@ -3,7 +3,6 @@
 import contextlib
 import io
 import json
-import os
 import tempfile
 import time
 import unittest
@@ -28,7 +27,6 @@ def _rules(*extra):
     return default_rules() + list(extra)
 
 
-@unittest.skipUnless(hasattr(os, "fork"), "the bound needs fork")
 class Bounded(unittest.TestCase):
     def test_a_read_that_finishes_is_the_same_as_check_text(self):
         texts = [expand(t) for c in load_cases().values() for t in c["pos"][:2] + c["neg"][:1]]
@@ -105,7 +103,6 @@ class Bounded(unittest.TestCase):
         self.assertFalse(C.DEFAULT_BOUNDED)
 
 
-@unittest.skipUnless(hasattr(os, "fork"), "the bound needs fork")
 class BoundedCli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -190,8 +187,9 @@ class SlowInputs(unittest.TestCase):
                 self.assertIsNone(S.RE_HTML_LINE.match(line))
 
     def test_links_and_footnotes_mask_as_before(self):
+        # A link title is text a reader sees, so it stays (test_review7.Segmenter covers it).
         doc = S.segment("See [the docs](https://x.org/a \"Title\") and [b]( <https://u.org> ) and a note[^1].")
-        self.assertEqual(" ".join(doc.masked.split()), "See the docs and b and a note .")
+        self.assertEqual(" ".join(doc.masked.split()), "See the docs \"Title\" and b and a note .")
         self.assertIn(S.URL_CH, S.segment("Mail <https://example.com/x> now.").masked)
 
 
@@ -201,7 +199,9 @@ class TooLongSeverity(unittest.TestCase):
         return res, [f for f in res.findings if f["code"] == "U-TOOLONG"]
 
     def test_glued_prose_blocks(self):
-        glued = " ".join(["the parser reads every line, writes it out. then it stops"] * 400)
+        # A paragraph that opens in lowercase ends a sentence at '. then' (see segment._sentence_spans), so
+        # this one opens with a capital.
+        glued = "The " + " ".join(["parser reads every line, writes it out. then it stops"] * 400)
         res, found = self._toolong(glued)
         self.assertEqual([f["severity"] for f in found], ["block"])
         self.assertIn("of prose run together as one unit", found[0]["message"])

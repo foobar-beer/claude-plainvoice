@@ -23,7 +23,7 @@ from plainvoice import piece as PC
 from plainvoice.voice import PvError
 from test_consistency import in_process
 from test_piece import _forge
-from test_review6 import Base, quiet
+from test_piece_review6 import Base, quiet
 
 HOLDS = "the draft holds only what pv reads"
 CODE = "code assets hold code"
@@ -119,8 +119,8 @@ class Constructs(_Base):
 
     def test_the_eighth_reviews_constructs(self):
         """Code assets, front matter, invisible characters and images. A case is refused when the condition "the
-        draft holds only what pv reads" or "code assets hold code" fails on it, else mapped when a unit of the
-        fact map holds the claim. Anything else is a leak."""
+        draft holds only what pv reads", "no text inside HTML blocks" or "code assets hold code" fails on it,
+        else mapped when a unit of the fact map holds the claim. Anything else is a leak."""
         self.add_code_asset(content=X.CODE_CONTENT)
         brief = self.k.piece.brief()
         tally, leaks = collections.Counter(), []
@@ -128,7 +128,7 @@ class Constructs(_Base):
         for name, text, needle, _ in cases:
             d = self.put(text)
             sc, problems = PC.draft_problems(d, brief)
-            if problems or [a for a in sc.code_assets if PC.fence_mismatch(a, brief)]:
+            if problems or d.html_text() or [a for a in sc.code_assets if PC.fence_mismatch(a, brief)]:
                 cls = "refused"
             else:
                 cls = classify(d, brief, needle)[0]
@@ -374,8 +374,14 @@ class FrontMatter(_Base):
 
 class VisibleText(_Base):
     def test_image_and_reference_titles_fail_unless_mapped(self):
+        # pv segment makes an image's title a caption unit (core round 8), so the fact reader maps it. An image
+        # that is no asset of the brief is refused before its title counts.
+        text = B.replace("../img/angle.png)", '../img/angle.png "' + CLAIM + '")', 1)
+        d = self.put(text)
+        self.assertEqual(self.problems(text), [])
+        self.assertEqual([u.kind for u in d.map_units() if CLAIM in u.text], ["caption"])
         msgs = self.problems(B + '\n![A stone](../img/angle.png "' + CLAIM + '")\n')
-        self.assertTrue([m for m in msgs if 'gives an image or link the title "Every whetstone' in m], msgs)
+        self.assertTrue([m for m in msgs if "shows an image that is no asset of the brief" in m], msgs)
         # Inside a sentence the title is part of the unit, so the fact reader maps it.
         text = B + '\nSee [the notes](../docs/whetstone-notes.md "' + CLAIM + '") first.\n'
         self.assertEqual(self.problems(text), [])
@@ -845,15 +851,49 @@ class ReadCodes(_Base):
     def test_every_read_code_is_named(self):
         dials = PC.voice_dials(self.k.store)
         secs = "%g" % C.check_seconds(dials)
+        # U-ERROR and U-FLOOD come from real reads below; these two stand in for codes with their own tests.
         for code, said in (("U-TIMEOUT", "pv could not read the draft in %s seconds" % secs),
-                           ("U-TOOLONG", "a unit too long for pv to read as prose"),
-                           ("U-ERROR", "pv's reader stopped before it finished the draft"),
-                           ("U-FLOOD", "pv found more than it could list and stopped listing")):
+                           ("U-TOOLONG", "a unit too long for pv to read as prose")):
             with self.subTest(code=code):
                 res = FakeResult([{"code": code, "severity": "block", "line": 5},
                                   {"code": "R-DASH", "severity": "warn", "line": 2}])
                 self.assertEqual(PC.check_counts_detail(res, res.counts(), dials),
                                  "1 block: %s at line 5, %s; 1 warn, 0 candidate" % (code, said))
+
+    def test_a_real_flood_is_named(self):
+        # A read that finds more than pv lists: core gives a real U-FLOOD block finding past max_findings.
+        dials = PC.voice_dials(self.k.store)
+        d = self.put(B.replace("Ten minutes is plenty.", "Ten minutes is plenty. Here's the thing. It is a game "
+                                                         "changer, a real game changer."))
+        res = PC.piece_check(d, self.k.store, self.k.piece.brief(), max_findings=1)
+        flood = [f for f in res.findings if f["code"] == "U-FLOOD"]
+        self.assertEqual(len(flood), 1, res.findings)
+        self.assertEqual(flood[0]["severity"], "block")
+        self.assertTrue(PC.check_counts_detail(res, res.counts(), dials).startswith(
+            "%d block: U-FLOOD at line %d, pv found more than it could list and stopped listing"
+            % (res.counts()["block"], flood[0]["line"])), PC.check_counts_detail(res, res.counts(), dials))
+        with self.assertRaises(PC.ReadIncomplete):
+            PC.require_full_read(res, "the facts reader pack")
+
+    def test_a_real_reader_crash_is_named(self):
+        # The reader's worker dies mid-read: core gives a real U-ERROR block finding and the gate names it.
+        real = C.run_detectors
+
+        def crash(*a, **kw):
+            os._exit(9)
+        self.k.store.habit_profile()
+        C.run_detectors = crash
+        try:
+            d = self.put(B + "\nOne more line for the crash.\n")
+            res = PC.piece_check(d, self.k.store, self.k.piece.brief())
+            conds, _ = self.gate()
+        finally:
+            C.run_detectors = real
+        self.assertEqual([f["code"] for f in res.findings if f["severity"] == "block"], ["U-ERROR"])
+        self.assertRegex(conds[CHECK].detail, r"^1 block: U-ERROR at line \d+, pv's reader stopped before it "
+                                              r"finished the draft; 0 warn, 0 candidate$")
+        with self.assertRaises(PC.ReadIncomplete):
+            PC.require_full_read(res, "the facts reader pack")
 
     def test_the_gate_names_a_timeout(self):
         real = C.run_detectors

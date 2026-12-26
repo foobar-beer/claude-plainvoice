@@ -516,7 +516,7 @@ def in_process(argv):
 class PlantedPayload(unittest.TestCase):
     """Every string of the brief, one at a time, holds a payload validation lets through. It must reach every
     pack and every text command only through printable and never start a line of its own. In a pack it sits inside
-    a fenced block. A payload with a hidden character never gets that far: test_review6 shows every command
+    a fenced block. A payload with a hidden character never gets that far: test_piece_review6 shows every command
     refuses the brief."""
 
     def test_every_brief_field_reaches_output_only_through_printable(self):

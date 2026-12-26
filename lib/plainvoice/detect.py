@@ -15,9 +15,9 @@ Three bounds hold whatever a pattern does. The segmenter collapses every
 run of more than segment.MAX_SPACE_RUN blanks inside a line (see segment).
 A unit longer than segment.MAX_UNIT characters is not read by any prose
 detector. It gets one U-TOOLONG finding, while the floor rules and the
-author's ban rules still scan it (the ban rules window by window). And pv
-runs every read under a time limit (check.check_text_bounded), so a pattern
-that turns out slow costs a U-TIMEOUT block, never a hang.
+author's ban rules still scan it (the ban rules window by window). And
+every pv command runs under time limits (see bound), so a pattern that
+turns out slow stops its read at the limit instead of hanging pv.
 
 The test suite also runs every pattern in the library and the lexicon
 against inputs built from the pattern's own parse tree (tests/test_linear.py)
@@ -35,7 +35,7 @@ from dataclasses import replace as dc_replace
 from pathlib import Path
 
 from . import segment as _segment
-from .segment import CJK, MAX_UNIT, PLACEHOLDERS
+from .segment import CJK, MAX_UNIT, PLACEHOLDERS, Squeeze
 from .segment import _sentence_spans as seg_sentence_spans
 from .segment import count_words as seg_count_words
 
@@ -48,7 +48,6 @@ RE_NONSPACE = re.compile(r"\S")
 RE_DIGIT = re.compile(r"\d")
 RE_CVC_END = re.compile(r"[^aeiou][aeiou][bdgmnpt]$")
 RE_TEMPER_COMPOUND = re.compile(r"-(?:tempered|minded|hearted|natured|spirited|willed)$")
-RE_VERB_TRIAD = re.compile(r"^(?P<a>[^,;:]+?),\s+(?P<b>[^,;:]+?),?\s+(?:and|or)\s+(?P<c>[^,;:]+)$")
 
 SEVERITIES = ("block", "warn", "candidate")
 # Below this many corpus sentences a measured voice rate is too thin to judge against.
@@ -57,7 +56,9 @@ SEV_RANK = {"off": -1, "candidate": 0, "warn": 1, "block": 2}
 # dials.severity may set a code to any of these; off drops its findings.
 OVERRIDE_SEVERITIES = ("block", "warn", "candidate", "off")
 # Codes whose findings are always block, whatever a dial or rule says.
-LOCKED_BLOCK = ("F-DASH", "F-ATTR", "U-TIMEOUT")
+LOCKED_BLOCK = ("F-DASH", "F-ATTR", "U-TIMEOUT", "U-ERROR", "U-FLOOD")
+# Findings about the read itself. They fail a draft, but they never count as catching a flagged line.
+READ_CODES = ("U-TIMEOUT", "U-ERROR", "U-TOOLONG", "U-FLOOD")
 DEFAULTS_DIR = Path(__file__).resolve().parents[2] / "defaults"
 
 # A word, or a single CJK character, which counts as a word of its own.
@@ -207,11 +208,146 @@ def load_lexicon(path=None):
     return _LEX_CACHE[key]
 
 
+def _space_at(src, i, verbose):
+    """The length of a literal space written at src[i] (' ' or an escaped one), or 0."""
+    if src[i] == " " and not verbose:
+        return 1
+    if src.startswith("\\ ", i):
+        return 2
+    return 0
+
+
+RE_COUNTED_QUANT = re.compile(r"\{\d*(?:,\d*)?\}")
+
+
+def _quantified(src, i):
+    """True when a quantifier starts at src[i]."""
+    return i < len(src) and (src[i] in "?*+" or bool(RE_COUNTED_QUANT.match(src, i)))
+
+
+def _class_end(src, i):
+    """The offset just past the character class that opens at src[i], or -1 when it never closes."""
+    j = i + 1
+    if src.startswith("^", j):
+        j += 1
+    if src.startswith("]", j):
+        j += 1
+    while j < len(src):
+        if src[j] == "\\":
+            j += 2
+            continue
+        if src[j] == "]":
+            return j + 1
+        j += 1
+    return -1
+
+
+def _flex_class(body, negated, quantified):
+    """A character class body with its literal space made to read any blank, or None to keep the class.
+
+    A class repeated by a quantifier takes \\s in place of the space, so a
+    run of blanks is read one character at a time. A class read once becomes
+    an alternation with \\s+, so one class still reads a whole run. A class
+    whose space is an end of a range is kept as it is.
+    """
+    atoms, j = [], 0
+    while j < len(body):
+        step = 2 if body[j] == "\\" else 1
+        atoms.append(body[j:j + step])
+        j += step
+    spaces = [k for k, a in enumerate(atoms) if a in (" ", "\\ ")]
+    if not spaces:
+        return None
+    for k in spaces:
+        if (k + 1 < len(atoms) - 1 and atoms[k + 1] == "-") or (k >= 2 and atoms[k - 1] == "-"):
+            return None
+    rest = "".join(a for k, a in enumerate(atoms) if k not in spaces)
+    if rest[:1] == "]":
+        rest = "\\" + rest
+    if negated or quantified:
+        return "[" + ("^" if negated else "") + "\\s" + rest + "]"
+    if rest[:1] == "^":
+        rest = "\\" + rest
+    return "(?:[" + rest + "]|\\s+)" if rest else "\\s+"
+
+
+def flex_spaces(src, verbose=False):
+    """The pattern src with every literal space made to read any run of blanks.
+
+    A pattern for prose writes a space where words meet. Wrapped text meets
+    them across a line break, a tab or an indent, so 'a testament to' read
+    over 'a testament' at a line end and 'to' on the next line has to match
+    the same. A run of literal spaces becomes \\s+, a space with a quantifier
+    of its own becomes (?:\\s+) with that quantifier and a class holding a
+    space gets \\s (see _flex_class). Inside a lookbehind nothing changes,
+    since a lookbehind must keep a fixed width. In verbose mode only an
+    escaped space is literal, so only that one changes.
+    """
+    out, i, n = [], 0, len(src)
+    behind = []  # one flag per open group, True for a lookbehind
+    while i < n:
+        c = src[i]
+        if c == "[":
+            j = _class_end(src, i)
+            if j < 0:
+                out.append(src[i:])
+                break
+            negated = src.startswith("^", i + 1)
+            body = src[i + 1 + negated:j - 1]
+            new = None if any(behind) else _flex_class(body, negated, _quantified(src, j))
+            out.append(src[i:j] if new is None else new)
+            i = j
+            continue
+        k = _space_at(src, i, verbose)
+        if k and not any(behind):
+            run = 0
+            while i < n and _space_at(src, i, verbose):
+                i += _space_at(src, i, verbose)
+                run += 1
+            if _quantified(src, i):
+                out.append("\\s+" if run > 1 and src[i] in "?*" else "(?:\\s+)")
+                if run > 1 and src[i] in "?*":
+                    i += 1
+                    while i < n and src[i] in "?+":
+                        i += 1
+            else:
+                out.append("\\s+")
+            continue
+        if c == "\\":
+            out.append(src[i:i + 2])
+            i += 2
+            continue
+        if c == "(":
+            behind.append(src.startswith("(?<=", i) or src.startswith("(?<!", i))
+        elif c == ")" and behind:
+            behind.pop()
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def flex_compile(src, flags=0):
+    """re.compile of flex_spaces(src)."""
+    return re.compile(flex_spaces(src, bool(flags & re.X)), flags)
+
+
+def _wb_source(frag, flex=True):
+    """A lexicon fragment with word boundaries, as the source of a case-blind pattern.
+
+    The fragment's spaces read any run of blanks (see flex_spaces). With
+    flex False they stay single spaces, which is the form literal_window
+    measures.
+    """
+    if flex:
+        frag = flex_spaces(frag)
+    if frag.startswith("^"):
+        return r"^[\s\"'(\[]*(" + frag[1:] + r")(?![\w'-])"
+    return r"(?<![\w'\ue000\ue001-])(" + frag + r")(?![\w'-])"
+
+
 def _wb(frag):
     """Compile a lexicon fragment with word boundaries."""
-    if frag.startswith("^"):
-        return re.compile(r"^[\s\"'(\[]*(" + frag[1:] + r")(?![\w'-])", re.I)
-    return re.compile(r"(?<![\w'\ue000\ue001-])(" + frag + r")(?![\w'-])", re.I)
+    return re.compile(_wb_source(frag), re.I)
 
 
 def required_literal(pattern):
@@ -265,30 +401,269 @@ def required_literal(pattern):
     return best.lower() if len(best) >= 3 else ""
 
 
+try:
+    from re import _parser as _sre_parse
+except ImportError:  # Python 3.10
+    import sre_parse as _sre_parse
+
+# The widest match a literal-window scan accepts. A lookaround next to it may read no further either.
+WINDOW_WIDTH = 400
+
+
+def _assert_width(tree):
+    """The widest text any lookaround or anchor in a parsed pattern reads, or None when it has no bound."""
+    widest = 0
+    for op, av in tree:
+        name = str(op)
+        if name in ("ASSERT", "ASSERT_NOT"):
+            hi = av[1].getwidth()[1]
+            if hi > WINDOW_WIDTH:
+                return None
+            widest = max(widest, hi, _assert_width(av[1]) or 0)
+        elif name == "AT":
+            widest = max(widest, 1)
+        subs = []
+        if name in ("SUBPATTERN",):
+            subs = [av[-1]]
+        elif name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            subs = [av[2]]
+        elif name == "BRANCH":
+            subs = av[1]
+        elif name == "GROUPREF_EXISTS":
+            subs = [x for x in av[1:] if x is not None]
+        elif name == "ATOMIC_GROUP":
+            subs = [av]
+        for sub in subs:
+            w = _assert_width(sub)
+            if w is None:
+                return None
+            widest = max(widest, w)
+    return widest
+
+
+_REPEAT_OPS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+
+
+def _is_blank_run(op, av):
+    """True for the parsed form of \\s+, which flex_spaces writes where a pattern has a space."""
+    if str(op) != "MAX_REPEAT" or av[0] != 1 or av[1] != _sre_parse.MAXREPEAT or len(av[2]) != 1:
+        return False
+    iop, iav = av[2][0]
+    return str(iop) == "IN" and len(iav) == 1 and str(iav[0][0]) == "CATEGORY" and str(iav[0][1]) == "CATEGORY_SPACE"
+
+
+def _needed(tree):
+    """A set of literals one of which every match of a parsed pattern contains, or None.
+
+    Each literal is lowercased. A run of plain characters is a set of one, an
+    alternation is the union of what each branch needs and a repeat that must
+    run at least once needs what its body needs. Of the sets found in a
+    sequence the one whose shortest literal is longest wins.
+    """
+    found, run = [], ""
+    for op, av in tree:
+        name = str(op)
+        if name == "LITERAL":
+            c = chr(av).lower()
+            if len(c) == 1:
+                run += c
+                continue
+        if _is_blank_run(op, av):
+            # \s+ reads as one space in the squeezed text a literal is looked for in (see Squeezed).
+            run += " "
+            continue
+        if run:
+            found.append((run,))
+            run = ""
+        need = None
+        if name == "SUBPATTERN":
+            need = _needed(av[-1])
+        elif name == "ATOMIC_GROUP":
+            need = _needed(av)
+        elif name == "BRANCH":
+            alts = [_needed(alt) for alt in av[1]]
+            if all(alts):
+                need = tuple(sorted(set().union(*alts)))
+        elif name in _REPEAT_OPS and av[0] >= 1:
+            need = _needed(av[2])
+        if need:
+            found.append(need)
+    if run:
+        found.append((run,))
+    if not found:
+        return None
+    return max(found, key=lambda lits: (min(len(x) for x in lits), -len(lits)))
+
+
+def _parse(pattern, flags):
+    try:
+        return _sre_parse.parse(pattern, flags)
+    except Exception:
+        return None
+
+
+def required_any(pattern, flags=0, tree=None):
+    """Lowercase literals one of which every match of pattern contains, or () when none is three letters long."""
+    tree = tree or _parse(pattern, flags)
+    try:
+        need = _needed(tree) if tree else None
+    except Exception:
+        return ()
+    if not need or min(len(x) for x in need) < 3:
+        return ()
+    return need
+
+
+def literal_window(pattern, flags, tree=None):
+    """(width, ahead) for a pattern whose matches are at most width long, or None.
+
+    ahead is the most text past a match that a lookaround or anchor reads. A
+    pattern with an unbounded repeat, a backreference or a lookaround wider
+    than WINDOW_WIDTH gets None. Such a pattern is scanned over the whole text.
+    """
+    tree = tree or _parse(pattern, flags)
+    if tree is None:
+        return None
+    try:
+        hi = tree.getwidth()[1]
+        ahead = _assert_width(tree)
+    except Exception:
+        return None
+    if hi > WINDOW_WIDTH or ahead is None or "GROUPREF" in repr(tree):
+        return None
+    return hi, ahead + 1
+
+
+# The characters a case-blind regex matches to an ASCII letter while str.lower() maps them elsewhere.
+CASE_ODD = ("\u0130", "\u0131", "\u017f")
+
+
+def plain_lower(text, lower):
+    """True when lower, text.lower(), finds every place a case-blind regex would match a lowercase literal."""
+    return lower is not None and len(lower) == len(text) and not any(c in text for c in CASE_ODD)
+
+
+def _copies(text, lower, lit):
+    """The start offsets of lit in text, compared without case the way re.I compares, in order.
+
+    lower is text.lower() when plain_lower holds for it, or None.
+    """
+    if lower is not None:
+        out, p = [], lower.find(lit)
+        while p >= 0:
+            out.append(p)
+            p = lower.find(lit, p + 1)
+        return out
+    return [o.start() for o in re.finditer(re.escape(lit), text, re.I)]
+
+
+def has_any(text, lower, lits):
+    """True when text holds one of lits, compared the way _copies compares."""
+    if lower is not None:
+        return any(x in lower for x in lits)
+    return any(re.search(re.escape(x), text, re.I) for x in lits)
+
+
+def windowed_finditer(rx, text, lits, window, squeezed=None):
+    """The matches of rx in text, the same as rx.finditer(text), read only near each copy of a literal.
+
+    squeezed is Squeezed(text) when the caller has it. See Squeezed.finditer.
+    """
+    return (squeezed or Squeezed(text)).finditer(rx, lits, window)
+
+
+RE_ANY_BLANKS = re.compile(r"\s+")
+
+
+class Squeezed:
+    """A text with every run of blanks read as one space, for looking up the literals of patterns.
+
+    flat is text with each run of blanks (one or more) replaced by one space,
+    so an offset in flat is the squeezed offset of Squeeze. A pattern whose
+    spaces read any run (see flex_spaces) has literals with single spaces,
+    and flat holds a copy of such a literal wherever text holds a match.
+    """
+
+    def __init__(self, text):
+        self.text = text
+        self.flat = RE_ANY_BLANKS.sub(" ", text)
+        low = self.flat.lower()
+        self.lower = low if plain_lower(self.flat, low) else None
+        self.sq = Squeeze(text)
+
+    def has_any(self, lits):
+        return has_any(self.flat, self.lower, lits)
+
+    def finditer(self, rx, lits, window):
+        """The matches of rx in text, the same as rx.finditer(text), read only near each copy of a literal.
+
+        lits are lowercase literals one of which every match contains (see
+        required_any), found in flat. width and ahead come from
+        literal_window, measured with each run of blanks as one character, as
+        flat measures. A match is at most width long there and contains a copy
+        of a literal, so it lies inside the window of width characters on each
+        side of that copy. Windows that overlap are merged. Inside a window rx
+        sees the same text as in the whole string: a lookbehind reads before
+        the start position and the scan stops ahead characters past the
+        window, which is as far as any lookaround or anchor reads. A match
+        that starts in one window always ends in it, so the scan of the
+        windows in order finds exactly the matches of one scan over the whole
+        text.
+        """
+        width, ahead = window
+        if isinstance(lits, str):
+            lits = (lits,)
+        copies = sorted((p, p + len(x)) for x in lits for p in _copies(self.flat, self.lower, x))
+        sq, text = self.sq, self.text
+        n = len(text)
+        spans = []
+        for p, q in copies:
+            a, b = sq.lo(p - width), sq.hi(q + width)
+            if spans and a <= spans[-1][1]:
+                if b > spans[-1][1]:
+                    spans[-1][1] = b
+            else:
+                spans.append([a, b])
+        for a, b in spans:
+            for m in rx.finditer(text, a, min(n, sq.hi(sq.at(b) + ahead))):
+                if m.start() >= b:
+                    break
+                yield m
+
+
 class Lexicon:
     def __init__(self, data):
         self.data = data
-        self.machine = []
+        # The machine entries are compiled when a draft first needs one (see machine_rx). Compiling all
+        # of them up front cost more than reading a short draft.
+        self.machine_src = []
+        self.machine_raw = []  # each entry with single spaces, which is what literal_window measures
+        self.machine_sev = []
         self.machine_lit = []
+        self._machine_rx = {}
+        self._windows = {}
+        self.prefilter = True  # the literal prefilter of d_machine; a test turns it off to compare
         for e in data.get("machine", []):
             frag = e["re"] if isinstance(e, dict) else e
-            self.machine.append((_wb(frag), e.get("severity") if isinstance(e, dict) else None))
+            self.machine_src.append(_wb_source(frag))
+            self.machine_raw.append(_wb_source(frag, flex=False))
+            self.machine_sev.append(e.get("severity") if isinstance(e, dict) else None)
             self.machine_lit.append(required_literal(frag.lstrip("^")))
         sp = sorted(data.get("signposts", []), key=len, reverse=True)
-        self.signpost = re.compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
-                                   + r")(?![\w'-])", re.I)
+        self.signpost = flex_compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
+                                     + r")(?![\w'-])", re.I)
         # Every entry opens with a letter. The lookahead turns every other position away at once.
-        self.animate = re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
-                                  + r")(?![\w'-])", re.I)
+        self.animate = flex_compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
+                                    + r")(?![\w'-])", re.I)
         base = "|".join(data.get("animate_after_aux", []))
-        self.animate_aux = re.compile(
+        self.animate_aux = flex_compile(
             r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
             r"cannot|could|couldn't|should|shouldn't|may|might|must|never|always|really|actually|"
-            r"still|also|just|to)\s+(?:not\s+|really\s+|actually\s+|even\s+|truly\s+)*(" + base
+            r"still|also|just|to)\s+(?:not\s+|really\s+|actually\s+|even\s+|truly\s+){0,4}(" + base
             + r")(?![\w'-])", re.I)
         self.persons = set(data.get("person_nouns", []))
         self.abstractions = set(data.get("abstractions", []))
-        self.verdicts = [re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
+        self.verdicts = [flex_compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
                          for v in data.get("verdicts", [])]
         self.number_words = set(data.get("number_words", []))
         spell = data.get("spelling", {})
@@ -299,6 +674,37 @@ class Lexicon:
         uk.pop("analyses", None)
         self.uk_to_us = uk
         self.us_to_uk = {v: k for k, v in uk.items()}
+
+    def machine_rx(self, order):
+        """The compiled pattern of machine entry order."""
+        rx = self._machine_rx.get(order)
+        if rx is None:
+            rx = self._machine_rx[order] = re.compile(self.machine_src[order], re.I)
+        return rx
+
+    @property
+    def machine(self):
+        """[(pattern, severity)] for every machine entry, all of them compiled."""
+        return [(self.machine_rx(k), sev) for k, sev in enumerate(self.machine_sev)]
+
+    def machine_need(self, order):
+        """(literals, window) for machine entry order, worked out the first time it is asked for.
+
+        literals is required_any of the entry's pattern, or its required_literal
+        when that finds none. window is literal_window, or None when the entry
+        is scanned over the whole text.
+        """
+        if order not in self._windows:
+            src = self.machine_src[order]
+            tree = _parse(src, re.I)
+            lits = required_any(src, re.I, tree)
+            if not lits and self.machine_lit[order]:
+                lits = (self.machine_lit[order],)
+            window = None
+            if lits and not src.startswith("^"):
+                window = literal_window(self.machine_raw[order], re.I)
+            self._windows[order] = (lits, window)
+        return self._windows[order]
 
 
 def is_person(word, persons, before=""):
@@ -409,6 +815,15 @@ def literal_of(regex):
         lit = _LITERALS[id(regex)] = (required_literal(regex.pattern), regex)[0]
         _KEEP.append(regex)
     return lit
+
+
+def literals_of(regexes):
+    """[(regex, literal_of(regex))] for a fixed list of patterns, built once per list."""
+    pairs = _LITERALS.get(id(regexes))
+    if pairs is None or len(pairs) != len(regexes):
+        pairs = _LITERALS[id(regexes)] = [(rx, literal_of(rx)) for rx in regexes]
+        _KEEP.append(regexes)
+    return pairs
 
 
 def prose_view(doc):
@@ -561,8 +976,7 @@ class Ctx:
     def scan_all(self, regexes, u):
         """(regex, match) for every regex in regexes over one unit, with the same prefilter as scan."""
         low, mt = self.low(u), self.m(u)
-        for rx in regexes:
-            lit = literal_of(rx)
+        for rx, lit in literals_of(regexes):
             if lit and lit not in low:
                 continue
             for m in rx.finditer(mt):
@@ -590,7 +1004,7 @@ def _sev_ok(sev):
 
 # Floor ---------------------------------------------------------------
 
-RE_ATTR = [re.compile(p, re.I) for p in (
+RE_ATTR = [flex_compile(p, re.I) for p in (
     # A trailer is one short line; the bound keeps a line of repeated trailers linear.
     r"co-authored-by:[^\n]{0,200}?\b(?:claude|anthropic|gpt|openai|copilot|gemini|grok|chatgpt|llm|ai)\b",
     r"\bgenerated\s+(?:with|by|using|via)\s+\W*(?:claude|chatgpt|gpt[-\w.]*|openai|copilot|gemini|grok|"
@@ -1016,7 +1430,7 @@ def d_runs(ctx):
                           whole=True)
 
 
-RE_SPLIT_OPEN = re.compile(r"^[\s\"'(*_]*(?:It|That|This|They|These|Those|Neither|Both|Each|Such|"
+RE_SPLIT_OPEN = flex_compile(r"^[\s\"'(*_]*(?:It|That|This|They|These|Those|Neither|Both|Each|Such|"
                            r"The same)(?![\w-])")
 
 
@@ -1203,12 +1617,13 @@ RE_NOTBUT_STRONG = [re.compile(p, re.I) for p in (
     r"tempting|easy|natural)\s+to\s+(?:see|think|treat|read|call|view|dismiss|assume|believe|regard|mistake|"
     r"write\s+off|frame|confuse|blame|picture)\b",
     # 'less about X and more about Y', 'less a X than a Y'.
-    r"\bless\s+(?:about\s+|of\s+)?[\w' -]{1,40}?\s+and\s+more\s+(?:about\s+|of\s+)?\w+",
+    # The lookahead ends the first gap where the words start, so a long run of spaces is read once.
+    r"\bless\s+(?:about\s+|of\s+)?(?=[\w'-])[\w' -]{1,40}?\s+and\s+more\s+(?:about\s+|of\s+)?\w+",
     # 'X when in reality Y', 'In reality, it is ...'
     r"\b(?:when|while|but|whereas)\s+in\s+(?:reality|truth|fact)\b",
     # 'The code was never the problem; the process was.'
     r"\b(?:was|is|were|are)\s+never\s+(?:the|a|an|about)\b[^.?!;]{1,60}?[;,]\s*[\w' -]{1,30}?\s(?:was|is|were|are)"
-    r"[\s\"')*_]*[.!]?[\s\"')*_]*$",
+    r"[\s\"')*_]*(?:[.!][\s\"')*_]*)?$",
     # 'It is no longer a question of X but of Y.'
     r"\bno\s+longer\s+(?:a\s+(?:question|matter)\s+of|about)\b",
     # 'Far from slowing us down, the audit sped things up.' 'Far from X, Y' opens on what it is not.
@@ -1223,7 +1638,7 @@ RE_NOTBUT_STRONG = [re.compile(p, re.I) for p in (
     r"(?:'s|\s+is)\b",
     # 'Speed isn't the feature; reliability is.'
     r"\b(?:is|are|was|were|does|do)(?:n't|\s+not)\b[^.?!;]{1,60}?[;,]\s*[\w' -]{1,30}?\s(?:is|are|was|were|does|do)"
-    r"[\s\"')*_]*[.!]?[\s\"')*_]*$",
+    r"[\s\"')*_]*(?:[.!][\s\"')*_]*)?$",
 )]
 RE_NOTBUT_WEAK = [re.compile(p, re.I) for p in (
     r"\bnot\b[^.?!;]{1,60}?,\s*but\b",
@@ -1962,21 +2377,29 @@ def d_machine(ctx):
         texts.append(ctx.m(u))
         pos += len(texts[-1]) + len(sep)
     joined = sep.join(texts)
-    lower = joined.lower()
     covered = bytearray(len(ctx.doc.masked) + 1)
     found = []
-    for order, (rx, own) in enumerate(ctx.lex.machine):
-        lit = ctx.lex.machine_lit[order]
-        if lit and lit not in lower:
-            continue  # the entry cannot match without its literal
+    squeezed = Squeezed(joined)
+    lex = ctx.lex
+    for order, own in enumerate(lex.machine_sev):
+        lits, window = (), None
+        if ctx.lex.prefilter:
+            lit = ctx.lex.machine_lit[order]
+            if lit and not squeezed.has_any((lit,)):
+                continue  # the entry cannot match without its literal
+            lits, window = ctx.lex.machine_need(order)
+            if not lit and lits and not squeezed.has_any(lits):
+                continue
         sev = ctx.severity("L-MACHINE", own or default)
         if not _sev_ok(sev):
             continue
+        rx = lex.machine_rx(order)
         if rx.pattern.startswith("^"):
             hits = [(k, m) for k, mt in enumerate(texts) for m in [rx.match(mt)] if m]
         else:
             hits = []
-            for m in rx.finditer(joined):
+            scan = squeezed.finditer(rx, lits, window) if window else rx.finditer(joined)
+            for m in scan:
                 k = bisect.bisect_right(starts, m.start(1)) - 1
                 if m.end(1) <= starts[k] + len(texts[k]):
                     hits.append((k, m))
@@ -2160,16 +2583,79 @@ def _bare_items(items, participles=False):
     return True
 
 
+RE_SPACE_RUN = re.compile(r"\s*")
+RE_GAP = re.compile(r",?\s+")  # where the tail of a triad can start
+RE_OR_AND = re.compile(r"and|or")
+
+
+def triad_parts(body):
+    """(a, b, c) of 'a, b and c' or 'a, b, or c' that is all of body, else None. Linear.
+
+    a runs to the first comma. b is the shortest stretch after it that the
+    tail ', and c' (comma optional, 'and' or 'or', c to the end) can follow.
+    None of a, b and c holds a comma, a semicolon or a colon. The result is
+    the match of ^([^,;:]+?),\\s+([^,;:]+?),?\\s+(?:and|or)\\s+([^,;:]+)$
+    (a backtracking pattern that is quadratic on 'x, y and z and z and ...'),
+    found by trying each place the tail can start once.
+    """
+    n = len(body)
+    i = body.find(",")
+    if i < 1 or ";" in body[:i] or ":" in body[:i]:
+        return None
+    bad = max(body.rfind(","), body.rfind(";"), body.rfind(":"))  # c starts after the last of these
+    stop = n  # b cannot reach past the next comma, semicolon or colon
+    for ch in ",;:":
+        k = body.find(ch, i + 1)
+        if k >= 0:
+            stop = min(stop, k)
+
+    def tail(k):
+        # Where c starts when ',?\s+(?:and|or)\s+c$' matches at k, else None.
+        p = k + 1 if k < n and body[k] == "," else k
+        q = RE_SPACE_RUN.match(body, p).end()
+        m = RE_OR_AND.match(body, q) if q > p else None
+        if not m:
+            return None
+        r = m.end()
+        t = RE_SPACE_RUN.match(body, r).end()
+        if t == r:
+            return None
+        if t == n:
+            t = n - 1  # c takes the last whitespace character back
+            if t <= r:
+                return None
+        return t if t > bad else None
+
+    s0 = i + 1
+    first = RE_SPACE_RUN.match(body, s0).end()
+    if first == s0:
+        return None
+    # The whitespace after the first comma is taken whole while b grows until the tail fits. Every
+    # place inside one run of whitespace gives the same tail, so each run is tried once, at its start.
+    for m in RE_GAP.finditer(body, first + 1):
+        k = m.start()
+        if k > stop:
+            break
+        c = tail(k)
+        if c is not None:
+            return body[:i], body[first:k], body[c:]
+    # Then the first whitespace gives back one character, which is then all of b.
+    for w in (first - 1, first - 2):
+        if w > s0:
+            c = tail(w + 1)
+            if c is not None:
+                return body[:i], body[w:w + 1], body[c:]
+    return None
+
+
 def _verb_triad(tk):
     """The span of one subject with three verbs, or None: 'The service owns its data, exposes an API and publishes events'."""
     mt = tk.text
     body = RE_TAIL.sub("", mt.strip())
-    m = RE_VERB_TRIAD.match(body)
-    if not m:
+    parts = triad_parts(body)
+    if not parts:
         return None
-    a = RE_TOK.findall(m.group("a"))
-    b = RE_TOK.findall(m.group("b"))
-    c = RE_TOK.findall(m.group("c"))
+    a, b, c = (RE_TOK.findall(x) for x in parts)
     if len(a) < 3 or len(b) < 2 or len(c) < 2:
         return None
     fb, fc = verb_form(b[0]), verb_form(c[0])
@@ -2562,7 +3048,7 @@ RE_META = re.compile(
     r"close|go\s+on|get\s+to|continue|proceed)\b"
     r"|now\s+that\s+(?:we(?:'ve|\s+have)?|you(?:'ve|\s+have)?)\s+(?:covered|seen|established|looked\s+at|"
     r"discussed|laid\s+out|defined|gone\s+over|set\s+up|got\s+that|understood)\b"
-    r"|now\s+that\s+[^,.;]{1,40}?\s+(?:is|are|has\s+been|have\s+been)\s+(?:covered|out\s+of\s+the\s+way|"
+    r"|now\s+that\s+(?=\S)[^,.;]{1,40}?\s+(?:is|are|has\s+been|have\s+been)\s+(?:covered|out\s+of\s+the\s+way|"
     r"established|settled|in\s+place|explained|clear)\b"
     r"|(?:this|which|that)\s+(?:brings|leads|takes)\s+us\s+to\b"
     r"|(?:turning|to\s+turn)\s+(?:now\s+)?to\b"
@@ -2583,8 +3069,9 @@ RE_META = re.compile(
     r"should|can|briefly|quickly|then|now)\s+)*(?:" + _TELL_VERB + r")\b"
     r"|" + _TEXT_SUBJECT + r"\s+(?:is|are|was|will\s+be|gives(?:\s+you)?|offers|provides|contains|has)\s+(?:a|an|the|my|"
     r"our|some)\s+(?:[\w-]+\s+){0,2}?(?:" + _TELL_NOUN + r")\b"
-    r"|(?:below|above|here|next|what\s+follows|the\s+following)\s*,?\s+(?:is|are|you(?:'ll|\s+will)\s+find|we\s+have)\s+"
-    r"(?:a|an|the|my|our|some|two|three|four|five|several)?\s*(?:[\w-]+\s+){0,2}?(?:" + _TELL_NOUN + r")\b"
+    r"|(?:below|above|here|next|what\s+follows|the\s+following)(?:\s*,)?\s+(?:is|are|you(?:'ll|\s+will)\s+find|"
+    r"we\s+have)\s+(?:(?:a|an|the|my|our|some|two|three|four|five|several)\s*)?(?:[\w-]+\s+){0,2}?(?:" + _TELL_NOUN
+    + r")\b"
     r")", re.I)
 
 
@@ -2713,7 +3200,8 @@ def d_analogy(ctx):
 
 
 # 'X is the Netflix of Y' (a capitalized name) and 'X is the seatbelt of the Y' (a noun from another world).
-RE_NAME_OF = re.compile(r"\b((?:is|are|was|were|becomes|became|as)\s+the\s+([A-Z][\w'-]*[a-z][\w'-]*(?:\s+[A-Z][\w'-]*)?)"
+RE_NAME_OF = re.compile(r"\b((?:is|are|was|were|becomes|became|as)\s+the\s+"
+                        r"([A-Z](?=[\w'-]*[a-z])[\w'-]*(?:\s+[A-Z][\w'-]*)?)"
                         r"\s+of\s+(?:the\s+|a\s+|an\s+|our\s+|your\s+)?[a-z][\w'-]+)")
 RE_NOUN_OF_THE = re.compile(r"\b((?:is|are|was|were|becomes|became|as)\s+the\s+([a-z][\w'-]+)\s+of\s+the\s+([a-z][\w'-]+))",
                             re.I)
@@ -2763,7 +3251,7 @@ RE_SURPRISE = re.compile(
     r"(?:surprise[ds]?|shock(?:ed|s)?|stun(?:ned|s)?|amaze[ds]?|astonish(?:ed|es)?|startle[ds]?|"
     r"floored|blew\s+(?:my|our|their|your)\s+minds?|blow\s+your\s+mind)\s+(?:us|me|you|everyone|everybody|"
     r"them|nobody|no\s+one|the\s+team|all\s+of\s+us|most\s+people|people)(?:\s+(?:all|both|a\s+little|a\s+lot|"
-    r"completely|at\s+first|again|too))?(?=[\s\"')*_]*[.!]?[\s\"')*_]*$)"
+    r"completely|at\s+first|again|too))?(?=[\s\"')*_]*(?:[.!][\s\"')*_]*)?$)"
     r"|(?:did\s+not|didn't|never|wouldn't|would\s+not|won't|will\s+not|couldn't|could\s+not|can't|cannot|"
     r"wasn't\s+ready\s+to|nobody|no\s+one)\s+(?:have\s+)?(?:expect(?:ed)?|believe(?:d)?|guess(?:ed)?|imagine(?:d)?|"
     r"predict(?:ed)?|see|saw|foresee|foresaw|anticipate(?:d)?)\s+(?:what|how|who|where|it\s+coming|this\s+coming|"
@@ -2772,7 +3260,7 @@ RE_SURPRISE = re.compile(
     r"|you\s+(?:won't|will\s+not|wouldn't|would\s+not)\s+(?:believe|guess)"
     r"|guess\s+what"
     r"|(?:is|was|were|are)(?:n't|\s+not)\s+what\s+(?:you|we|i|anyone|everyone|most\s+people)\s+(?:expect|expected|"
-    r"think|thought|imagine|imagined)(?=[\s\"')*_]*[.!]?[\s\"')*_]*$))", re.I)
+    r"think|thought|imagine|imagined)(?=[\s\"')*_]*(?:[.!][\s\"')*_]*)?$))", re.I)
 RE_TEASER = re.compile(r"^[\s\"'(*_]*(?:and|but|so)\s+(?:that|this|here|there|it|that's|this's|here's|there's|"
                        r"it's|then)\b", re.I)
 RE_Q_OPEN = re.compile(r"^[\s\"'(*_]*(?:is|are|was|were|am|do|does|did|can|could|will|would|should|shall|may|"
@@ -2947,7 +3435,7 @@ def rule_pattern(p):
         return None
     if key not in _RULE_CACHE:
         try:
-            _RULE_CACHE[key] = re.compile(p["regex"], _rule_flags(p.get("flags")))
+            _RULE_CACHE[key] = flex_compile(p["regex"], _rule_flags(p.get("flags")))
         except (re.error, TypeError):
             _RULE_CACHE[key] = None
     return _RULE_CACHE[key]
@@ -3033,27 +3521,52 @@ def _windowed(rx, text, a, b):
 
 CODES["U-TIMEOUT"] = Spec(
     "U-TIMEOUT", "unit",
-    "The read did not finish within limits.check_seconds, so the draft cannot pass. pv check runs the "
-    "read in a child process and stops it at the limit. The finding names the last line the reader "
-    "started. Always block.")
+    "The read did not finish within limits.check_seconds, so the draft cannot pass. Every pv command "
+    "reads under that limit and stops the read when it runs out. The finding names the last line the "
+    "reader started and the findings of the detectors that had finished are kept. Always block.")
+CODES["U-ERROR"] = Spec(
+    "U-ERROR", "unit",
+    "pv's reader stopped before it gave a result, killed by a signal or ended without one, so the "
+    "draft cannot pass. The finding names the line the reader had reached. Always block.")
+CODES["U-FLOOD"] = Spec(
+    "U-FLOOD", "unit",
+    "The draft has more findings than one read lists (20,000 by default). pv keeps the first ones the "
+    "detectors report, drops the rest and says how many it dropped. Always block.")
 
 
-def run_detectors(ctx, only=None, on_group=None):
-    """Run every detector and apply dials.severity.
+class Flood:
+    """Where run_detectors stopped once it reached its limit (see run_detectors)."""
+
+    def __init__(self):
+        self.dropped = 0
+        self.first_dropped = None
+        self.hits = []  # every kept hit, when run_detectors had no on_group
+
+
+def run_detectors(ctx, only=None, on_group=None, limit=None):
+    """Run every detector and apply dials.severity. Returns a Flood.
 
     A detector that picks between severities itself (a density limit, a
     corpus rate) still reports at the author's override, unless a voice rule
     is bound to the code. Findings set to off are dropped.
 
     No two detectors share a code, so the hits of one detector are complete
-    once it returns. on_group, when given, is called with them right then.
+    once it returns. on_group is called with them right then (without it
+    they collect in Flood.hits). Once limit hits are kept the read stops at
+    the next one: the detector that made it is closed, no later detector
+    runs, Flood.dropped is 1 and Flood.first_dropped is that hit's offset.
+    A draft that floods pv costs no more than its first limit findings.
     """
-    hits = []
+    flood = Flood()
+    kept = 0
     for codes, f in FUNCS:
         if only and not any(_wanted(c, only) for c in codes):
             continue
+        if flood.dropped:
+            break
         group = []
-        for h in f(ctx):
+        gen = f(ctx)
+        for h in gen:
             if only and not _wanted(h.code, only):
                 continue
             if h.code in ctx.sev_over and not h.rule_id:
@@ -3062,11 +3575,19 @@ def run_detectors(ctx, only=None, on_group=None):
                 h.severity = "block"
             if h.severity == "off":
                 continue
+            if limit is not None and kept >= limit:
+                flood.dropped, flood.first_dropped = 1, h.start
+                close = getattr(gen, "close", None)
+                if close is not None:
+                    close()
+                break
+            kept += 1
             group.append(h)
-        hits.extend(group)
         if on_group is not None:
             on_group(group)
-    return hits
+        else:
+            flood.hits.extend(group)
+    return flood
 
 
 def _wanted(code, only):

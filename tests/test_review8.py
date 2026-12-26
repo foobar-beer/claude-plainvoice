@@ -437,6 +437,18 @@ class Since(_Base):
         self.assertEqual(doc["since"]["changed_outside_pv"], ["voice"])
 
 
+class Fingerprint(_Base):
+    def test_a_time_limit_changes_no_judgment(self):
+        # The core's limits.command_seconds and a raised limits.check_seconds leave every reader artifact valid.
+        before = PC.voice_fingerprint(self.k.store)
+        self.k.store.dial_set("limits.check_seconds", 45)
+        self.assertEqual(PC.voice_fingerprint(self.k.store), before)
+        self.assertTrue(self.conds()["voice artifact for the current draft"].ok)
+        self.k.store.dial_set("rhythm.short_words", 7)
+        self.assertNotEqual(PC.voice_fingerprint(self.k.store), before)
+        self.assertEqual(PC.FINGERPRINT_VERSION, 2)
+
+
 class Dials(_Base):
     def test_nan_and_infinity_are_refused(self):
         for bad in ("NaN", "Infinity", "-Infinity"):

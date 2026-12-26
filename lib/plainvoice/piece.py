@@ -152,7 +152,8 @@ LEFT_OUT_LINES = {
 LENGTH_BOUNDS = (1, 100000)
 # The version of what an artifact's voice fingerprint covers. An artifact stored under another version was read
 # by an older pv, so nothing in it can say whether the voice changed since.
-FINGERPRINT_VERSION = 1
+# Version 2 leaves the time limits out (limits.*): how long pv may read changes no reader's judgment.
+FINGERPRINT_VERSION = 2
 BAD_CLASS_CODE = {"unsupported": "FACT-UNSUPPORTED", "filler": "FACT-FILLER",
                   "fabricated-experience": "FACT-FABRICATED"}
 EXTERNAL_STATUSES = ("ok", "inconclusive", "unavailable")
@@ -798,8 +799,9 @@ def fence_assets(brief):
 RE_DRAFT_HIDDEN = re.compile(char_class(UNPRINTABLE - {0x09}))
 # Every image in a draft, inline or reference style, outside code spans. Its target is checked separately.
 RE_ANY_IMAGE = re.compile(r"!\[(?:[^\]\\]|\\.)*\](?:\(\s*(?:<([^>]*)>|([^)\s]*))[^)]*\)|\[[^\]]*\])?")
-# A data: URL as the target of an image, a link, a link definition or an autolink.
-RE_DATA_URL = re.compile(r"(?:\]\(\s*<?|\]:\s*<?|<)\s*data:", re.I)
+# A data: URL as the target of an image, a link, a link definition, an autolink or an HTML attribute.
+RE_DATA_URL = re.compile(r"(?:\]\(\s*<?|\]:\s*<?|<|\b(?:src|srcset|href|poster|data|xlink:href)\s*=\s*[\"']?)\s*data:",
+                         re.I)
 RE_CODE_SPAN = re.compile(r"(`+)(?:(?!\1).)+?\1")
 IMAGE_ASSET_KINDS = ("screenshot", "chart", "diagram")
 
@@ -1131,13 +1133,20 @@ def piece_words(draft, brief):
 def piece_check(draft, store, brief, **kw):
     """pv check of a piece draft, the one read pv check, the check artifact, the packs and the gate all use.
 
-    It reads check_text_for(draft, brief) with include_quotes, the core option that lets the detectors read
-    quoted blocks. Every quoted block left in that text is the writer's prose. It always runs under the time
-    limit of limits.check_seconds, so a draft that cannot be read in time gets a U-TIMEOUT block finding and
-    fails, never a command that hangs."""
-    res = C.check_with_voice(check_text_for(draft, brief), store, bounded=True, path=str(draft.path),
-                             source_sha=draft.sha, include_quotes=True, **kw)
+    It reads the draft as it is, with quotes_as_prose naming every quoted block that is no verified quotation
+    of the brief. pv segment reads those as the writer's sentences, so every detector reads them. A verified
+    quotation stays someone else's words. It always runs under the time limit of limits.check_seconds,
+    so a draft that cannot be read in time gets a U-TIMEOUT block finding and fails, never a command that
+    hangs."""
+    res = C.check_with_voice(draft.text, store, bounded=True, path=str(draft.path), source_sha=draft.sha,
+                             quotes_as_prose=prose_quote_ranges(draft, brief), **kw)
     return authors_words(res, draft, brief)
+
+
+def prose_quote_ranges(draft, brief):
+    """(first line, last line) of each quoted block that is the writer's prose: every one but a verified
+    quotation of the brief."""
+    return [(q["line"], q["end"]) for q in quotations(draft, brief)[1]]
 
 
 def stance_spans(draft, brief):
@@ -1230,21 +1239,6 @@ def check_counts_detail(res, counts, dials):
     return "%d block: %s%s; %d warn, %d candidate" % (
         counts["block"], named, (" and %d other" % other) if other > 0 else "", counts["warn"],
         counts["candidate"])
-
-
-def check_text_for(draft, brief):
-    """The text pv check reads for a piece draft: the draft with each verified quotation blanked to spaces, so
-    offsets and line numbers hold. pv check then reads every other quoted block, since it is the writer's prose."""
-    verified = quotations(draft, brief)[0]
-    if not verified:
-        return draft.text
-    lines = draft.text.split("\n")
-    for q in verified:
-        for k in range(q["line"] - 1, min(q["end"], len(lines))):
-            ln = lines[k]
-            cr = ln.endswith("\r")
-            lines[k] = " " * (len(ln) - cr) + ("\r" if cr else "")
-    return "\n".join(lines)
 
 
 # Brief -------------------------------------------------------------------
@@ -1384,8 +1378,11 @@ class ReadIncomplete(PvError):
 
 
 def require_full_read(res, what):
-    """Raise ReadIncomplete when pv check stopped before it read every unit of the draft."""
-    if res.doc is None:
+    """Raise ReadIncomplete when pv check stopped before it read every unit of the draft. A read that ran in a
+    worker of its own comes back without its doc, so completeness is what the result says: it did not time out
+    and holds no block finding of a read code (U-TIMEOUT, U-ERROR, U-TOOLONG, U-FLOOD)."""
+    if getattr(res, "timed_out", False) or any(f.get("code") in READ_CODES and f.get("severity") == "block"
+                                               for f in res.findings):
         raise ReadIncomplete(res, what)
     return res
 
@@ -3448,7 +3445,7 @@ def _canon(obj):
 # external keys decide whether and when the external reader is launched. external.command is
 # left out here too and goes into the external artifact's own fingerprint, so changing it sends
 # only the external reader back to work.
-FINGERPRINT_SKIP_SECTIONS = ("models",)
+FINGERPRINT_SKIP_SECTIONS = ("models", "limits")
 FINGERPRINT_SKIP = (("external", "enabled"), ("external", "timeout_s"), ("external", "command"))
 # voice.json fields that enter a pack. Name and dates stay out of every pack.
 PROFILE_FIELDS = ("summary", "registers", "smoothing")

@@ -245,7 +245,7 @@ def _memo_piece_check(draft, store, brief, **kw):
     if C.check_with_voice is not _REAL_CHECK_WITH_VOICE or C.run_detectors is not _REAL_RUN_DETECTORS:
         return _REAL_PIECE_CHECK(draft, store, brief, **kw)
     sp = getattr(store, "path", None)
-    key = (PC.check_text_for(draft, brief), str(draft.path), draft.sha,
+    key = (draft.text, repr(PC.prose_quote_ranges(draft, brief)), str(draft.path), draft.sha,
            tree_digest(sp) if sp is not None and os.path.isdir(sp) else None, repr(sorted(kw.items())))
     hit = _CHECK_MEMO.get(key)
     if hit is None:
