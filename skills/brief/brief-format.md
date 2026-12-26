@@ -15,7 +15,8 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
   "length": {"min": 900, "max": 1400},
   "audience": {
     "who": "<who reads it>",
-    "knows": "<what they already know>. Does not know: <the terms, tools and modes the piece names that they have never met>",
+    "knows": "<what they already know>",
+    "does_not_know": ["<a term, tool or mode the piece names that they have never met>"],
     "uses_today": "<what they use or do today>",
     "wants": "<what they want from the piece>",
     "acts_when": "<what would make them act>",
@@ -42,7 +43,10 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
   "assets": [
     {"id": "A1", "kind": "screenshot|diagram|table|list|code|chart", "purpose": "<why the reader needs it>",
      "shows": "<what it shows>", "near": "<outline id or heading>", "capture": "<how to capture or draw it>",
-     "path": "<file path, or empty for an asset that lives in the draft>", "status": "planned|ready"}
+     "path": "<file path, or empty for an asset that lives in the draft>", "status": "planned|ready"},
+    {"id": "A2", "kind": "code", "purpose": "<why the reader needs it>", "shows": "<what it shows>", "near": "S2",
+     "capture": "<where the lines come from>", "path": "", "status": "planned",
+     "content": "<the lines of the block exactly>", "source": {"ref": "<file in the project>", "quote": "<the same lines in that file>"}}
   ],
   "outline": [
     {"id": "S1", "heading": "<heading>", "purpose": "<what the section does for the reader>", "facts": ["F1", "O1"], "assets": ["A1"]}
@@ -56,7 +60,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 
 - `schema` is `plainvoice.brief.v1`. `working_title`, `publication`, `register`, `goal`, `call_to_action` and `angle` are strings that are not empty. When the voice records registers, `register` must be one of them. When it records none, any name is accepted.
 - `length` holds whole numbers `min` and `max`, each between 1 and 100000, with `min` at most `max`. The gate compares it with pv's own word count of the draft, which counts every unit `pv segment` finds and leaves out quoted blocks and code.
-- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `knows` records what the reader does not know as well, after `Does not know:`, since pv has no field of its own for it and the writer and cold reader read `knows` to decide which terms need introducing. `origin` is optional on the audience and counts as `author` when it is left out.
+- `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `does_not_know` is optional, a list of one-line entries of at most 200 characters, each a term, tool or mode the piece names that the reader has never met. The writer pack and the cold pack show it beside `knows`, so the writer introduces each one and the cold reader reads as someone who does not know it. `origin` is optional on the audience and counts as `author` when it is left out.
 - `origin` sits on requirements and the audience only. It is `author` for the author's own words, with no `from`. It is `derived` for an agent's wording of something the author said, with `from` quoting what they said in at least three different words. Approving the brief makes a derived item the author's. A fact carries no `origin`, since its `source` says where it comes from. pv rejects a fact that carries one.
 - `person` is `first`, `second` or `impersonal`. It is the person the piece narrates in. How steps address the reader in an instructional piece is a `structure` requirement of its own, imperatives to the reader by default. When it is left out, pv warns that the writer cannot tell whether "I" is wanted.
 - `priority` lists `voice`, `facts` and `length` once each. The first holds longest and the last gives way first. Left out, it is `["voice", "facts", "length"]`.
@@ -69,11 +73,13 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
   - For a verified `doc` fact, `ref` is a path relative to the project or an absolute path. pv confirms that `quote` appears in the file. The match ignores differences of whitespace, so a quote may span a line break in the file. Copy the words exactly otherwise.
   - `verified` false is allowed. pv warns about it and any sentence that uses the fact blocks the gate.
 - `assets` may be empty. Ids look like `A1`. Each has a `kind` from the list above and `purpose`, `shows`, `near` and `capture` as strings that are not empty. A `screenshot` always names its image file in `path`. Any other kind with an empty `path` lives in the draft as a block. A `path` is relative to the project and stays inside it.
+  - A `code` asset is a fenced block whose text the brief holds. So is a `chart` or `diagram` with an empty `path`. It carries `content`, the lines of the block exactly as the draft shows them. It may carry `source` with `ref` and `quote`, where pv finds the quote in the file the way it does for a fact. A code asset with no `content` fails validation. One with no `source` draws a warning that its content rests on the author's word. No other asset carries `content` or `source`.
+  - In the draft the block sits under its marker comment, in a fence whose opening backticks carry at most one word, the language. The gate compares the fence with `content` after line endings and trailing spaces and fails on the first line that differs. The brief sha covers `content`, so a change to it needs a new approval.
 - `outline` ids look like `S1`. Each section has a `heading` and a `purpose`. Its `facts` and `assets` name only ids the brief defines. `facts` takes fact ids (F) and stance ids (O), so every stance item is routed to the section that carries it. pv warns about a `must` fact, a stance item or an asset no section uses and about an asset whose `near` is no outline id or heading. A `may` fact may sit in a section or in none.
 - `avoid` is a list of strings, which may be empty.
 - `approval` stays `null` in a brief you write, because only `pv brief approve` writes it and an approval written by hand does not count.
 - An approval quote, like a waiver quote, holds at least three different words of the author's own.
-- No string may hold a control or invisible character, since the author approves what `pv brief show` displays and such a character would hide text from that view. Four fields may span lines and hold a newline or a tab: `facts[].source.quote`, `stance[].quote`, `assets[].shows` and `assets[].capture`. Every other field is one line.
+- No string may hold a control or invisible character, since the author approves what `pv brief show` displays and such a character would hide text from that view. Six fields may span lines and hold a newline or a tab: `facts[].source.quote`, `stance[].quote`, `assets[].shows`, `assets[].capture`, `assets[].content` and `assets[].source.quote`. Every other field is one line.
 
 Some warnings speak to the substance of the brief rather than its form.
 
@@ -85,7 +91,9 @@ Each of the three call-outs prints wherever the brief is used. `pv brief validat
 
 A brief that fails validation stops every pv command for the piece. Each one exits 1 and prints `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it` with the errors, until `pv brief validate` passes. The first line of the writer pack is either `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` or `Brief approved by the author, sha <sha>. The words of the approval are in the brief below.`
 
-## Synthetic example of one fact, one stance item and one asset
+A piece draft holds no front matter and no byte order mark. It starts with its title, since the publication's metadata lives in the brief.
+
+## Synthetic example of one fact, one stance item and two assets
 
 ```json
 {"id": "F2", "claim": "A worn chain usually wears the cassette faster.", "weight": "must",
@@ -102,4 +110,12 @@ A brief that fails validation stops every pv command for the piece. Each one exi
 {"id": "A1", "kind": "table", "purpose": "The reader compares the cost of replacing one part against both.",
  "shows": "Chain only, cassette only and both, with part prices and labor time.", "near": "S2",
  "capture": "Prices from the author's last order, labor time from the author.", "path": "", "status": "planned"}
+```
+
+```json
+{"id": "A2", "kind": "code", "purpose": "The reader copies the wear limits into the shop's checklist.",
+ "shows": "The two wear limits as the checklist file holds them.", "near": "S3",
+ "capture": "Copied from the checklist file.", "path": "", "status": "planned",
+ "content": "[chain]\nreplace_at = 0.75\nreplace_cassette_at = 1.0\n",
+ "source": {"ref": "docs/checklist.ini", "quote": "[chain]\nreplace_at = 0.75\nreplace_cassette_at = 1.0"}}
 ```

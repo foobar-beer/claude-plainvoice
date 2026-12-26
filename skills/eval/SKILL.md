@@ -18,13 +18,13 @@ Show the whole output verbatim in a fenced block.
 
 ## 2. Reader test
 
-The blind document mixes held-out flagged lines and held-out machine sides of pairs among the author's own corpus sentences. A key file records which line is which. Make two temporary directories, one for the document and the pack (`WORK`) and one for the key alone (`KEYDIR`), so the reader is handed no path that leads to the key. Nothing of the test goes into the project.
+The blind document mixes held-out flagged lines and held-out machine sides of pairs among the author's own corpus sentences. A key file records which line is which. Make two temporary directories, one for the document and the pack (`WORK`) and one for the key alone (`KEYDIR`), so the reader is handed no path that leads to the key. Nothing of the test goes into the project. They sit outside it because the test belongs to no piece. `pv work new` makes a work directory only for a piece. The pack of a document with no piece carries neither the author's own words nor the shared runs, which the voice reader expects.
 
 ```
 mktemp -d -t plainvoice-eval.XXXXXX
 mktemp -d -t plainvoice-key.XXXXXX
 pv eval reader-doc --out WORK/reader-doc.md --key KEYDIR/reader-key.json
-pv pack reader --draft WORK/reader-doc.md --for voice --exclude-split heldout > WORK/pack-voice.md
+pv pack reader --draft WORK/reader-doc.md --for voice --exclude-split heldout --out WORK/pack-voice.md
 ```
 
 The `--exclude-split heldout` flag keeps every held-out item out of the pack, so the reader meets the planted lines only in the document.

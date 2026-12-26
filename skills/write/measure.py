@@ -2,13 +2,11 @@
 """The writer's measurements before hand-over.
 
   measure.py check DRAFT
-      Holds the draft against the author's floor and the corpus. A FAIL line
-      is printed for each of these. The exit status is 1 when there is one:
+      Holds the draft against the author's floor. A FAIL line is printed for
+      each of these. The exit status is 1 when there is one:
         - the corpus has no comma before "and" and the draft has one, in a
           sentence, a heading or a table cell
         - the corpus has no long dash and the draft has one
-        - a sentence of the draft carries a whole corpus sentence of 8 words
-          or more, outside the words of a stance quote
       Then it prints every device habit (parentheses, ellipses, spaced
       hyphens, questions, "rather than", "instead of") with its corpus rate,
       its draft rate and the lines that carry it. That listing is
@@ -16,25 +14,19 @@
       device goes where a sentence wants it and is never added to move a
       number. Sentence length is not measured here at all.
 
-  measure.py reuse DRAFT
-      Holds every prose paragraph of DRAFT against every paragraph of the
-      confirmed corpus (`pv corpus list --json` in `pv voice path`). The
-      words of a stance quote of the piece's brief are taken out of the
-      paragraph first, so a quote kept whole stays the author's own material
-      even with new words around it. What is left is measured. A paragraph
-      of two sentences or more is reused when at least two of its sentences
-      and at least half of them follow a passage's sentences in order (half
-      or more of a sentence's words in shared runs of three or more). A
-      paragraph of one sentence is reused when half or more of its words sit
-      in shared runs of three or more with one corpus sentence. Any
-      paragraph is reused when half or more of its words sit in shared runs
-      of eight or more. Prints one line per paragraph and exits 1 when any
-      paragraph is reused.
+  measure.py reuse DRAFT [--piece SLUG]
+      Prints pv's own section "What the paragraphs share with the corpus"
+      from the voice pack of the piece (pv pack reader --for voice). pv
+      lists the runs of 8 or more words each prose paragraph shares with a
+      corpus file, leaves the words of the brief's stance quotes out and
+      marks the paragraphs that follow the corpus. This script computes
+      nothing of its own. It exits 1 when pv marks a paragraph. The slug is
+      found with pv piece find when it is not given.
 
-A missing draft, a draft with no prose sentence, a pv command that fails or
-an unreadable corpus prints one line and exits 2.
+A missing draft, a draft with no prose sentence, a draft no piece owns for
+reuse, a pv command that fails or an unreadable corpus prints one line and
+exits 2.
 """
-import difflib
 import json
 import os
 import re
@@ -43,7 +35,6 @@ import subprocess
 import sys
 
 WORDS = re.compile(r"[a-z0-9']+")
-SENT = re.compile(r"(?<=[.!?])\s+")
 FENCE = re.compile(r"^\s{0,3}(```|~~~)")
 CODE_SPAN = re.compile(r"`[^`]*`")
 LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
@@ -181,53 +172,6 @@ def corpus_paragraphs():
     return home, corpus, out
 
 
-def stance_quotes(draft):
-    """The words of each stance quote of the brief of the piece that owns DRAFT."""
-    found = subprocess.run(pv_command() + ["piece", "find", draft], capture_output=True, text=True)
-    if found.returncode != 0 or not found.stdout.split():
-        return []
-    slug = found.stdout.split()[0]
-    path = pv("brief", "path", "--piece", slug).strip()
-    if not os.path.isfile(path):
-        return []
-    try:
-        brief = json.load(open(path))
-    except ValueError:
-        raise Stop("the brief at %s is not readable JSON" % path)
-    return [words(o.get("quote") or "") for o in brief.get("stance", []) if words(o.get("quote") or "")]
-
-
-def without_stance(a, quotes):
-    """The words of a with every run of 4 or more words shared with a stance quote taken out.
-
-    Each removed run leaves a marker behind, so a shared run with the corpus never bridges it.
-    Returns the words and how many were taken out."""
-    gone = [False] * len(a)
-    for q in quotes:
-        for m in difflib.SequenceMatcher(None, a, q, autojunk=False).get_matching_blocks():
-            if m.size >= 4 or (m.size and m.size == len(q)):
-                for k in range(m.a, m.a + m.size):
-                    gone[k] = True
-    out, taken = [], 0
-    for k, w in enumerate(a):
-        if gone[k]:
-            taken += 1
-            if not out or out[-1] != "\x00":
-                out.append("\x00")
-        else:
-            out.append(w)
-    return out, taken
-
-
-def shared(a, b, k):
-    return sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
-               if m.size >= k and "\x00" not in a[m.a:m.a + m.size])
-
-
-def counted(a):
-    return sum(1 for w in a if w != "\x00")
-
-
 def cmd_check(draft):
     lines = reader_lines(draft)
     if not any(kind in ("prose", "item") and words(t) for _, t, kind in lines):
@@ -254,16 +198,6 @@ def cmd_check(draft):
         print("  line %d: %s" % (n, t[:100]))
     if corpus_dashes == 0 and dashes:
         fails.append("%d long dash%s, which the corpus never writes" % (len(dashes), "" if len(dashes) == 1 else "es"))
-    quotes = stance_quotes(draft)
-    corpus_sents = [(name, words(s)) for name, text in corpus for s in SENT.split(text) if len(words(s)) >= 8]
-    for line, para in paragraphs(draft):
-        for s in SENT.split(para):
-            a, _ = without_stance(words(s), quotes)
-            for name, c in corpus_sents:
-                if len(c) <= counted(a) and shared(a, c, len(c)) >= len(c):
-                    fails.append("line %d carries a whole corpus sentence of corpus:%s#%s" % (
-                        line, name, " ".join(c[:6])))
-                    break
     print("habits per 100 sentences, information only (a device goes where the sentence wants it):")
     prose = [(n, t) for n, t, kind in lines if kind in ("prose", "item", "cell")]
     for name, key, unit, rx in DEVICES:
@@ -276,61 +210,48 @@ def cmd_check(draft):
     return 1 if fails else 0
 
 
-def cmd_reuse(draft):
-    paras = paragraphs(draft)
-    if not any(len(words(p)) >= 1 for _, p in paras):
+SHARE_HEAD = "## What the paragraphs share with the corpus"
+MARKED = re.compile(r"^- para (\d+), line (\d+): follows the corpus\b")
+
+
+def piece_of(draft):
+    found = subprocess.run(pv_command() + ["piece", "find", draft], capture_output=True, text=True)
+    if found.returncode != 0 or not found.stdout.split():
+        raise Stop("no piece owns %s, so pv has no stance and no shared runs for it; give --piece" % draft)
+    return found.stdout.split()[0]
+
+
+def cmd_reuse(draft, slug):
+    read(draft)
+    if not any(len(words(p)) >= 1 for _, p in paragraphs(draft)):
         raise Stop("%s holds no prose paragraph to measure" % draft)
-    _, _, corpus = corpus_paragraphs()
-    passages = [(name, text) for name, text in corpus if len(words(text)) >= 8]
-    quotes = stance_quotes(draft)
-    reused = 0
-    for line, para in paras:
-        whole, taken = without_stance(words(para), quotes)
-        n_words = counted(whole)
-        if n_words < 8:
-            print("line %d: %d words outside stance quotes, too few to measure: not reused" % (line, n_words))
-            continue
-        ps = [x for x in SENT.split(para) if words(x)]
-        best = (0, 0, 0, "", "")
-        for name, text in passages:
-            cs = [words(c) for c in SENT.split(text) if words(c)]
-            follow, last, single = 0, -1, 0
-            for x in ps:
-                w, _ = without_stance(words(x), quotes)
-                if not counted(w):
-                    continue
-                j, share = max(((j, shared(w, c, 3) / counted(w)) for j, c in enumerate(cs)),
-                               key=lambda t: t[1], default=(-1, 0))
-                single = max(single, share)
-                if share >= 0.5 and j > last:
-                    follow, last = follow + 1, j
-            long = shared(whole, words(text), 8)
-            key = (follow, long, single)
-            if key > best[:3]:
-                best = (follow, long, single, name, " ".join(text.split()[:5]))
-        follow, long, single, name, head = best
-        if len(ps) >= 2:
-            is_reused = (follow >= 2 and 2 * follow >= len(ps)) or 2 * long >= n_words
-            how = "%d of %d sentences follow" % (follow, len(ps))
-        else:
-            is_reused = single >= 0.5 or 2 * long >= n_words
-            how = "its one sentence shares %d%% of its words in runs of 3 or more with" % round(100 * single)
-        reused += is_reused
-        print("line %d: %s %s, %d of %d words in shared runs of 8 or more%s: %s" % (
-            line, how, ("corpus:%s#%s" % (name, head)) if name else "no passage", long, n_words,
-            (", %d words of a stance quote not counted" % taken) if taken else "",
-            "reused" if is_reused else "not reused"))
-    print("reuse: %d paragraph%s reused (%d stance quotes taken out first)" % (
-        reused, "" if reused == 1 else "s", len(quotes)))
-    return 1 if reused else 0
+    pack = pv("pack", "reader", "--piece", slug or piece_of(draft), "--draft", draft, "--for", "voice")
+    lines = pack.splitlines()
+    if SHARE_HEAD not in lines:
+        raise Stop("the voice pack pv printed has no section \"%s\"" % SHARE_HEAD[3:])
+    start = lines.index(SHARE_HEAD)
+    end = next((k for k in range(start + 1, len(lines)) if lines[k].startswith("## ")), len(lines))
+    section = lines[start:end]
+    while section and not section[-1].strip():
+        section.pop()
+    print("\n".join(section))
+    marked = [m.group(1) for m in (MARKED.match(x) for x in section) if m]
+    print("")
+    print("reuse: %d paragraph%s pv marks as following the corpus%s" % (
+        len(marked), "" if len(marked) == 1 else "s", (" (para %s)" % ", ".join(marked)) if marked else ""))
+    return 1 if marked else 0
 
 
 def main(argv):
-    if len(argv) != 3 or argv[1] not in ("check", "reuse"):
+    args = argv[1:]
+    slug = None
+    if len(args) == 4 and args[0] == "reuse" and args[2] == "--piece":
+        slug, args = args[3], args[:2]
+    if len(args) != 2 or args[0] not in ("check", "reuse"):
         sys.stderr.write(__doc__)
         return 2
     try:
-        return cmd_check(argv[2]) if argv[1] == "check" else cmd_reuse(argv[2])
+        return cmd_check(args[1]) if args[0] == "check" else cmd_reuse(args[1], slug)
     except Stop as e:
         print("measure.py: %s" % e)
         return 2

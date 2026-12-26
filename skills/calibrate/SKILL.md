@@ -44,7 +44,7 @@ pv check <sample>
 
 When it reads as machine prose (many lexicon or rhythm findings, or a shape the author's other samples never use), say so plainly, quote the lines that read that way and ask the author about them, adding the sample only on their yes.
 
-To add a pasted sample, make a work directory with `mktemp -d -t plainvoice-cal.XXXXXX` (it is `WORK` below), save the sample byte for byte with the Write tool to `WORK/<name>.sample` and add it with the command below. The `.sample` extension keeps the prose hooks off the author's own text, which is never corrected.
+To add a pasted sample, make a work directory with `mktemp -d -t plainvoice-cal.XXXXXX` (it is `WORK` below). It sits outside the project because a sample belongs to no piece. `pv work new` makes a work directory only for a piece. Save the sample byte for byte with the Write tool to `WORK/<name>.sample` and add it with the command below. The `.sample` extension keeps the prose hooks off the author's own text, which is never corrected.
 
 ```
 pv corpus add <file> --provenance own-hand --register <register> --note "<what it is, in the author's words>"

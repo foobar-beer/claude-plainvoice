@@ -23,6 +23,9 @@ When the author asks where one piece stands, also run `pv gate --draft <draft>` 
 - "the two voice readers agree", which exists only when the external reader is enabled, fails on an external `no` or `cannot tell` against a voice `yes`. It is answered by the author reading the draft and settling it there.
 - An artifact line failing with `stored by an older pv, run the audit again` is answered by `/plainvoice:audit <draft>`.
 - "no text inside HTML blocks" is answered by writing that text as markdown.
+- "the draft holds only what pv reads" names the line pv reads in no unit (such as front matter) and what to write there instead.
+- "code assets hold code" is answered by pasting the asset's content from the brief into its fence again, since the brief holds the text the author approved.
+- "every requirement met" with a `REQ-UNMET` finding that begins `Angle.` is answered by a rewrite that carries the brief's angle again, through `/plainvoice:rewrite <slug>`.
 - "external reader ok" on a status other than `ok` is answered by a later run of the external reader that passes.
 - "connective share within dials" or "connective run within dials" means too many units carry no fact, or too many in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 - Every other FAIL is answered by what its detail names.

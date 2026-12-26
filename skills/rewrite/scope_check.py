@@ -13,27 +13,33 @@ One rule. Every block of the draft before the round that no finding points
 at is in the draft after it, byte for byte and in the same order. A block
 is a unit of `pv segment` (a sentence, heading, list item, table cell,
 caption or quoted block, with its heading level or list marker) or a piece
-read from the raw lines that segment leaves out: a fenced code block, an
-HTML comment such as an asset marker, an image line, a table rule, front
-matter and a link definition. A paragraph break counts as a block of its
-own, so a split or a merge of paragraphs is a change.
+read from the raw lines that segment leaves out: a fenced code block (in a
+piece draft always a code asset, whose text is the brief's), an HTML
+comment such as an asset marker, an image line, a table rule and a link
+definition. A paragraph break counts as a block of its own, so a split or
+a merge of paragraphs is a change.
 
 A finding points at the units its `line` falls inside and the units its
-`excerpt` runs on into. A unit that carries a stance item (the facts map
-gives it an O id) is pointed at only by a finding whose excerpt quotes
-that unit. A paragraph break may change only beside a unit a finding
-points at. New blocks may go in only beside a block a finding points at,
+`excerpt` runs on into. A protected unit is pointed at only by a finding
+whose excerpt quotes that unit. A unit is protected when it carries a
+stance item (the facts map gives it an O id) or, with --stance, when it
+holds a keep string of the plan, the angle's included. A code block is never pointed at, since a code asset's text is the
+brief's and no repair changes it. A paragraph break may change only beside a
+unit a finding points at. New blocks may go in only beside a block a finding points at,
 or anywhere when a finding has no line, such as a missing must fact.
 
 With --stance the plan's keep lines are checked too. PLAN is the writer's
-plan file. It holds one line per stance item in exactly this form, starting
-at the first column:
+plan file. It holds one line per stance item and one for the brief's angle,
+in exactly this form, starting at the first column:
 
     keep: O2 | mesh sieve | drum sieve | pillowcase | two winters
+    keep: angle | a stand by the window | the truing gauge never does
 
-or the single line `keep: none` when the brief has no stance item. A string
-the draft held before the round and lost in it fails the round, unless
-DROPPED names it. DROPPED holds one string per line, either bare or as the
+or the single line `keep: none` when the brief has neither. Strings are
+compared with runs of white space read as one space, so a line break the
+round moved does not count. A stance string the draft held before the
+round and lost in it fails the round, unless DROPPED names it. An angle
+string is never dropped, so losing one always fails the round. DROPPED holds one string per line, either bare or as the
 writer returns it: dropped: "<string>" (O2) because <reason>. It is empty
 when the writer dropped nothing.
 
@@ -59,7 +65,7 @@ LINK_DEF = re.compile(r"^\s{0,3}\[[^\]]+\]:\s")
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s")
 LIST_MARK = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
 QUOTE_MARK = re.compile(r"^\s*((?:>\s*)+)")
-KEEP_LINE = re.compile(r"^keep: (O\d+) \| (.+)$")
+KEEP_LINE = re.compile(r"^keep: (O\d+|angle) \| (.+)$")
 DROPPED_LINE = re.compile(r'^dropped: "(.+?)"')
 SPACE = re.compile(r"\s+")
 
@@ -199,7 +205,20 @@ def quotes(excerpt, text):
     return head in t or t[:40] in e
 
 
-def pointed(before, rows, stance_shas):
+def is_protected(b, stance_shas, keep):
+    if b["type"] != "unit":
+        return False
+    if b.get("sha") in stance_shas:
+        return True
+    t = flat(b.get("text"))
+    return any(flat(k) in t for _, k in keep)
+
+
+def flat(s):
+    return SPACE.sub(" ", s or "").strip()
+
+
+def pointed(before, rows, stance_shas, keep=()):
     """Indexes of the blocks of the old draft that a finding points at, with a flag for a finding with no line."""
     hit, lineless = set(), False
     units = [i for i, b in enumerate(before) if b["type"] != "break"]
@@ -211,7 +230,9 @@ def pointed(before, rows, stance_shas):
         inside = [i for i in units if before[i]["line"] <= line <= before[i]["end"]]
         for i in inside:
             b = before[i]
-            if b["type"] == "unit" and b.get("sha") in stance_shas and not quotes(excerpt, b["text"]):
+            if b["kind"] == "code block":
+                continue
+            if is_protected(b, stance_shas, keep) and not quotes(excerpt, b["text"]):
                 continue
             hit.add(i)
         rest = norm(excerpt)
@@ -239,8 +260,8 @@ def describe(b):
     return "%s at %s" % (kind, where), short
 
 
-def scope_problems(before, after, rows, stance_shas):
-    hit, lineless = pointed(before, rows, stance_shas)
+def scope_problems(before, after, rows, stance_shas, keep=()):
+    hit, lineless = pointed(before, rows, stance_shas, keep)
 
     def allowed_break(i):
         near = [j for j in (i - 1, i + 1) if 0 <= j < len(before)]
@@ -264,6 +285,10 @@ def scope_problems(before, after, rows, stance_shas):
             if i in hit:
                 continue
             what, text = describe(b)
+            if b["kind"] == "code block":
+                out.append("%s %s, which no round may do, since a code asset's text is the brief's: %s" % (
+                    what, "removed" if op == "delete" else "changed", text))
+                continue
             if op == "delete":
                 verb = "removed or moved"
             elif len(old_units) == 1 and len(new_units) > 1 and b["type"] == "unit":
@@ -309,15 +334,16 @@ def read_keep(plan):
             m = KEEP_LINE.match(s)
             if not m:
                 raise CannotCheck("plan line %d does not parse as a keep line: %s (the form is "
-                                  "\"keep: O1 | <string> | <string>\" at the first column, or \"keep: none\")" % (n, s.strip()))
+                                  "\"keep: O1 | <string> | <string>\" or \"keep: angle | <string>\" at the first column, or "
+                                  "\"keep: none\")" % (n, s.strip()))
             parts = [p.strip() for p in m.group(2).split(" | ")]
             if not all(parts):
                 raise CannotCheck("plan line %d holds an empty keep string" % n)
             keep += [(m.group(1), p) for p in parts]
             found = True
     if not found:
-        raise CannotCheck("the plan %s has no keep line; it needs one \"keep: O1 | ...\" line per stance item, "
-                          "or \"keep: none\"" % plan)
+        raise CannotCheck("the plan %s has no keep line; it needs one \"keep: O1 | ...\" line per stance item "
+                          "and one \"keep: angle | ...\" for the angle, or \"keep: none\"" % plan)
     return keep
 
 
@@ -363,9 +389,14 @@ def main(argv):
     except CannotCheck as e:
         print("scope_check: cannot check: %s" % e)
         return 2
-    out = scope_problems(before, after, rows, stance_shas)
+    out = scope_problems(before, after, rows, stance_shas, keep)
+    old_flat, new_flat, gone = flat(old_text), flat(new_text), {flat(d) for d in dropped}
     for sid, k in keep:
-        if k in old_text and k not in new_text and k not in dropped:
+        if flat(k) not in old_flat or flat(k) in new_flat:
+            continue
+        if sid == "angle":
+            out.append("the angle lost \"%s\", which no round may drop" % k)
+        elif flat(k) not in gone:
             out.append("%s lost \"%s\" and the writer's return does not name it as dropped" % (sid, k))
     if not out:
         print("scope: every change sits where a finding points")

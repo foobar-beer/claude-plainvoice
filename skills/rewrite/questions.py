@@ -46,7 +46,22 @@ brief as the author's own text through the brief skill.
       with ROUND. Prints one line per closed entry.
 
   questions.py render LEDGER SLUG
-      Prints questions.md, grouped and numbered straight through.
+      Prints questions.md, grouped and numbered straight through, with near
+      duplicates merged so the author answers each thing once. An entry
+      merged into another (see merge) is shown inside that entry's item with
+      its own wording. Two rules merge without being told. Two questions
+      with the same words, case and white space aside, are one item. A
+      question that names the term of exactly one term:<term> entry (the
+      writer's question for a term the brief does not define) and asks
+      nothing else, at most one word aside, joins that entry's item. A
+      question that asks about nothing but the terms of term entries gets no
+      item of its own. Each of those items says it answers it too. Terms
+      match as whole words, singular and plural alike.
+
+  questions.py merge LEDGER ID INTO_ID
+      Records that the open entry ID asks the same thing as the open entry
+      INTO_ID, so render shows both as one item and the author answers
+      once. The merge follows INTO_ID through later rounds. Prints one line.
 
 A malformed ledger, findings file or segment file, a missing file or a
 ROUND that is no whole number prints one line and exits 2.
@@ -290,30 +305,128 @@ def cmd_prune(a):
     return 0
 
 
+TOKEN = re.compile(r"[a-z0-9_]+")
+BOILERPLATE = set("""a an the to in of for and or on at by with from as is are was be it its this that these those
+what whats which who whom where when why how does do did doing can could would should will one line lines each
+every mean means meaning your their they them reader readers you me my i word words never heard has have had
+follow say tell told plain simple just only also so if than then there here into about step steps""".split())
+
+
+def stem(w):
+    if len(w) > 5 and w.endswith("ing"):
+        w = w[:-3]
+    if len(w) > 4 and w.endswith("ies"):
+        w = w[:-3] + "y"
+    elif len(w) > 3 and w.endswith("es") and not w.endswith("ses"):
+        w = w[:-2]
+    elif len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        w = w[:-1]
+    if len(w) > 3 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
+
+def stems(text):
+    return [stem(t) for t in TOKEN.findall((text or "").lower())]
+
+
+QUIET = {stem(w) for w in BOILERPLATE} | BOILERPLATE
+
+
+def term_spans(qs, terms):
+    """The terms a question names, longest first, each matched on whole stemmed words that no longer term took."""
+    taken, found = [False] * len(qs), []
+    for key, ts in sorted(terms, key=lambda t: -len(t[1])):
+        k = len(ts)
+        for i in range(len(qs) - k + 1):
+            if qs[i:i + k] == ts and not any(taken[i:i + k]):
+                for j in range(i, i + k):
+                    taken[j] = True
+                found.append(key)
+                break
+    return found, [w for w, t in zip(qs, taken) if not t]
+
+
+def items(entries):
+    """Rendered items: [head entry, [entries merged into it], [ids it answers too]]."""
+    terms = [(e["id"], stems(e["id"][5:])) for e in entries if e["id"].startswith("term:") and stems(e["id"][5:])]
+    head = {e["id"]: [e, [], []] for e in entries}
+    first = {e["first_id"]: e["id"] for e in entries}
+    order, by_text = [], {}
+    for e in entries:
+        into = first.get(e.get("merged_into"))
+        if into and into != e["id"] and not head[into][0].get("merged_into"):
+            head[into][1].append(e)
+            continue
+        if e["id"].startswith("term:"):
+            order.append(e["id"])
+            continue
+        named, rest = term_spans(stems(e["question"]), terms)
+        left = [w for w in rest if w not in QUIET]
+        if len(named) == 1 and len(left) <= 1:
+            head[named[0]][1].append(e)
+            continue
+        if len(named) > 1 and not left:
+            for key in named:
+                head[key][2].append(e["id"])
+            continue
+        text = norm(e["question"])
+        if text in by_text:
+            head[by_text[text]][1].append(e)
+            continue
+        by_text[text] = e["id"]
+        order.append(e["id"])
+    return [head[k] for k in order]
+
+
 def cmd_render(a):
     ledger_path, slug = a
     led = load_ledger(ledger_path)
     out = ["# Questions for the author, piece %s" % slug, "",
            "Answer each in one line. /plainvoice:brief %s takes the answers in this order." % slug]
     n = 0
+    who = {"writer": "the writer", "sort": "the sort"}
+    merged = items(led["open"])
     for key, title in GROUPS:
-        group = [e for e in led["open"] if e["group"] == key]
+        group = [it for it in merged if it[0]["group"] == key]
         if not group:
             continue
         out += ["", "## " + title]
-        for e in group:
+        for e, joined, also in group:
             n += 1
             first = "" if e["first_id"] == e["id"] else ", first raised as %s" % e["first_id"]
-            who = "the writer" if e["from"] == "writer" else "the sort"
-            out.append("%d. %s (round %d, from %s%s). %s" % (n, e["id"], e["round"], who, first, e["question"]))
+            line = "%d. %s (round %d, from %s%s). %s" % (n, e["id"], e["round"], who[e["from"]], first, e["question"])
+            for j in joined:
+                line += " Merged with %s (round %d, from %s), which asks: %s" % (
+                    j["id"], j["round"], who[j["from"]], j["question"])
+            if also:
+                line += " Your answer answers %s too." % ", ".join(also)
+            out.append(line)
     if n == 0:
         out += ["", "No question is open."]
     print("\n".join(out))
     return 0
 
 
+def cmd_merge(a):
+    ledger_path, fid, into = a
+    led = load_ledger(ledger_path)
+    e, h = live(led, fid), live(led, into)
+    if e is None or h is None or e is h:
+        raise Bad("merge needs two different open entries; %s or %s is not one" % (fid, into))
+    if h.get("merged_into"):
+        raise Bad("%s is itself merged into another entry; merge into that one" % into)
+    for x in led["open"]:
+        if x.get("merged_into") == e["first_id"]:
+            x["merged_into"] = h["first_id"]
+    e["merged_into"] = h["first_id"]
+    save(ledger_path, led)
+    print("merged: %s asks the same thing as %s" % (fid, into))
+    return 0
+
+
 def main(argv):
-    cmds = {"add": (cmd_add, 8), "ask": (cmd_ask, 6), "update": (cmd_update, 4), "same": (cmd_same, 5),
+    cmds = {"merge": (cmd_merge, 3), "add": (cmd_add, 8), "ask": (cmd_ask, 6), "update": (cmd_update, 4), "same": (cmd_same, 5),
             "unlink": (cmd_unlink, 2), "prune": (cmd_prune, 2), "render": (cmd_render, 2)}
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
         sys.stderr.write(__doc__)

@@ -46,20 +46,24 @@ The write and rewrite skills read this file and follow this section too. It take
 
 ### P1. Work directory and dials
 
-Make a work directory and keep the path it prints, which is `WORK` below. It sits in the system temp directory because pv writes the packs and findings into it through shell redirects, which the plainvoice hooks refuse inside `.plainvoice/`. Name its full path whenever you point the author to a file in it. Then read the dials.
+pv owns a work directory for the piece inside the project, `.plainvoice/work/<slug>-<UTC time>/`. Make one when you have none from an earlier step of this run and keep the path it prints, which is `WORK` below. The write and rewrite loops make it once and pass it on, so every round of a run uses the same `WORK`. Name its full path whenever you point the author to a file in it. Then read the dials.
 
 ```
-mktemp -d -t plainvoice-audit.XXXXXX
+pv work new --piece <slug>
 pv dials show --json
 ```
 
-Two keys matter here. `external.enabled` says whether the external reader runs. `models` may name a model for `voice_reader`, `fact_reader`, `requirements_reader` or `cold_reader`. When it names `sonnet`, `opus`, `haiku` or `fable` and that differs from the agent's default (voice-reader opus, fact-reader sonnet, requirements-reader sonnet, cold-reader opus), pass it as the `model` parameter when you spawn that agent. The Agent tool takes only those aliases, so when a dial names `inherit` or a full model id, spawn the agent on its default and say so in your report.
+Every pv command that prints a pack or a listing takes `--out <path>` and writes the file itself, then prints one line naming it. That is how anything pv prints reaches `WORK`. The plainvoice hooks refuse a shell redirect, a `cp` and any script run on a path inside `.plainvoice/`. The readers write their artifacts there with the Write tool, which the hooks allow. Run every command below as a Bash call of its own.
+
+Two keys of the dials matter here. `external.enabled` says whether the external reader runs. `models` may name a model for `voice_reader`, `fact_reader`, `requirements_reader` or `cold_reader`. When it names `sonnet`, `opus`, `haiku` or `fable` and that differs from the agent's default (voice-reader opus, fact-reader sonnet, requirements-reader sonnet, cold-reader opus), pass it as the `model` parameter when you spawn that agent. The Agent tool takes only those aliases, so when a dial names `inherit` or a full model id, spawn the agent on its default and say so in your report.
 
 ### P2. Deterministic check
 
+Write `K` as the number of this audit in `WORK`, as P4 says, before you run it.
+
 ```
-pv check <draft> --json > WORK/check.json
-pv audit ingest check WORK/check.json --draft <draft>
+pv check <draft> --json --out WORK/check-a<K>.json
+pv audit ingest check WORK/check-a<K>.json --draft <draft>
 ```
 
 Exit status 1 from `pv check` means it found block findings, which is a result to carry on with. Exit status 2 is an error, so stop and show its output to the author verbatim.
@@ -67,37 +71,29 @@ Exit status 1 from `pv check` means it found block findings, which is a result t
 ### P3. One pack per reader
 
 ```
-pv pack reader --piece <slug> --draft <draft> --for voice > WORK/pack-voice.md
-pv pack reader --piece <slug> --draft <draft> --for facts > WORK/pack-facts.md
-pv pack reader --piece <slug> --draft <draft> --for requirements > WORK/pack-requirements.md
-pv pack reader --piece <slug> --draft <draft> --for cold > WORK/pack-cold.md
+pv pack reader --piece <slug> --draft <draft> --for voice --out WORK/pack-voice-a<K>.md
+pv pack reader --piece <slug> --draft <draft> --for facts --out WORK/pack-facts-a<K>.md
+pv pack reader --piece <slug> --draft <draft> --for requirements --out WORK/pack-requirements-a<K>.md
+pv pack reader --piece <slug> --draft <draft> --for cold --out WORK/pack-cold-a<K>.md
+pv brief show --piece <slug>
 ```
 
-The voice reader also gets the author's own words, the stance quotes of the brief, so it never raises a finding on them. Until the voice pack carries them in a section headed `## The author's own words in this piece`, build that section from a copy of the brief. Run each command as a Bash call of its own.
+Each pack holds only what its reader may see. The voice pack carries the author's own words in this piece (the brief's stance quotes) and what each prose paragraph shares with the corpus, which pv computes. The cold pack carries the publication, the audience and the call to action with no fact sheet or voice material. The facts and requirements packs carry no voice material.
 
-```
-pv brief path --piece <slug>
-cp <the path it printed> WORK/brief.json
-python3 ${CLAUDE_PLUGIN_ROOT}/skills/audit/stance_quotes.py WORK/brief.json > WORK/stance.md
-grep -c "^## The author's own words in this piece" WORK/pack-voice.md
-```
-
-When the last command prints 1 or more, the pack carries the section itself and the voice reader's prompt leaves out its `Author's words` sentence.
-
-Each pack holds only what its reader may see. The cold pack carries the publication, the audience and the call to action with no fact sheet or voice material. The facts and requirements packs carry no voice material.
+The requirements reader holds the draft to the brief's angle too. Its pack does not show the angle. Take the angle from the "Angle" section of `pv brief show`, the one line inside its fence, exactly as printed. When the brief has no angle, that prompt carries no angle.
 
 ### P4. Four fresh readers in one message
 
-Spawn all four with the Agent tool in ONE message, four Agent calls in the same reply, so they run in parallel. Each starts fresh and receives only the paths below. Give none of them anything from this conversation, whether a summary of the draft or an opinion about it.
+Spawn all four with the Agent tool in ONE message, four Agent calls in the same reply, so they run in parallel. Each starts fresh and receives only what its row below gives. Give none of them anything from this conversation, whether a summary of the draft or an opinion about it.
 
 | subagent_type | prompt |
 | --- | --- |
-| `plainvoice:voice-reader` | `Pack: WORK/pack-voice.md. Draft: <draft>. Author's words: WORK/stance.md. Write your artifact to WORK/voice-a<K>.json.` |
-| `plainvoice:fact-reader` | `Pack: WORK/pack-facts.md. Draft: <draft>. Write your artifact to WORK/facts-a<K>.json.` |
-| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements.md. Draft: <draft>. Write your artifact to WORK/requirements-a<K>.json.` |
-| `plainvoice:cold-reader` | `Pack: WORK/pack-cold.md. Draft: <draft>. Write your artifact to WORK/coldread-a<K>.json.` |
+| `plainvoice:voice-reader` | `Pack: WORK/pack-voice-a<K>.md. Draft: <draft>. Write your artifact to WORK/voice-a<K>.json.` |
+| `plainvoice:fact-reader` | `Pack: WORK/pack-facts-a<K>.md. Draft: <draft>. Write your artifact to WORK/facts-a<K>.json.` |
+| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements-a<K>.md. Draft: <draft>. Angle: "<the angle>". Write your artifact to WORK/requirements-a<K>.json.` |
+| `plainvoice:cold-reader` | `Pack: WORK/pack-cold-a<K>.md. Draft: <draft>. Write your artifact to WORK/coldread-a<K>.json.` |
 
-Write the actual paths in place of `WORK` and `<draft>`. Each reader writes only its own artifact path, with the Write tool. It runs no script of its own. Write `K` as the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its artifacts with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.
+Write the actual paths in place of `WORK` and `<draft>`. Each reader writes only its own artifact path, with the Write tool. It corrects the file only with the Edit tool. It runs no script of its own. `K` is the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json`, `check-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its files with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.
 
 ### P5. Ingest
 
@@ -108,12 +104,12 @@ pv audit ingest requirements WORK/requirements-a<K>.json --draft <draft>
 pv audit ingest coldread WORK/coldread-a<K>.json --draft <draft>
 ```
 
-When `pv audit ingest` rejects an artifact, the retry is a fresh read of the draft, never a patch of the rejected file. Each instrument gets one retry.
+When `pv audit ingest` rejects an artifact, it moves the file to `<name>.rejected-<n>.json` beside it, since it sits in a work directory pv made. It says so in its output. The retry is a fresh read of the draft, never a patch of the rejected file. Each instrument gets one retry.
 
-1. Keep the rejection text, meaning the lines pv printed after `rejected`, then delete the rejected file so no reader can open it: `rm WORK/<instrument>-a<K>.json`.
-2. Confirm it is gone with `test ! -e WORK/<instrument>-a<K>.json`.
-3. Spawn a fresh reader of the same type with the same pack and draft and a new output path, `WORK/<instrument>-a<K>-retry.json`. Its prompt is the usual one with that path, followed by the line `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and the rejection lines verbatim. Give it nothing else from the earlier artifact.
-4. Ingest `WORK/<instrument>-a<K>-retry.json`. When the reader says it read, copied or edited an earlier artifact, the retry does not count. A second rejection, or a retry that does not count, means the instrument failed to run. Report it to the author that way with the rejection text.
+1. Keep the rejection text, meaning the problem lines pv printed after `rejected`.
+2. Confirm the artifact path is free with `test ! -e WORK/<instrument>-a<K>.json`. When pv says it could not move the file, the retry still goes to a new path.
+3. Spawn a fresh reader of the same type with the same pack and draft and a new output path, `WORK/<instrument>-a<K>-retry.json`. Its prompt is the usual one with that path, followed by the line `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and the problem lines verbatim. Give it nothing else from the earlier artifact.
+4. Ingest `WORK/<instrument>-a<K>-retry.json`. When the reader says it read, copied or edited an earlier artifact, or ran a program on its own, the retry does not count. A second rejection, or a retry that does not count, means the instrument failed to run. Report it to the author that way with the rejection text.
 
 ### P6. External reader
 
@@ -127,13 +123,15 @@ pv external run --piece <slug> --draft <draft>
 
 ```
 pv findings --draft <draft> --open
-pv findings --draft <draft> --open --json > WORK/findings.json
+pv findings --draft <draft> --open --json --out WORK/findings-a<K>.json
 pv gate --draft <draft>
 ```
 
-Show the first and the last output to the author verbatim, each in its own fenced block with nothing else inside it and nothing trimmed. The plain `pv findings` output cuts a long message or excerpt short with ` ...`. Below its fenced block, for every line it cut short, give the finding's id with its whole `message` and `excerpt` from `WORK/findings.json`, matched by `id`, so the author reads what the reader actually wrote.
+Show the first and the last output to the author verbatim, each in its own fenced block with nothing else inside it and nothing trimmed. pv prints every message and excerpt whole, wrapping a long line onto continuation lines indented deeper.
 
-`pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. It prints a voice register finding first. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
+`pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. It prints each reader's overall answer first, then a voice register finding, then the rest. `pv findings --json` carries the same overall answers under `overall`, one object per reader with an artifact. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
+
+A check finding whose words all lie inside a stance quote the draft reproduces is a candidate whose message ends `(the author's words, stance O1)`. The voice reader answers it, so it is no finding of the writer's. A long dash, an attribution line or a `U-` read code inside a quote stays a finding.
 
 A FAIL on "connective share within dials" or "connective run within dials" means too many units of the draft carry no fact, or too many of them in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 
@@ -143,7 +141,9 @@ Some gate conditions rest on the readers' judgment of the whole draft.
 - "the voice reader says the draft sounds like the author" passes only when the voice reader's overall answer is `yes`. The gate line and `pv findings` print the paragraph counts and each paragraph that is not `yes`.
 - "the two voice readers agree" is there only when the external reader is enabled. The two answers are compared only when the voice reader says `yes`. It fails when the external reader says `no` or `cannot tell`, since either leaves the yes unconfirmed. When the voice reader did not say `yes` it already fails its own line, so the gate prints `INFO  the two voice readers agree: not compared, the voice reader did not say yes` in place of a PASS or FAIL.
 - An artifact line such as "facts artifact for the current draft" that fails with `stored by an older pv, run the audit again` is answered by running this audit again.
-- An INFO line such as `not in the fact map: 1 code block; not in the voice paragraphs: 1 heading, 1 caption, 1 table, 1 code block` counts what the draft holds that no reader was asked about. The packs say why. The line fails nothing. "no text inside HTML blocks" fails while the draft holds words a reader would see inside HTML, which pv cannot read. Writing that text as markdown answers it.
+- An INFO line such as `not in the fact map: 1 code block; not in the voice paragraphs: 1 heading, 1 caption, 1 table, 1 code block` counts what the draft holds that no reader was asked about. The packs say why. The line fails nothing.
+- "the draft holds only what pv reads" fails on a line pv reads in no unit: front matter, a fence that is not a code asset of the brief under its marker, a line indented as code, a comment beside other text. Its detail names the line and what to write instead.
+- "code assets hold code" fails when a code asset's fence is not the asset's content in the brief. Its detail names the first line that differs. The fix is to paste the content from the brief again. The brief is never changed to match the draft, since its content is what the author approved.
 
 What resolves each kind of open finding:
 
@@ -159,7 +159,7 @@ When you are running this skill directly, report in this order. Add nothing else
 
 1. On an unapproved brief, the trial line from step 1, alone on the first line. Then the draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
 2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run.
-3. The voice reader's overall answer, whole, read with the Read tool from the stored voice artifact at the path `pv audit ingest voice` printed under its `stored` line (`<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`). Give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short and `pv findings --json` does not carry them. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what resolves each, as P7 lists it.
+3. The voice reader's overall answer, whole, from `overall.voice` in `WORK/findings-a<K>.json`. Give `answer`, `confidence`, every reason and `corpus_gap` as written. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what resolves each, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On an unapproved brief, offer approval as the next step through `/plainvoice:brief <slug>`.
 
