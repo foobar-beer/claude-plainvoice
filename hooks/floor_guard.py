@@ -17,19 +17,21 @@ is read for the floor. Any internal error there lets the call through.
 
 The piece record. Write and Edit may not touch a piece's audits directory,
 its log.jsonl or a waivers.json (piece.is_protected_path), including through
-a symlink. A Bash command that names a path at or under
-.plainvoice/pieces/<slug>, the pieces directory or .plainvoice itself, or
-runs from inside the .plainvoice tree, may do so only as an argument of pv
-or of a reader pv trusts, such as cat, jq, grep or sed -n (see bashguard).
-python3 -c and node -e code may read a piece when it holds no write call.
-This part fails closed. A command that touches the tree and cannot be read
-safely is denied. The draft and brief.json are still edited with Write and
-Edit. Path words resolve through symlinks, so a link into a piece is caught
-even when the command never names .plainvoice. Out of scope are commands
-that change the whole tree without naming it: git checkout ., git reset
---hard, git clean, git stash pop, rm -rf . and a find from the project
-root. So are a move, copy, sync or archive extraction onto the project
-root. So are patch and git apply, whose targets sit inside the patch.
+a symlink. A Bash script that names the .plainvoice tree, or runs from
+inside it, may only read (see bashguard). Every command in it, loop bodies,
+pipelines, substitutions and bash -c bodies included, has to be one the
+guard trusts: pv, a builtin that changes no file, a reader whose options
+are parsed and checked, a git read, python3 or node code that passes the
+write scan, or a copy out of the tree. Anything else is refused by name,
+so a writer nobody listed is refused too. This part fails closed. A script
+that names the tree and cannot be read safely is denied. The draft and
+brief.json are still edited with Write and Edit. Path words resolve through
+symlinks and globs, so a link into a piece is caught even when the command
+never spells .plainvoice. Out of scope are commands that change the whole
+tree without naming it: git checkout ., git reset --hard, git clean, git
+stash pop, rm -rf . and a find from the project root. So are a move, copy,
+sync or archive extraction onto the project root. So are patch and git
+apply run outside the tree, whose targets sit inside the patch.
 
 Author decisions. pv waive and pv brief approve, when a command would run
 them (bare, by path, as python3 <path>/pv, python3 -m plainvoice.cli or
@@ -968,10 +970,7 @@ def guard_bash_command(data, cmd):
     then the message floor, which needs a voice and fails open."""
     raw_cwd = data.get("cwd")
     cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else os.getcwd()
-    if bashguard.touches_tree(cmd, cwd):
-        reason = bashguard.record_check(cmd, cwd)
-    else:
-        reason = bashguard.symlink_check(cmd, cwd)
+    reason = bashguard.check(cmd, cwd)
     if reason:
         deny(reason)
         return

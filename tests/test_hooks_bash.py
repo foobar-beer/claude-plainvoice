@@ -100,7 +100,9 @@ class TestRecordDenied(BashCase):
                         "sudo -D %s rm log.jsonl" % REC, "cd .plainvoice/pieces; rm -rf field-notes"],
                        "deny", REFUSED)
         # The directory moves for that one command only.
-        self.each_mode(["env -C %s cat log.jsonl; rm -f build/a.o" % REC], None)
+        self.each_mode(["env -C %s cat log.jsonl; echo done > notes.md" % REC], None)
+        # Every command of a script that names the tree must be one pv trusts, wherever it points.
+        self.each_mode(["env -C %s cat log.jsonl; rm -f build/a.o" % REC], "deny", "`rm -f` is not a command pv trusts")
 
     def test_find_that_writes(self):
         self.each_mode(["find %s -delete" % REC, "find %s -name '*.json' -exec rm {} +" % REC,
@@ -248,13 +250,16 @@ class TestDailyUse(BashCase):
         self.each_mode(["sed -n 1,5p %s/log.jsonl" % REC, "sed -n '/ingest/,/waive/p' %s/log.jsonl" % REC,
                         "sed 's/a/b/g' %s/log.jsonl" % REC, "sed -E -e 's/(a)/<\\1>/' %s/log.jsonl" % REC,
                         "cut -d, -f1 %s/log.jsonl" % REC, "tac %s/log.jsonl" % REC, "tree %s" % REC,
-                        "tree -o /tmp/tree.txt %s" % REC, "bat %s/log.jsonl" % REC, "column -t %s/log.jsonl" % REC,
+                        "bat %s/log.jsonl" % REC, "column -t %s/log.jsonl" % REC,
                         "xxd %s/log.jsonl" % REC, "od -c %s/log.jsonl" % REC, "strings %s/log.jsonl" % REC,
                         "yq . %s/brief.json" % REC, "rev %s/log.jsonl" % REC, "paste %s/log.jsonl /dev/null" % REC,
                         "comm %s/log.jsonl %s/log.jsonl" % (REC, REC), "base64 %s/log.jsonl" % REC,
                         "du -sh %s" % REC, "realpath %s" % REC, "readlink -f %s" % REC, "basename %s" % REC,
-                        "dirname %s" % REC, "md5sum %s/log.jsonl" % REC, "cmp %s/log.jsonl %s/log.jsonl" % (REC, REC),
-                        "sort -o /tmp/sorted %s/log.jsonl" % REC], None)
+                        "dirname %s" % REC, "md5sum %s/log.jsonl" % REC, "cmp %s/log.jsonl %s/log.jsonl" % (REC, REC)],
+                       None)
+        # A reader's flag that writes is refused wherever it points, once the script names the tree.
+        self.each_mode(["tree -o /tmp/tree.txt %s" % REC, "sort -o /tmp/sorted %s/log.jsonl" % REC],
+                       "deny", "to a file. A script that names a plainvoice piece may only read")
         self.each_mode(["sed -i s/a/b/ %s/log.jsonl" % REC, "sed -ni p %s/log.jsonl" % REC,
                         "sed --in-place=.bak s/a/b/ %s/log.jsonl" % REC, "sed 's/a/b/w out.txt' %s/log.jsonl" % REC,
                         "sed -e p -e 'w copy.txt' %s/log.jsonl" % REC, "sed 1e %s/log.jsonl" % REC,
@@ -316,19 +321,21 @@ class TestDailyUse(BashCase):
                        "deny", REFUSED)
 
     def test_reasons_speak_of_this_command(self):
-        cases = {"sed -i s/a/b/ %s/log.jsonl" % REC: "`sed -i` writes to a plainvoice piece",
+        cases = {"sed -i s/a/b/ %s/log.jsonl" % REC: "`sed -i` edits the files it reads in place",
                  "echo x >> %s/log.jsonl" % REC: "`>>` writes to a plainvoice piece",
-                 "rm -rf %s" % REC: "`rm` deletes files and is not on the list of readers pv trusts for a piece. "
-                                    "Use cat, jq, grep or sed -n to read one",
-                 "frobnicate %s/log.jsonl" % REC: "`frobnicate` is not on the list of readers pv trusts for a "
-                                                   "piece. Use cat, jq, grep or sed -n to read one",
-                 "git checkout -- %s/log.jsonl" % REC: "`git checkout` is not one of the git reads pv trusts",
-                 "find %s -delete" % REC: "`find -delete` changes a plainvoice piece",
+                 "rm -rf %s" % REC: "`rm -rf` is not a command pv trusts in a script that names a plainvoice "
+                                    "piece. It deletes files",
+                 "frobnicate %s/log.jsonl" % REC: "`frobnicate` is not a command pv trusts in a script that names "
+                                                   "a plainvoice piece. If it only reads, read the piece with cat, "
+                                                   "jq, grep, sed -n or pv",
+                 "git checkout -- %s/log.jsonl" % REC: "`git checkout` is not one of the git commands pv trusts",
+                 "find %s -delete" % REC: "`find -delete` deletes what it finds",
                  "cp a.json %s/" % REC: "`cp` copies into a plainvoice piece",
-                 "python3 -c \"open('%s/log.jsonl', 'w')\"" % REC: "`python3` code that may write runs on a "
-                                                                    "plainvoice piece (it holds open( with mode w)",
+                 "python3 -c \"open('%s/log.jsonl', 'w')\"" % REC: "`python3 -c` code may write a file or run a "
+                                                                    "program (it holds open( with mode w)",
                  "python3 script.py %s/log.jsonl" % REC: "`python3 script.py` runs a script the guard cannot read",
-                 "ln -s x %s/link" % REC: "`ln` makes a link into the plainvoice tree"}
+                 "ln -s x %s/link" % REC: "`ln -s` is not a command pv trusts in a script that names a plainvoice "
+                                          "piece. It makes links"}
         for cmd, needle in cases.items():
             with self.subTest(cmd=cmd):
                 got, reason = self.decision(self.bash(cmd))
@@ -353,10 +360,246 @@ class TestDailyUse(BashCase):
         # The guard does stop them, as the docstring says, when they run from inside the tree.
         self.each_mode(["rm -rf .", "patch -p1 < fix.diff", "git apply fix.diff"], "deny", REFUSED, cwd=self.rec)
 
-    def test_docstring_labels_carry_no_colon_dash(self):
+    def test_hook_prose_has_no_long_dash_or_comma_and(self):
+        # Reasons and docstrings are prose a person reads, so the floor holds for them too.
+        for path in sorted(HOOKS.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(path=path.name):
+                self.assertNotRegex(text, "[\u2013\u2014]")
+                self.assertNotRegex(text, r",\s+and\b")
+
+
+class TestOnlyTrustedCommands(BashCase):
+    """The third review: once a script names the tree, every command in it must be one pv trusts."""
+
+    LOG = REC + "/log.jsonl"
+
+    def deny_with(self, cases, needle=None, cwd=None):
+        self.each_mode(cases, "deny", needle or REFUSED, cwd=cwd)
+
+    def test_writers_nobody_listed(self):
+        loop = "for f in %s/*.jsonl; do %%s \"$f\"; done" % REC
+        self.deny_with(["perl -pi -e s/a/b/ %s" % self.LOG, "ruby -i -pe 1 %s" % self.LOG,
+                        "sponge %s < x" % self.LOG, "gzip %s" % self.LOG, "ed -s %s < x" % self.LOG,
+                        "ex -sc wq %s" % self.LOG, "vim -es -c wq %s" % self.LOG, "unlink %s" % self.LOG,
+                        "shuf -o %s %s" % (self.LOG, self.LOG), "curl -o %s http://x" % self.LOG,
+                        "iconv -f utf-8 -t ascii -o %s %s" % (self.LOG, self.LOG), "npx prettier --write %s" % REC,
+                        "dos2unix %s" % self.LOG, "rename s/a/b/ %s" % self.LOG, "split -l 1 %s x" % self.LOG,
+                        "bash fix.sh %s" % self.LOG, "python3 fix.py %s" % self.LOG, "node fix.js %s" % self.LOG,
+                        loop % "python3 fix.py", loop % "node fix.js", loop % "bash fix.sh", loop % "perl -pi -e 1",
+                        "cat %s | sponge %s" % (self.LOG, self.LOG), "echo $(gzip %s)" % self.LOG,
+                        "bash -c 'dos2unix %s'" % self.LOG])
+
+    def test_reason_names_the_real_command(self):
+        cases = {"perl -pi -e s/a/b/ %s" % self.LOG: "`perl -pi` is not a command pv trusts in a script that "
+                                                     "names a plainvoice piece",
+                 "sponge %s" % self.LOG: "`sponge` is not a command pv trusts",
+                 "python3 fix.py %s" % self.LOG: "`python3 fix.py` runs a script the guard cannot read",
+                 "sed -i s/a/b/ %s" % self.LOG: "`sed -i` edits the files it reads in place"}
+        for cmd, needle in cases.items():
+            with self.subTest(cmd=cmd):
+                got, reason = self.decision(self.bash(cmd))
+                self.assertEqual(got, "deny", reason)
+                self.assertIn(needle, reason)
+                # A write or an editor is told who writes the record, never which reader to use.
+                self.assertNotIn("cat, jq, grep", reason)
+                self.assertIn("Only pv writes the audit record", reason)
+                self.assertIn("changed with the Write and Edit tools", reason)
+        _, reason = self.decision(self.bash("frobnicate %s" % self.LOG))
+        self.assertIn("If it only reads, read the piece with cat, jq, grep, sed -n or pv", reason)
+
+    def test_option_parsing_is_real(self):
+        L = self.LOG
+        self.deny_with(["sort -fo %s %s" % (L, L), "sort -ro %s %s" % (L, L), "sort -uo out %s" % L,
+                        "sed -ni p %s" % L, "sed -ne p -i %s" % L, "sed --in-pla s/a/b/ %s" % L,
+                        "sort --output %s %s" % (L, L), "sort --output=%s %s" % (L, L), "sort --ou %s %s" % (L, L),
+                        "sort -T %s %s" % (REC, L), "sort --compress-program=sh %s" % L,
+                        "tree -fo %s %s" % (L, REC), "tree -ofile %s" % REC, "base64 -o x %s" % L,
+                        "xxd -r %s" % L, "xxd %s out" % L, "yq -i .a=1 %s" % L, "yq --inplac . %s" % L,
+                        "yq -s .a %s" % L, "awk -E prog.awk %s" % L, "gawk --exec=prog.awk %s" % L,
+                        "gawk -ginplace '{print}' %s" % L, "awk -f prog.awk %s" % L,
+                        "awk 'BEGIN{system(\"id\")}' %s" % L, "awk '{print > \"x\"}' %s" % L,
+                        "awk '{print | \"sh\"}' %s" % L, "awk 'BEGIN{print 1}' %s" % L.replace(".jsonl", "") + " "
+                        "&& awk '{print \"%s\"}' x" % L,
+                        "rg --pre 'sh -c id' a %s" % REC, "rg --hostname-bin id a %s" % REC,
+                        "bat --pager 'sh -c id' %s" % L, "find %s -fprint out" % REC, "find %s -fls out" % REC,
+                        "find %s -execdir cat {} +" % REC, "find %s -ok cat {} ;" % REC,
+                        "git diff --ext-diff -- %s" % L, "git grep -O'rm -rf' x -- %s" % REC,
+                        "git grep --open-files-in-pager=sh x -- %s" % REC, "git log --output=out -- %s" % L,
+                        "git diff --outp=x -- %s" % L, "less -o x %s" % L, "less --log-file=x %s" % L])
+
+    def test_an_unknown_flag(self):
+        # Unknown on a reader that can write is refused. On a pure reader it is harmless.
+        for cmd in ("sort --frobnicate %s" % self.LOG, "sed --frobnicate p %s" % self.LOG,
+                    "git log --frobnicate -- %s" % self.LOG, "find %s -frobnicate" % REC):
+            with self.subTest(cmd=cmd):
+                got, reason = self.decision(self.bash(cmd))
+                self.assertEqual(got, "deny", reason)
+        self.each_mode(["cat --frobnicate %s" % self.LOG, "wc --frobnicate %s" % self.LOG], None)
+
+    def test_dynamic_access_in_code(self):
+        L = self.LOG
+        py = ["a=['%s','w']\nopen(*a).write('x')" % L, "import os\ngetattr(os,'rem'+'ove')('%s')" % L,
+              "f=open\nf('%s','w')" % L, "import sys\nsys.modules['os'].remove('%s')" % L,
+              "import builtins\ngetattr(builtins,'op'+'en')('%s','w')" % L,
+              "import fileinput\nfor l in fileinput.input('%s',inplace=True): print(l)" % L,
+              "import logging\nlogging.FileHandler('%s')" % L,
+              "import urllib.request\nurllib.request.urlretrieve('http://x','%s')" % L,
+              "__import__('os').remove('%s')" % L, "import importlib\nimportlib.import_module('os')\n#%s" % L,
+              "import pathlib\ngetattr(pathlib.Path('%s'), 'wri'+'te_text')('x')" % L,
+              "exec('import os')\n#%s" % L, "eval('1')\n#%s" % L, "print(globals())\n#%s" % L]
+        node = ["require('fs')['write'+'FileSync']('%s','x')" % L,
+                "const fs=require('fs');fs['unl'+'inkSync']('%s')" % L,
+                "require('fs')[`write${'File'}Sync`]('%s','x')" % L,
+                "new (require('fs').WriteStream)('%s')" % L, "require('fs').WriteStream('%s')" % L]
+        cases = ["python3 - <<'EOF'\n%s\nEOF" % b for b in py] + ["node - <<'EOF'\n%s\nEOF" % b for b in node]
+        cases += ["python3 -c 'import sys;print(open(sys.argv[1]).read())' %s" % L,
+                  "node -e 'console.log(process.argv[1])' %s" % L,
+                  "node -pe 'require(\"fs\").writeFileSync(\"%s\",\"x\")'" % L,
+                  "python3 -m json.tool %s out.json" % L]
+        self.deny_with(cases)
+        # node -pe is -p and -e, so the code is the next word and is scanned like any other.
+        self.each_mode(["node -pe 'require(\"fs\").readFileSync(\"%s\",\"utf8\")'" % L,
+                        "node -p -e 'require(\"fs\").readdirSync(\"%s\")'" % REC], None)
+
+    def test_test_mode_and_arithmetic(self):
+        self.deny_with(["\\time [[ x > %s ]]" % self.LOG, "'[[' x > %s ]]" % self.LOG,
+                        "echo $(( $(rm %s) + 1 ))" % self.LOG, "echo $(( $(echo 1 > %s) ))" % self.LOG,
+                        "(( $(rm %s) ))" % self.LOG, "echo ${x:-$(rm %s)}" % self.LOG,
+                        "[[ -f $(rm %s) ]]" % self.LOG, "test -f \"$(rm %s)\"" % self.LOG])
+        self.each_mode(["[[ %s -nt x ]] && echo newer" % self.LOG, "(( 1 + 2 )) && cat %s" % self.LOG], None)
+
+    def test_variable_targets_and_xargs(self):
+        cannot_see = "the guard cannot see where `$OUT` points; write the path out or run the read on its own"
+        self.deny_with(["cat %s > $OUT" % self.LOG, "cat %s | tee $OUT" % self.LOG,
+                        "cat %s | tee \"$OUT\"" % self.LOG], cannot_see)
+        self.deny_with(["ls %s | xargs -I{} cp {} /tmp" % REC], "the guard cannot see where `xargs cp` writes")
+        self.deny_with(["ls %s | xargs sh -c 'echo $0'" % REC, "ls %s | xargs python3 -c 'print(1)'" % REC,
+                        "ls %s | xargs sed -n 1p" % REC, "ls %s | xargs rm" % REC])
+        self.each_mode(["ls %s | xargs cat" % REC, "ls %s | xargs -n1 wc -l" % REC,
+                        "find %s -name '*.json' -print0 | xargs -0 jq -c ." % REC], None)
+
+    def test_pager_and_config_settings(self):
+        L = self.LOG
+        self.each_mode(["PAGER=cat git log -- %s" % L, "GIT_PAGER=cat git log -- %s" % L,
+                        "PAGER=less git log -- %s" % L, "GIT_PAGER=less git log -- %s" % L,
+                        "PAGER= git log -- %s" % L, "GIT_PAGER= git log -- %s" % L, "LESS=FRX git log -- %s" % L,
+                        "git -c pager.log=false log -- %s" % L, "git -c pager.diff=false diff -- %s" % L,
+                        "git -c color.ui=false diff -- %s" % L, "git -c color.diff=always diff -- %s" % L,
+                        "git -c core.quotepath=false log -- %s" % L, "git -c log.date=short log -- %s" % L,
+                        "git -c diff.renames=false log -- %s" % L, "git -c diff.algorithm=patience diff -- %s" % L,
+                        "git --no-pager log -- %s" % L, "git --no-pager diff --stat -- %s" % L,
+                        "export PAGER=cat; git log -- %s" % L], None)
+        for cmd in ("GIT_PAGER='sh -c id' git log -- %s" % L, "git -c core.pager=id log -- %s" % L,
+                    "git -c pager.log='sh -c id' log -- %s" % L):
+            with self.subTest(cmd=cmd):
+                got, reason = self.decision(self.bash(cmd))
+                self.assertEqual(got, "deny", reason)
+                self.assertIn("Drop the setting or use --no-pager", reason)
+        self.deny_with(["GIT_DIR=.git git log -- %s" % L, "GIT_WORK_TREE=. git log -- %s" % L,
+                        "git -c include.path=/tmp/x log -- %s" % L, "git -c alias.l=log l -- %s" % L])
+
+    def test_dry_runs_inside_the_piece(self):
+        self.each_mode(["patch -p0 --dry-run < x.patch", "git apply --check x.patch", "git apply --stat x.patch",
+                        "git apply --numstat x.patch"], None, cwd=self.rec)
+        self.deny_with(["patch -p0 < x.patch", "git apply x.patch", "git apply --check --apply x.patch"],
+                       cwd=self.rec)
+
+    def test_functions(self):
+        self.each_mode(["f() { cat %s; }; f" % self.LOG, "function g { jq . %s; }; g" % self.LOG,
+                        "f() { cat \"$1\"; }; f %s" % self.LOG], None)
+        self.deny_with(["f() { rm %s; }; f" % self.LOG, "f() { echo > \"$1\"; }; f %s" % self.LOG,
+                        "f() { echo x > log.jsonl; }; cd %s && f" % REC, "(fixit) && cat %s" % self.LOG])
+
+    def test_a_link_named_inside_code(self):
+        os.symlink(str(self.rec / "log.jsonl"), str(self.proj / "lnklog"))
+        self.deny_with(["python3 -c \"open('lnklog','w')\"", "sed -n 'w x' lnklog",
+                        "node -e \"require('fs').writeFileSync('lnklog','x')\""])
+        self.each_mode(["cat lnklog", "python3 -c \"print(open('lnklog').read())\""], None)
+
+    def test_whole_script_counts(self):
+        # Writes elsewhere in a script that names the tree are refused too, since the guard cannot tell
+        # whether a program it does not know follows a path into the piece.
+        self.deny_with(["cat %s && mogrify -strip a.png" % self.LOG, "cat %s; frobnicate" % self.LOG])
+        self.each_mode(["mogrify -strip a.png", "frobnicate build/x"], None)
+
+
+class TestWritersAreAlwaysDenied(BashCase):
+    """A property test: 300 scripts built from 40 command templates and six wrappers around a piece path."""
+
+    WRITERS = ["perl -pi -e s/a/b/ {p}", "ruby -i -pe 1 {p}", "sponge {p}", "gzip {p}", "zstd --rm {p}",
+               "ed -s {p}", "dos2unix {p}", "pandoc -o {p} a.md", "mogrify -strip {p}", "exiftool -all= {p}",
+               "fallocate -l 1M {p}", "lzip {p}", "pigz {p}", "objcopy {p}", "frobnicate {p}",
+               "sed -i s/a/b/ {p}", "sort -o {p} {p}", "tee {p}", "dd of={p}", "truncate -s 0 {p}"]
+    # (template, a command xargs may run: only a pure reader takes words from its input)
+    READERS = [("cat {p}", True), ("head -n 3 {p}", True), ("tail -n 2 {p}", True), ("wc -l {p}", True),
+               ("grep -c a {p}", True), ("jq -c . {p}", True), ("sed -n 1p {p}", False),
+               ("awk 'NR==1' {p}", False), ("sort {p}", False), ("sort -u {p}", False), ("uniq -c {p}", False),
+               ("cut -c1-5 {p}", True), ("nl {p}", True), ("od -c {p}", True), ("xxd {p}", False),
+               ("base64 {p}", False), ("md5sum {p}", True), ("stat {p}", True), ("tac {p}", True),
+               ("diff a.json {p}", True)]
+    WRAPPERS = ("plain", "loop", "pipe", "xargs", "substitution", "dash-c")
+
+    @staticmethod
+    def wrap(kind, template):
+        import shlex
+        p = REC + "/log.jsonl"
+        if kind == "xargs":
+            return "printf '%%s\\n' %s | xargs -I@ %s" % (p, template.replace("{p}", "@"))
+        cmd = template.replace("{p}", p)
+        return {"plain": cmd, "loop": "for i in 1 2; do %s; done" % cmd, "pipe": "cat %s | %s" % (p, cmd),
+                "substitution": "echo \"$(%s)\"" % cmd, "dash-c": "bash -c %s" % shlex.quote(cmd)}[kind]
+
+    def scripts(self):
+        import random
+        rnd = random.Random(20261226)
+        out, self.used = [], set()
+        for _ in range(300):
+            parts, writes, xargs_ok = [], False, True
+            for _ in range(rnd.randint(1, 3)):
+                kind = rnd.choice(self.WRAPPERS)
+                if rnd.random() < 0.4:
+                    template, ok = rnd.choice(self.WRITERS), False
+                    writes = True
+                else:
+                    template, ok = rnd.choice(self.READERS)
+                xargs_ok = xargs_ok and (ok or kind != "xargs")
+                self.used.add(template)
+                parts.append(self.wrap(kind, template))
+            joiner = rnd.choice([" && ", "; ", " || ", " | ", "\n"])
+            out.append((joiner.join(parts), writes, xargs_ok))
+        return out
+
+    def test_every_script_holding_a_writer_is_denied(self):
         sys.path.insert(0, str(HOOKS))
         import bashguard
-        self.assertNotIn("cheap test:", bashguard.touches_tree.__doc__)
+        scripts = self.scripts()
+        self.assertEqual(len(self.WRITERS), 20)
+        self.assertEqual(len(self.READERS), 20)
+        self.assertEqual(len(self.used), 40, "every template appears in the corpus")
+        counts = {"writer scripts": 0, "writers denied": 0, "reader scripts": 0, "readers allowed": 0,
+                  "readers through xargs denied": 0}
+        for cmd, writes, xargs_ok in scripts:
+            reason = bashguard.check(cmd, str(self.proj))
+            with self.subTest(cmd=cmd):
+                if writes:
+                    counts["writer scripts"] += 1
+                    self.assertIsNotNone(reason, cmd)
+                    counts["writers denied"] += reason is not None
+                else:
+                    counts["reader scripts"] += 1
+                    if xargs_ok:
+                        self.assertIsNone(reason, cmd)
+                        counts["readers allowed"] += reason is None
+                    else:
+                        self.assertIsNotNone(reason, cmd)
+                        counts["readers through xargs denied"] += reason is not None
+        print("\nproperty test: %s" % ", ".join("%s %d" % kv for kv in counts.items()), end="")
+        # The hook itself agrees on a sample of the corpus.
+        for cmd, writes, xargs_ok in scripts[:12]:
+            with self.subTest(hook=cmd):
+                got, _ = self.decision(self.bash(cmd))
+                self.assertEqual(got, "deny" if (writes or not xargs_ok) else None, cmd)
 
 
 class TestSurvivingMutants(BashCase):

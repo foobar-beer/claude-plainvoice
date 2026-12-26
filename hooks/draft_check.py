@@ -146,6 +146,9 @@ def main():
         display = piece.draft_rel
     except Exception:
         display = path
+    # This call moves to the time-bounded check entry point of the core library once it lands
+    # (the check runs in a child process with a wall-clock budget), so the hook can never hang.
+    # Until then the 60 second timeout on this hook in hooks.json is the only bound.
     res = check_with_voice(text, store, path=display)
     note = "voice %s" % store.voice().get("name", store.path) if store else "no voice, shipped defaults"
     touched = touched_lines(text, tin) if data.get("tool_name") == "Edit" else set()

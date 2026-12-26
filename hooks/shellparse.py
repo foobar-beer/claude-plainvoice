@@ -2,8 +2,11 @@
 
 It splits a command into simple commands, words, redirects and heredocs the
 way a POSIX shell reads them. It parses command substitutions and
-backticks as nested scripts. It does not expand anything. A word keeps
-$VAR, ~user and substitutions as written and says so in Word.dynamic.
+backticks as nested scripts, also inside $(( )), ${ } and an arithmetic
+command (( )). It decodes $'...' the way bash does. It expands nothing
+else. A word keeps $VAR, ~user and substitutions as written and says so in
+Word.dynamic. Word.split says an expansion stands outside double quotes,
+where the shell splits its value into more words.
 
 Every scan moves forward through the text in chunks matched by plain
 character classes, so the time is linear in the length of the command.
@@ -24,7 +27,11 @@ _PLAIN = re.compile(r"[^\s'\"\\$`<>|;&()]+")
 _DQ_PLAIN = re.compile(r"[^\"\\$`]+")
 _BQ_PLAIN = re.compile(r"[^`\\]+")
 _ANSI_PLAIN = re.compile(r"[^'\\]+")
-_ARITH_PLAIN = re.compile(r"[^()]+")
+_ARITH_PLAIN = re.compile(r"[^()$`'\"\\]+")
+# Two operands with only blanks between them are not arithmetic, so bash reads (( as two subshells.
+_NOT_ARITH = re.compile(r"[\w.\]}][ \t\n]+[\w.$({\[]")
+_ANSI = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+         "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
 _BRACE_PLAIN = re.compile(r"[^{}'\"\\$`]+")
 _FD_PREFIX = re.compile(r"[0-9]+(?=[<>])")
 _REDIR = re.compile(r"<<<|<<-|<<|<>|<&|<\(|>>|>&|>\||>\(|<|>")
@@ -37,13 +44,14 @@ TEST_LEAD = {"if", "elif", "while", "until", "!", "then", "do", "else", "{", "ti
 class Word:
     """One shell word. text has the quotes taken out and expansions left as written."""
 
-    __slots__ = ("text", "subs", "quoted", "dynamic")
+    __slots__ = ("text", "subs", "quoted", "dynamic", "split")
 
     def __init__(self):
         self.text = ""
         self.subs = []      # scripts of the $( ) and backticks inside the word
         self.quoted = False
         self.dynamic = False  # the value depends on an expansion the reader does not do
+        self.split = False    # an expansion stands outside double quotes
 
     def __repr__(self):
         return "Word(%r)" % self.text
@@ -52,9 +60,10 @@ class Word:
 class Simple:
     """One simple command with its words, redirects, heredocs and the operator before it."""
 
-    __slots__ = ("words", "redirects", "heredocs", "subs", "sep")
+    __slots__ = ("words", "redirects", "heredocs", "subs", "sep", "funcdef")
 
     def __init__(self, sep=None):
+        self.funcdef = None  # the name, when this is the head of a function definition: name ( )
         self.words = []
         self.redirects = []  # (operator, Word or None)
         self.heredocs = []   # (body, expands)
@@ -63,6 +72,23 @@ class Simple:
 
     def empty(self):
         return not (self.words or self.redirects or self.heredocs or self.subs)
+
+
+_EMPTY_PARENS = re.compile(r"\([ \t]*\)")
+_FUNC_NAME = re.compile(r"[^\s$`'\"\\<>|&;()=]+")
+
+
+def _function_head(cur):
+    """The function name when the words so far are `name` or `function name`, else None."""
+    ws = cur.words
+    if cur.redirects or cur.heredocs or cur.subs or not ws or len(ws) > 2:
+        return None
+    if any(w.quoted or w.dynamic for w in ws):
+        return None
+    if len(ws) == 2 and ws[0].text != "function":
+        return None
+    name = ws[-1].text
+    return name if _FUNC_NAME.fullmatch(name) else None
 
 
 def parse(text, depth=0):
@@ -81,7 +107,9 @@ def parse_text_subs(text, depth=0):
             break
         if k < 0 or (0 <= j < k):
             if text.startswith("$((", j):
-                i = _Parser(text, depth + 1).skip_arith(j + 3)
+                holder = Word()
+                i = _Parser(text, depth + 1).skip_arith(j + 3, holder)
+                out.extend(holder.subs)
                 continue
             p = _Parser(text, depth + 1)
             p.i = j + 2
@@ -152,6 +180,22 @@ class _Parser:
                 expect = "&>>" if s.startswith("&>>", self.i) else "&>"
                 self.i += len(expect)
                 continue
+            if c == "(" and not expect and s.startswith("((", self.i) and all(
+                    not x.quoted and x.text in TEST_LEAD | {"for"} for x in cur.words):
+                w = self.arith_command()
+                if w is not None:
+                    cur.words.append(w)
+                    at_word_start = False
+                    continue
+            if c == "(" and not expect:
+                fname = _function_head(cur)
+                m = _EMPTY_PARENS.match(s, self.i) if fname else None
+                if m:
+                    cur.funcdef = fname
+                    self.i = m.end()
+                    cur = self.finish(cur, out, ";")
+                    at_word_start = True
+                    continue
             if c in ";&|()":
                 if expect:
                     raise ParseError("a redirect has no target")
@@ -181,7 +225,8 @@ class _Parser:
             w = self.word()
             at_word_start = False
             if not expect and not w.quoted:
-                if w.text == "[[" and all(x.text in TEST_LEAD for x in cur.words):
+                # A quoted or escaped lead word (\time) is a command, so [[ after it is an argument.
+                if w.text == "[[" and all(not x.quoted and x.text in TEST_LEAD for x in cur.words):
                     in_test = True
                 elif w.text == "]]":
                     in_test = False
@@ -259,7 +304,11 @@ class _Parser:
                 self.i += 2
                 continue
             if c == "$":
+                was = w.dynamic
+                w.dynamic = False
                 self.dollar(w, parts, ansi=True)
+                w.split = w.split or w.dynamic
+                w.dynamic = was or w.dynamic
                 continue
             if c == "`":
                 start = self.i
@@ -267,6 +316,7 @@ class _Parser:
                 w.subs.append(parse(body, self.depth + 1))
                 parts.append(s[start:self.i])
                 w.dynamic = True
+                w.split = True
                 continue
             break
         w.text = "".join(parts)
@@ -312,7 +362,7 @@ class _Parser:
         s = self.s
         start = self.i
         if s.startswith("$((", start):
-            self.i = self.skip_arith(start + 3)
+            self.i = self.skip_arith(start + 3, w)
             w.dynamic = True
         elif s.startswith("$(", start):
             sub = _Parser(s, self.depth + 1)
@@ -324,21 +374,10 @@ class _Parser:
             self.i = self.brace(start + 2, w)
             w.dynamic = True
         elif ansi and s.startswith("$'", start):
-            self.i = start + 2
-            while True:
-                if self.i >= self.n:
-                    raise ParseError("a $' is never closed")
-                m = _ANSI_PLAIN.match(s, self.i)
-                if m:
-                    self.i = m.end()
-                    continue
-                if s[self.i] == "\\":
-                    self.i += 2
-                    continue
-                self.i += 1
-                break
+            self.i, text = self.ansi(start + 2)
             w.quoted = True
-            w.dynamic = True  # escapes such as \x2e can spell anything
+            parts.append(text)
+            return
         else:
             m = _VAR.match(s, start)
             if m:
@@ -392,20 +431,109 @@ class _Parser:
                     return i
         raise ParseError("a ${ is never closed")
 
-    def skip_arith(self, i):
-        """The index after the )) that closes an arithmetic expansion opened before i."""
+    def ansi(self, i):
+        """(index after the closing quote, decoded text) of a $'...' string whose body starts at i."""
+        s, n = self.s, self.n
+        out = []
+        while True:
+            if i >= n:
+                raise ParseError("a $' is never closed")
+            m = _ANSI_PLAIN.match(s, i)
+            if m:
+                out.append(m.group(0))
+                i = m.end()
+                continue
+            if s[i] == "'":
+                return i + 1, "".join(out)
+            c = s[i + 1] if i + 1 < n else ""
+            i += 2
+            if c in _ANSI:
+                out.append(_ANSI[c])
+            elif c in "01234567":
+                m = re.match(r"[0-7]{0,2}", s[i:i + 2])
+                out.append(chr(int(c + m.group(0), 8) & 0xFF))
+                i += m.end()
+            elif c in "xuU":
+                m = re.match(r"[0-9A-Fa-f]{1,%d}" % {"x": 2, "u": 4, "U": 8}[c], s[i:i + 8])
+                if m:
+                    code = int(m.group(0), 16)
+                    out.append(chr(code) if code < 0x110000 else "")
+                    i += m.end()
+                else:
+                    out.append("\\" + c)
+            elif c == "c" and i < n:
+                out.append(chr(ord(s[i]) & 0x1F))
+                i += 1
+            else:
+                out.append("\\" + c)
+
+    def skip_arith(self, i, w, flat=None):
+        """The index after the )) that closes arithmetic opened before i.
+
+        Substitutions inside it run, so they join w.subs. flat, when given,
+        collects the arithmetic text with each substitution as 0.
+        """
         s, n = self.s, self.n
         depth = 2
         while i < n:
             m = _ARITH_PLAIN.match(s, i)
             if m:
+                if flat is not None:
+                    flat.append(m.group(0))
                 i = m.end()
                 continue
-            depth += 1 if s[i] == "(" else -1
-            i += 1
-            if depth == 0:
-                return i
+            c = s[i]
+            if c in "()":
+                depth += 1 if c == "(" else -1
+                i += 1
+                if depth == 0:
+                    return i
+                if flat is not None:
+                    flat.append(c)
+                continue
+            if c == "\\":
+                i += 2
+            elif c == "'":
+                j = s.find("'", i + 1)
+                if j < 0:
+                    raise ParseError("a ' inside $(( is never closed")
+                if flat is not None:
+                    flat.append(s[i + 1:j])
+                i = j + 1
+            elif c == '"':
+                inner = Word()
+                self.i = i
+                self.double(inner, flat if flat is not None else [])
+                w.subs.extend(inner.subs)
+                i = self.i
+            elif c == "`":
+                body, i = self.backtick(i)
+                w.subs.append(parse(body, self.depth + 1))
+                if flat is not None:
+                    flat.append("0")
+            else:  # $
+                self.i = i
+                inner = Word()
+                self.dollar(inner, [], ansi=False)
+                w.subs.extend(inner.subs)
+                i = self.i
+                if flat is not None:
+                    flat.append("0")
         raise ParseError("a $(( is never closed")
+
+    def arith_command(self):
+        """The word of an arithmetic command (( )) at self.i, or None when bash would read two subshells."""
+        w = Word()
+        flat = []
+        start = self.i
+        end = self.skip_arith(start + 2, w, flat)
+        if _NOT_ARITH.search("".join(flat)):
+            self.i = start
+            return None
+        w.text = self.s[start:end]
+        w.dynamic = True
+        self.i = end
+        return w
 
     def backtick(self, i):
         """(body, index after the closing backtick) for a backtick at i."""
