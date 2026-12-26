@@ -383,6 +383,27 @@ class TestReasons(World):
                 self.assertNotIn(TAIL, r)
                 self.assertNotIn("Write and Edit", r)
 
+    def test_characters_that_do_not_print_show_as_escapes(self):
+        r = self.check("ls\x0b@P@/x")
+        self.assertIn("`ls\\x0b.plainvoice", r)
+        self.assertTrue(r.isprintable(), repr(r))
+        r = self.check("cat @P@/log.jsonl;\xa0npm test")
+        self.assertIn("Run `\\xa0npm test` in its own Bash call", r)
+
+    def test_an_escape_code_in_a_quote_cannot_dress_up_the_prompt(self):
+        import test_hooks
+        case = test_hooks.TestAuthorDecisions("test_waive_forms")
+        case.setUp()
+        try:
+            code, out, err = case.pre_bash("pv waive voice:v003 --quote $'yes \\x1b[2K\\rmine all mine'")
+            self.assertEqual(code, 0, err)
+            hso = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(hso["permissionDecision"], "ask")
+            self.assertIn("\\x1b[2K\\rmine", hso["permissionDecisionReason"])
+            self.assertNotIn("\x1b", hso["permissionDecisionReason"])
+        finally:
+            case.tearDown()
+
     def test_packing_the_tree_is_a_read(self):
         for c in ("tar -czf /tmp/r4-pv.tgz .plainvoice", "tar czf /tmp/r4-pv.tgz @P@/",
                   "tar --create --file=/tmp/r4-a.tar @P@/"):

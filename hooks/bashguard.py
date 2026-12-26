@@ -574,7 +574,22 @@ def check(cmd, cwd):
     """The deny reason for a Bash command, else None. It never raises.
 
     A script that names the tree is read fail closed. Any other script runs.
+    A character of the command that does not print (a no-break space, a
+    vertical tab, a line separator, an escape code) shows in the reason as
+    its escape, so the reason shows the command the way the shell reads it.
     """
+    why = _check(cmd, cwd)
+    return None if why is None else visible(why)
+
+
+def visible(text):
+    """text with every character that does not print written as its escape. A newline stays."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() or c == "\n" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
+def _check(cmd, cwd):
     _reset_work()
     try:
         base = os.path.realpath(cwd) if cwd else None

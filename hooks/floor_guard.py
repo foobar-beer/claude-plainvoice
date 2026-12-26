@@ -763,9 +763,17 @@ def bash_messages(cmd, cwd):
 
 # Decisions ---------------------------------------------------------------
 
+def visible(text):
+    """text with every character that does not print written as its escape, so an escape code in a
+    command or a quote cannot dress up the prompt the author reads. A newline stays."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() or c == "\n" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def deny(reason):
     pvhook.emit({"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "deny",
-                                        "permissionDecisionReason": reason}})
+                                        "permissionDecisionReason": visible(reason)}})
 
 
 def render_reason(head, hits, tail):
@@ -965,7 +973,7 @@ def describe(d):
 
 def ask(reason):
     pvhook.emit({"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": "ask",
-                                        "permissionDecisionReason": reason}})
+                                        "permissionDecisionReason": visible(reason)}})
 
 
 def decide_author(data, decisions, unreadable):
@@ -1077,7 +1085,7 @@ def fallback(data, why):
 
 def _decision(kind, reason):
     return {"hookSpecificOutput": {"hookEventName": EVENT, "permissionDecision": kind,
-                                   "permissionDecisionReason": reason}}
+                                   "permissionDecisionReason": visible(reason)}}
 
 
 def _bare_fallback():
