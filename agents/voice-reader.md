@@ -20,7 +20,7 @@ When the prompt adds `Your artifact must satisfy these shape rules, which an ear
 ## Order of reading
 
 1. Read the corpus, the pairs, the flags and the rules in the pack first, all of them, with the Read tool page by page until you reach the metrics. Note for yourself what the pairs and flags show the author rejecting, in families (a run of short sentences, a contrast hung on the end of a clause, an object that acts like a person, a summary line closing a paragraph and whatever else the author's comments name). Note too what the corpus does that a generic writer would not, such as the joiners, the asides and the way the author opens and closes.
-2. Read the metrics and the `pv check` output.
+2. Read the metrics and the `pv check` output. When a stated rule of the author and a metric disagree, the stated rule wins and the metric is not a target. A rule such as "No short sentences that carry no meaning" governs over a low corpus median or a high short share. The length figures count every corpus line. A corpus of technical posts holds many one-line lead-ins to code that pull its median down, which says nothing about the author's prose. Judge sentence length against the corpus prose passages and the rules, never against the median alone.
 3. Read the draft last, using the list of prose paragraphs in the pack for each paragraph's index and lines.
 
 ## Register

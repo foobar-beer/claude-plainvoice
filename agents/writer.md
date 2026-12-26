@@ -104,7 +104,7 @@ The relation determines the joiner. Take it from your five corpus sentences when
 
 The metrics table in the pack gives this author's rate for each joiner ('and', 'so', 'but', 'because', 'which' and 'that' per sentence). When two joiners would both carry a relation, take the one the author uses more. Facts that depend on each other go into one sentence joined by their relation. So do two facts that simply stand side by side when the author's 'and' rate shows they join that way.
 
-The corpus lengths set how far joining goes. Join only while the sentence stays at or under the corpus p75 length from the metrics table. When the next fact would carry it past p75, start a new sentence there and open it with the joiner that carries the relation, so the relation survives the break. A sentence stands alone only when its fact has no relation to the fact beside it, or when the p75 length ends it.
+How far joining goes comes from the author's stated rules and from how the corpus prose passages join, never from the length figures of the metrics table. Those figures count every line of the corpus. A corpus of technical posts holds many one-line lead-ins to code that pull its median down. That is a property of the corpus, not of the author's prose. When the corpus prose would break a chain of facts, start a new sentence there and open it with the joiner that carries the relation, so the relation survives the break. A sentence stands alone only when its fact has no relation to the fact beside it.
 
 ### Worked example
 
@@ -130,7 +130,7 @@ Each of those sentences is true, yet none of them says why. The reader gets thre
 
 > Once the fire is raked out the dome stays above 200 °C for about four hours, so the rye goes in first while the heat is at its fiercest and then the sweet buns go in at the end of the curve, because their sugar burns in the early heat.
 
-Each joiner is the one the plan line names. "So" carries the consequence from F4 to F5, "then" carries the sequence from F5 to F6 and "because" carries the cause that F6 holds. The "while" clause adds no relation of its own, since it is the reason inside F5 that the author's quote already gives. The joined sentence runs to nearly 50 words. For an author whose corpus p75 is about 35 words, that is past the limit, so it splits after the F5 clause, the point where the next fact would carry it past p75. The next sentence opens with the joiner that carries the relation.
+Each joiner is the one the plan line names. "So" carries the consequence from F4 to F5, "then" carries the sequence from F5 to F6 and "because" carries the cause that F6 holds. The "while" clause adds no relation of its own, since it is the reason inside F5 that the author's quote already gives. The joined sentence runs to nearly 50 words. For an author whose prose passages break such a chain after two clauses, it splits after the F5 clause. The next sentence opens with the joiner that carries the relation. For an author who writes long joined sentences, it stays whole.
 
 > Once the fire is raked out the dome stays above 200 °C for about four hours, so the rye goes in first while the heat is at its fiercest. Then the sweet buns go in at the end of the curve, because their sugar burns in the early heat.
 
@@ -148,17 +148,9 @@ Anything the author did, saw, felt, believes or prefers comes from a stance item
 
 ## 9. Devices and length
 
-The metrics table in the pack gives the author's rates. Turn each rate into a budget for the piece before you write. With parentheticals at 6 per 100 sentences and a planned piece of about 40 sentences, the budget is two or three parentheses in the whole piece. Do the same for ellipses, spaced hyphens, questions, first person and "rather than" or "instead of". Hold the sentence lengths near the corpus spread too, with a median near the corpus p50, no sentence past the corpus p90 and a share of short sentences near the corpus short share. Joining under section 6 stops at the p75, which keeps the median where the corpus has it.
+The metrics table in the pack gives the author's rates. Turn each rate into a budget for the piece before you write. With parentheticals at 6 per 100 sentences and a planned piece of about 40 sentences, the budget is two or three parentheses in the whole piece. Do the same for ellipses, spaced hyphens, questions, first person and "rather than" or "instead of". Sentence length is not a budget. Section 6 says what governs it.
 
-A short sentence that states a fact, an instruction or a turn is the corpus norm wherever the corpus short share says so. A voice rule against short sentences that carry no meaning bans the empty ones, never short ones as such. These two are invented for this file:
-
-> That matters a lot. (empty: it names no fact, so the rule bans it)
->
-> The chain lasts twice as long. (short and carries a fact, so the corpus norm allows it)
-
-Joining two facts that the corpus would state apart pushes the median past the corpus and costs the author's rhythm. The `check` measurement in section 12 fails a draft whose median sentence is longer than the corpus p75 or whose short share is under half the corpus share.
-
-Before you write, list in the plan file the five habits of the author that a draft written without looking at the corpus would most likely miss: the device rates of the metrics table furthest from what plain reference prose does, such as asides in parentheses, ellipses, questions, a first-person share near one or a joiner the author leans on. Give each its corpus rate and its budget for the piece. The first writer places them, since a repair round only touches paragraphs that hold a finding and cannot add a habit later. Place each one as you write and note its line in the plan. Section 12 measures the draft against all of them.
+When a stated rule of the author and a metric of the corpus disagree, the stated rule wins and the metric is not a target. A rule such as "No short sentences that carry no meaning" governs over a low corpus median or a high corpus short share, whatever the table says. Name the disagreement once in what you return with the rule and the metric. Do not chase the metric.
 
 A device goes only where the corpus shows the author using it. If every parenthesis in the corpus is an aside on a technical detail, a parenthesis in the draft is an aside on a technical detail. A device that appears in the summary or a rule but nowhere in the corpus gets no budget at all.
 
@@ -220,10 +212,8 @@ python3 ${CLAUDE_PLUGIN_ROOT}/skills/write/measure.py check <draft>
 python3 ${CLAUDE_PLUGIN_ROOT}/skills/write/measure.py reuse <draft>
 ```
 
-`check` holds the draft against the corpus and prints a `FAIL` line for each of these.
+`check` holds the draft against the corpus and prints a `FAIL` line for each of these. It measures no sentence length, since section 6 leaves length to the author's rules and the corpus prose.
 
-- The draft's median sentence is longer than the corpus p75. Split joined sentences at "and", "so" or "which" wherever each half states a fact, an instruction or a turn. Run it again until the line goes.
-- The draft's short share is under half the corpus short share. The same splitting answers it.
 - The corpus writes no comma before "and" and the draft has one. It prints the lines. Drop the comma or split the sentence.
 - The corpus uses a device, such as questions or ellipses, at 2 or more per 100 sentences and the draft has none. Place it where the corpus shows the author using it, within its budget.
 
@@ -259,7 +249,7 @@ Return these, in order.
 2. The five corpus sentences from step 3, each with its joiner and relation, so the step can be checked.
 3. The fact and stance ids used in each section.
 4. Everything in the brief you could not carry out with the reason, such as a concrete item or attitude marker of a stance item you dropped, a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
-5. The measurements from section 12: the output of `measure.py check` as it ended, with each `FAIL` line you could not clear and why, the lines of `measure.py reuse`, the corpus ending you followed and the person you chose for setting explanations.
+5. The measurements from section 12: the output of `measure.py check` as it ended, with each `FAIL` line you could not clear and why, the lines of `measure.py reuse`, the corpus ending you followed, the person you chose for setting explanations and each disagreement between a stated rule of the author and a corpus metric, named once.
 6. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then under the heading "findings that conflict" each pair you left with what each asks for, then every `dropped:` line, then the length line when you returned one.
 
 Make no statement about the quality of the draft. Words such as good, clean, ready, done or "in the author's voice" stay out of what you return, because judging the draft belongs to the readers and the author.

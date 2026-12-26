@@ -11,6 +11,11 @@ the same finding and dropped only once that finding is closed.
       the draft the finding was raised on. An id already in the ledger is
       left as it is.
 
+  questions.py ask LEDGER ROUND FROM GROUP KEY QUESTION
+      A question with no finding behind it, such as a stated rule of the
+      author against a corpus metric. KEY names it, as in metric:short-share.
+      It stays open until the author answers it.
+
   questions.py update LEDGER FINDINGS.json SEGMENT.json ROUND
       FINDINGS and SEGMENT belong to the draft after ROUND. An entry
       follows an open finding of the same instrument and code that sits on
@@ -103,12 +108,30 @@ def cmd_add(a):
     return 0
 
 
+def cmd_ask(a):
+    ledger_path, rnd, src, group, key, question = a
+    if src not in ("sort", "writer") or group not in dict(GROUPS):
+        sys.exit("questions.py: FROM is sort or writer, GROUP is fact, decision or source")
+    led = load(ledger_path, {"open": [], "closed": []})
+    if any(e["id"] == key for e in led["open"]):
+        print("already asked: %s" % key)
+        return 0
+    led["open"].append({"id": key, "first_id": key, "round": int(rnd), "from": src, "group": group,
+                        "question": question.strip(), "instrument": None, "code": None, "excerpt": None,
+                        "unit": None})
+    save(ledger_path, led)
+    print("asked: %s (round %s, from %s)" % (key, rnd, src))
+    return 0
+
+
 def cmd_update(a):
     ledger_path, findings, segment, rnd = a
     led = load(ledger_path, {"open": [], "closed": []})
     seg, open_rows = load(segment), [r for r in rows(findings) if r.get("status", "open") == "open"]
     taken = set()
     for e in led["open"]:
+        if e.get("instrument") is None:
+            continue
         row = next((r for r in open_rows if r["id"] not in taken and same(e, r, seg)), None)
         if row is None:
             e["unmatched"] = int(rnd)
@@ -197,7 +220,7 @@ def cmd_render(a):
 
 
 def main(argv):
-    cmds = {"add": (cmd_add, 8), "update": (cmd_update, 4), "same": (cmd_same, 5), "unlink": (cmd_unlink, 2),
+    cmds = {"add": (cmd_add, 8), "ask": (cmd_ask, 6), "update": (cmd_update, 4), "same": (cmd_same, 5), "unlink": (cmd_unlink, 2),
             "prune": (cmd_prune, 2),
             "render": (cmd_render, 2)}
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:

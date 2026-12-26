@@ -3,13 +3,13 @@
 
   measure.py check DRAFT
       Runs `pv metrics --against-voice --json DRAFT` and holds the draft
-      against the corpus. Prints the sentence lengths, the short share,
-      the commas before "and", every device habit with its corpus rate,
-      its draft rate and the lines that carry it, then the five largest
-      gaps. A FAIL line is printed for each of these. The exit status is 1
-      when there is one:
-        - the draft's median sentence is longer than the corpus p75
-        - the draft's short share is under half the corpus short share
+      against the corpus. Prints the commas before "and", every device
+      habit with its corpus rate, its draft rate and the lines that carry
+      it, then the five largest gaps among the device and joiner rates.
+      Sentence length is no target here. The author's stated rules govern
+      it, since a corpus median is pulled down by one-line lead-ins to code.
+      A FAIL line is printed for each of these. The exit status is 1 when
+      there is one:
         - the corpus has no comma before "and" and the draft has one
         - the corpus uses a device at 2 or more per 100 sentences and the
           draft has none
@@ -109,7 +109,7 @@ DEVICES = [
     ("'instead of'", "instead_of_per_1000w", "per1000w", re.compile(r"\binstead of\b", re.I)),
 ]
 GAP_KEYS = ("parentheticals_per_100s ellipses_per_1000w spaced_hyphens_per_1000w questions_per_100s "
-            "first_person_share short_share long_share joiner_and joiner_so joiner_but joiner_because "
+            "first_person_share joiner_and joiner_so joiner_but joiner_because "
             "joiner_which joiner_that rather_than_per_1000w instead_of_per_1000w comma_before_and overt_that "
             "zero_relatives").split()
 
@@ -128,15 +128,6 @@ def cmd_check(draft):
     fails = []
     print("sentences: draft %d, corpus %d%s" % (d["n_sentences"], v["n_sentences"],
                                                " (low confidence)" if m.get("low_confidence") else ""))
-    print("median length: draft %.1f, corpus p50 %.1f, corpus p75 %.1f" % (d["len_p50"], v["len_p50"], v["len_p75"]))
-    if d["len_p50"] > v["len_p75"]:
-        fails.append("median sentence %.1f words is above the corpus p75 of %.1f. Split joined sentences at "
-                     "'and', 'so' or 'which' where each half states a fact, an instruction or a turn"
-                     % (d["len_p50"], v["len_p75"]))
-    print("short share: draft %.3f, corpus %.3f" % (d["short_share"], v["short_share"]))
-    if v["short_share"] > 0 and d["short_share"] < v["short_share"] / 2:
-        fails.append("short share %.3f is under half the corpus share of %.3f. The corpus writes short "
-                     "sentences that state a fact, an instruction or a turn" % (d["short_share"], v["short_share"]))
     lines = prose_lines(draft)
     comma = [(n, t.strip()) for n, t in lines if re.search(r",\s+and\b", t)]
     print("commas before 'and': draft %d, corpus %d" % (d["comma_before_and"], v["comma_before_and"]))

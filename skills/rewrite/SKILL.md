@@ -138,10 +138,11 @@ After a scope check that passes, move the named facts to the rewritten sentences
 python3 TOOLS/fact_lookup.py follow WORK/named.json WORK/seg-before-N.json WORK/seg-after-N.json
 ```
 
-**Take what the writer returned.** Three parts of it are the author's to settle.
+**Take what the writer returned.** Four parts of it can be the author's to settle.
 
 - Each finding it lists under "the brief lacks" goes into the ledger with the question the writer gives for it, as `python3 TOOLS/questions.py add WORK/questions.json WORK/findings-N.json WORK/seg-before-N.json N writer <group> <id> "<question>"`.
 - Findings it lists under "findings that conflict" ask for opposite things, so the writer answered neither. Keep each pair with what each one asks for the report. They stay out of the writer's share in later rounds.
+- A disagreement it names between a stated rule of the author and a corpus metric is settled by the rule. It becomes a `decision` question only when no rule of the voice covers it, as `python3 TOOLS/questions.py ask WORK/questions.json N writer decision metric:<name> "<question>"`.
 - The line "answering these findings needs about N more words than the range allows" means the length range is the limit. Put the choice to the author: raise the range through `/plainvoice:brief <slug>`, or name what the piece drops to make room. Neither is yours or the writer's to decide.
 
 ### L2. Audit the new text
