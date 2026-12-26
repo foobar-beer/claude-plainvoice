@@ -52,21 +52,18 @@ pv corpus add <file> --provenance own-hand --register <register> --note "<what i
 
 Use `--provenance own-rewrite` for text the author rewrote from their own earlier draft without a model. The register is a short name for the kind of writing, such as `blog`, `email` or `reference`. The same name always means the same kind.
 
-When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it. Each own side of a pair is stored once, as the pair. It never goes into the corpus as well. A reader shown the same text as a pair and again as a corpus passage counts it twice and leans on it. `pv voice import-source` adds the own side of every pair to the corpus as well, so import the pairs yourself and give the command a copy of the directory without them. <!-- workaround until pv corpus list, pv corpus remove and the from_pair mark land in the core; then import the directory whole and remove or skip the pair own sides through pv -->
+When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it whole with the register of the own-hand files.
 
-1. Copy everything in the directory except `pairs/` into `WORK/import`, then run the import with the register of the own-hand files.
+```
+pv voice import-source <dir> --register <register>
+pv corpus list
+```
 
-   ```
-   pv voice import-source WORK/import --register <register>
-   ```
+The own side of each pair goes into the corpus as well, so it counts for the metrics. `pv corpus list` marks that file as "own side of pair p0001". The packs show it once as the pair and leave it out of the corpus passages. Show the author the `pv corpus list` output. When it lists a file the author does not want in the voice, such as one a model polished or one that repeats another, take it out with the command below, which moves it to `corpus/removed/` and keeps it.
 
-2. For each pair, store the machine side and the own side as one pair, with the reason the author gave when there is one.
-
-   ```
-   pv teach add --text "$(cat <dir>/pairs/<name>.machine.md)" --rewrite "$(cat <dir>/pairs/<name>.own.md)" --comment "<the author's reason>" --source import:pairs/<name> --fidelity verbatim
-   ```
-
-3. Run `pv voice show` and check that the corpus count matches the own-hand files you imported. When an earlier import already put a `pair-<name>.own.md` file in the corpus, tell the author, since `pv` has no command that removes a corpus file and taking it out means editing the corpus index of the store by hand.
+```
+pv corpus remove <file>
+```
 
 ## 3. Measure
 
@@ -93,7 +90,7 @@ From the corpus and from how the author has typed in this conversation, propose 
 pv rule add --id r-<short-name> --title "<short title>" --statement "<the author's words>" --kind ban|require|prefer --severity block|warn|candidate --scope sentence|paragraph|piece [--pattern "<regex>"]
 ```
 
-After each rule with a pattern, run `pv check <voice>/corpus/<file> --only V-RULE` on every corpus file and show the author any hit on their own text, as the teach skill's step 3 does.
+After each rule with a pattern, run `pv check <voice>/corpus/<file> --only V-RULE` on every file `pv corpus list` names and show the author any hit on their own text, as the teach skill's step 3 does.
 
 Then ask what they hate in machine prose and let them answer in their own words, turning each answer into a rule the same way. When they give an example line with it, store that line as a flag and link the flag to the rule, using the id that `pv teach add` prints.
 

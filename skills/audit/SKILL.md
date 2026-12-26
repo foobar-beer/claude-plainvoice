@@ -93,7 +93,7 @@ When `pv audit ingest` rejects an artifact, spawn a fresh reader of the same typ
 
 ### P6. External reader
 
-Only when `external.enabled` is true, run this. Its last line is the status word (ok, inconclusive or unavailable), which you report exactly as printed.
+Only when `external.enabled` is true, run this. It prints `external reader <status>`, the detail, the stored path and on its last line the status word (ok, inconclusive or unavailable), which you report exactly as printed. pv refuses an external reply without an `overall` answer, the same object the voice reader gives, so a reply that lacks one comes back as `inconclusive`.
 
 ```
 pv external run --piece <slug> --draft <draft>
@@ -112,14 +112,19 @@ Show both outputs to the author verbatim, each in its own fenced block, with not
 
 A FAIL on "connective share within dials" or "connective run within dials" means too many units of the draft carry no fact, or too many of them in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 
-Two gate conditions rest on the readers' judgment of the whole draft. "every must fact carried by the draft" fails when the fact map leaves a fact of weight `must` with no supported unit. "the voice reader says the draft sounds like the author" passes only when the voice reader's overall answer is `yes`.
+Some gate conditions rest on the readers' judgment of the whole draft.
+
+- "every must fact carried by the draft" fails when the fact map leaves a fact of weight `must` with no supported unit. Its detail names the fact reader's `FACT-MISSING` finding for it.
+- "the voice reader says the draft sounds like the author" passes only when the voice reader's overall answer is `yes`. The gate line and `pv findings` print the paragraph counts and each paragraph that is not `yes`.
+- "the two voice readers agree" is there only when the external reader is enabled. It fails when the voice reader and the external reader give different overall answers.
 
 What the author may waive and what only a rewrite answers:
 
 - Any open reader finding, by its id as `pv findings` prints it, with `pv waive <id> --quote "<the author's words>"`. A warn of the deterministic check (`check:c003`) can be waived too. A check candidate is no finding and is answered by the voice reader's disposition.
 - A `cannot tell` from the voice reader for the whole draft, which fails the gate condition "the voice reader says the draft sounds like the author", with `pv waive voice:overall --quote "<the author's words>"`.
 - An external status other than `ok`, with `pv waive external:status --quote "<the author's words>"`.
-- A block finding of `pv check` cannot be waived, since the gate reruns the check. Neither can a `COLD-NOACT` finding, which says the cold reader would not act, nor an overall `no` from the voice reader. Only a rewrite of the draft answers these, or for the overall `no` a change to the corpus.
+- A split between the two voice readers, which fails "the two voice readers agree", with `pv waive external:disagree --quote "<the author's words>"`, once the author has read the draft and settled it.
+- A block finding of `pv check` cannot be waived, since the gate reruns the check. Neither can a `COLD-NOACT` finding, which says the cold reader would not act, nor an overall `no` from the voice reader. Only a rewrite of the draft answers these, or for the overall `no` a change to the corpus. A `FACT-MISSING` finding is answered by writing the fact in, or by the author marking it `may` in the brief.
 
 ## 2. Report
 

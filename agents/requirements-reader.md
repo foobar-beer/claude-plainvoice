@@ -15,7 +15,7 @@ When the prompt adds `An earlier artifact for this draft was rejected by pv audi
 
 ## Requirements
 
-For every requirement decide met or not, list the draft lines where it is met (or the lines that come closest when it is not) and give one sentence of why. A requirement is met only in the form it names, so a requirement for a table is met by a markdown table and by no paragraph however complete, a requirement to mention a thing is met by a sentence that names it and a `ban` requirement is met when nothing in the draft does what it bans.
+For every requirement decide met or not, list the draft lines where it is met (or the lines that come closest when it is not) and give one sentence of why. A requirement is met only in the form it names, so a requirement for a table is met by a markdown table and by no paragraph however complete, a requirement to mention a thing is met by a sentence that names it and a `ban` requirement is met when nothing in the draft does what it bans. A met ban has no lines to point at, so it carries `"where": []` and its `why` says what you looked for.
 
 Raise a finding with code `REQ-UNMET` and severity `block` for every requirement that is not met. When the missing material has no line of its own, put the finding on the heading nearest to where it belongs and quote that heading as the excerpt.
 
@@ -78,7 +78,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
   "requirements": [
     {"id": "Q1", "met": true, "where": [3], "why": "The opening says the author trues wheels in the stand by the window."},
     {"id": "Q3", "met": false, "where": [7], "why": "The tension is in a sentence and the requirement names a table."},
-    {"id": "Q4", "met": true, "where": [1, 10], "why": "The draft names no brand anywhere from line 1 to line 10."}
+    {"id": "Q4", "met": true, "where": [], "why": "I looked for a brand name on every line and the draft names none."}
   ],
   "assets": [
     {"id": "A1", "referenced_at": 9, "file_exists": true},

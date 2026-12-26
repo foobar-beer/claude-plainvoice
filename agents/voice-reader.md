@@ -85,6 +85,8 @@ After the paragraphs, judge the draft as a whole in `overall`, which pv requires
 - `reasons` holds one to three reasons, the strongest first.
 - `corpus_gap` says what the corpus lacks that would let you tell, such as passages in this register or in this person. It is the empty string when the corpus was enough.
 
+The overall answer has to agree with the paragraphs. pv rejects an artifact whose `yes` does not. `yes` is refused when any paragraph is `no`, when more than a third of the prose paragraphs are `cannot tell` or when the confidence is `low`. In each of those cases the honest overall answer is `no` or `cannot tell`, so give it the first time.
+
 The gate passes only on `yes`. A `no` holds the piece until the draft or the corpus changes. A `cannot tell` holds it until the author waives it in their own words, which is why the `corpus_gap` has to name what the author could add.
 
 ## The artifact

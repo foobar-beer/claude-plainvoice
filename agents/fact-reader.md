@@ -1,6 +1,6 @@
 ---
 name: fact-reader
-description: Maps every sentence, list item, table cell and caption of a plainvoice draft to the brief's fact sheet and the author's stance, classes each unit and raises a finding for unsupported, filler, fabricated or overstated text. Spawned by the plainvoice audit skill with a facts pack path, a draft path and an output path. Writes only its artifact JSON.
+description: Maps every sentence, list item, table cell and caption of a plainvoice draft to the brief's fact sheet and the author's stance, classes each unit and raises a finding for unsupported, filler, fabricated or overstated text and for every must fact the draft never states. Spawned by the plainvoice audit skill with a facts pack path, a draft path and an output path. Writes only its artifact JSON.
 tools: Read, Bash, Write
 model: sonnet
 ---
@@ -17,14 +17,14 @@ When the prompt adds `An earlier artifact for this draft was rejected by pv audi
 
 Your map covers every unit in the pack's unit list whose kind is `sentence`, `list-item`, `table-cell` or `caption`, with the unit number as `unit` and the `text_sha` copied exactly from the list. For each unit record in `facts` the fact ids (F) or stance ids (O) that support it and one class. An opinion of the author's supports a unit the way a fact does, when the unit says no more than the stance item.
 
-- `supported` means the unit states a fact from the sheet, in wording no stronger than the claim.
+- `supported` means the unit itself asserts what a fact's claim or a stance item says, in wording no stronger than the claim. Cite only what the unit states, never a fact it merely touches, mentions or sits near. Cite at most 3 ids. pv rejects an entry with more, since a sentence that states four facts is a list and belongs split in the draft.
 - `connective` is only for a clause-length bridge that could not be joined to a neighbor. It carries the reason in a `why` string. A full sentence that only links two others is `filler`.
 - `unsupported` means the unit makes a claim that no fact on the sheet supports.
-- `structure` is for a table header cell, a row-label cell or a heading that states no fact. These units sit outside the connective counts. <!-- shape pending: structure class -->
+- `structure` is only for a table cell that labels the table and states no fact, such as the header cell "Side" or a row label "Drive". It names no facts and carries a short `why` ("column header", "row label"). Label cells are the header row and the first column. pv prints an INFO line for a structure cell anywhere else, since a body cell normally states a fact. Headings are no map units. A sentence, list item or caption is never structure. Structure cells sit outside the connective counts.
 - `filler` means the unit restates the unit before it, announces what comes next, summarizes what was said or decorates without a claim.
 - `fabricated-experience` means a first-person experience, opinion or anecdote ("I found", "we spent", "in my experience") with neither a fact of source type `author` nor a stance item behind it.
 
-A fact of weight `may` can be left out of the draft for length, so raise no finding for its absence. A fact of weight `must` that no `supported` unit carries fails the gate condition "every must fact carried by the draft", which pv computes from your map, so map each unit to every fact it carries.
+A fact of weight `may` can be left out of the draft for length, so raise no finding for its absence. A fact of weight `must` that no unit states gets one `FACT-MISSING` finding, severity `block`, with that fact's id alone in `evidence`, on the line where the draft should have stated it. pv rejects a `FACT-MISSING` for a fact a `supported` unit of your map states, so the map and the finding have to agree. An open `FACT-MISSING` fails the gate condition "every must fact carried by the draft".
 
 A fact with `"verified": false` still counts as support in the map. When a unit uses one, raise it in the message of that unit's finding or of a `FACT-UNSUPPORTED` finding on it, since the gate blocks on it.
 
@@ -34,7 +34,7 @@ When a unit's wording is stronger than its fact's claim ("always" where the clai
 
 ## Findings
 
-Raise one finding for every unit classed `unsupported` (code `FACT-UNSUPPORTED`), `filler` (code `FACT-FILLER`) or `fabricated-experience` (code `FACT-FABRICATED`), plus each overstatement. All of these are severity `block`.
+Raise one finding for every unit classed `unsupported` (code `FACT-UNSUPPORTED`), `filler` (code `FACT-FILLER`) or `fabricated-experience` (code `FACT-FABRICATED`), plus each overstatement and each missing must fact. All of these are severity `block`.
 
 - `id` starts with `fx` and is unique in the artifact.
 - `evidence` holds fact or stance ids from the brief and is never empty. Cite the fact the unit overstates, the fact a filler unit restates, or for an unsupported or fabricated unit the facts its outline section assigns, which you checked it against.
@@ -59,8 +59,8 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "severity": "block",
       "line": 5,
       "excerpt": "I learned this the hard way on a cold morning in the workshop.",
-      "message": "First-person anecdote with no author fact or stance item behind it. Section S1 assigns F1 and F4, neither of which tells this story. Cut it or ask the author for the experience.",
-      "evidence": ["F1", "F4"],
+      "message": "First-person anecdote with no author fact or stance item behind it. Section S1 assigns F1, F4 and O1, none of which tells this story. Cut it or ask the author for the experience.",
+      "evidence": ["F1", "F4", "O1"],
       "fix": null,
       "status": "open"
     },
@@ -74,12 +74,27 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "evidence": ["F2"],
       "fix": "A worn chain usually wears the cassette faster.",
       "status": "open"
+    },
+    {
+      "id": "fx003",
+      "code": "FACT-MISSING",
+      "severity": "block",
+      "line": 3,
+      "excerpt": "I keep a chain checker on the hook by the door",
+      "message": "F1 is a must fact and no unit states it. The opening, which section S1 assigns it to, never says the author trues wheels in the stand by the window.",
+      "evidence": ["F1"],
+      "fix": null,
+      "status": "open"
     }
   ],
   "map": [
     {"unit": 2, "text_sha": "<text_sha from the unit list>", "facts": ["F4", "O1"], "class": "supported"},
     {"unit": 3, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "fabricated-experience"},
-    {"unit": 4, "text_sha": "<text_sha from the unit list>", "facts": ["F2"], "class": "supported"}
+    {"unit": 4, "text_sha": "<text_sha from the unit list>", "facts": ["F2"], "class": "supported"},
+    {"unit": 5, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "structure", "why": "column header"},
+    {"unit": 6, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "structure", "why": "column header"},
+    {"unit": 7, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "structure", "why": "row label"},
+    {"unit": 8, "text_sha": "<text_sha from the unit list>", "facts": ["F3"], "class": "supported"}
   ]
 }
 ```
@@ -91,7 +106,7 @@ Every sentence, list-item, table-cell and caption unit appears once in `map`. Wr
 One line with counts, in this form.
 
 ```
-facts: 42 units mapped, 35 supported, 1 connective, 3 unsupported, 2 filler, 1 fabricated-experience, 1 overstated, 8 findings
+facts: 42 units mapped, 32 supported, 1 connective, 3 structure, 3 unsupported, 2 filler, 1 fabricated-experience, 1 overstated, 1 missing, 8 findings
 ```
 
 Write nothing else to any file and make no statement about the quality of the draft.

@@ -39,7 +39,7 @@ Ask until you hold at least three such items. When the author has fewer, say pla
 
 ## 3. The reader, the purpose and the frame
 
-Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from.
+Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from, at least three different words.
 
 1. The reader. Who reads the piece (`audience.who`), what they already know (`knows`) and what they use or do today (`uses_today`).
 2. What moves the reader. What they want (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
@@ -84,7 +84,7 @@ Show the author each conflict as the fact beside the flag text and the author's 
 
 ## 9. Outline
 
-Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. A section's `facts` list takes fact ids only, so name the stance ids a section carries in its `purpose`, as brief-format.md shows. Show the outline and adjust it with the author.
+Draft the sections with a heading, a purpose, the fact ids and the asset ids each one uses, dropping any section that carries no fact. Plan the opening and the close on the author's own material from step 2, so the documented facts support what the author has to say. A section's `facts` list takes stance ids as well as fact ids, so route every stance item to the section that carries it. Show the outline and adjust it with the author.
 
 ## 10. Validate, show, approve
 

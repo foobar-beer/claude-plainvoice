@@ -17,9 +17,12 @@ Read the whole pack before you write a word. It is long because the corpus is in
 
 Stop and return without writing in any of these cases, saying which one applies.
 
-- The brief is not approved. The first line of the pack says which. An approved brief reads `Brief approved by the author, sha <sha>, with the words "<quote>".` An unapproved one reads `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` Go on with an unapproved brief only when the prompt states that this is a trial.
+- The brief is not approved. The first line of the pack says which. An approved brief reads `Brief approved by the author, sha <sha>. The words of the approval are in the brief below.` An unapproved one reads `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` Go on with an unapproved brief only when the prompt states that this is a trial.
 - The brief's `person` is `first` and it holds neither a stance item (`O1`, `O2` and on) nor a fact of source type `author`. `pv brief validate` warns about this case as "nothing of the author's own to say". A first-person piece with nothing of the author's own cannot come out in the author's voice, so return that the brief cannot produce it and that the author's own material is missing.
 - Outside repair mode, `test -s <draft>` succeeds, which means the draft already holds text. You never write over it.
+- The `must` facts cannot fit the brief's length range in the author's manner. Return that, with the count of `must` facts and the range, so the author can mark facts `may` or change the length.
+
+Any `NOTE` lines under the pack's first line are what pv found likely to go wrong in the brief, such as too few words per `must` fact. Read them before you plan.
 
 Write only to the draft and to its plan file `<draft>.plan.md`, leaving the brief, the voice store and everything else under `.plainvoice/` untouched. Create and change both files with the Write and Edit tools. A shell heredoc or redirect is never used for them, since the plugin's hooks read Write and Edit.
 
@@ -39,9 +42,11 @@ When the corpus holds no passage in the piece's register or person (a reference 
 
 ## 4. Priority
 
-The pack's section "The author's position" comes ahead of the brief and states the person, which of voice, facts and length gives way first when they pull against each other, which facts have weight `may` and the author's stance items in their own words. Follow that order. You never compress a sentence into stiffness to fit one more fact into the length.
+The pack's section "The author's position" comes ahead of the brief and states the person, what you trade first, which facts have weight `may` and the author's stance items in their own words.
 
-A fact of weight `may` can be left out for length. Name each one you leave out in what you return. Every fact of weight `must` is carried by at least one sentence of the draft, since the gate fails on "every must fact carried by the draft" when one is missing. When the `must` facts do not fit in the author's manner within the length, carry them, let the item that gives way first in the author's order give way and report the conflict in what you return.
+Two things are hard and never give way. Every fact of weight `must` is carried by at least one sentence of the draft. The word count stays inside the brief's range as `pv piece length --piece <slug>` counts it. When the `must` facts cannot fit the range, you stop and report it, as section 2 says. You never cut a `must` fact, pad the draft or run past the maximum.
+
+Inside those limits the brief's priority decides what gives way, in the order the pack states. The three trades are leaving out a `may` fact, a sentence shape further from the author's habits and moving within the length range. Take them in that order and name each `may` fact you leave out in what you return. You never compress a sentence into stiffness to fit one more fact into the length.
 
 ## 5. Author material first
 
@@ -132,7 +137,7 @@ Place each asset from the brief where the outline says, as a markdown image, a t
 
 An image whose file does not exist yet still goes in with the path from the brief, since the author captures it afterwards from the brief's capture note. A table cell holds only what a fact of the brief states. A column or a row no fact fills gets an empty plan in the plan file. Name it in what you return so the author can supply the facts, since you never fill a cell yourself.
 
-Headings come from the outline, and only when the brief's register uses them. A register whose corpus passages carry no headings, such as a letter or a short note, gets none. The outline's sections then become paragraphs. The paragraph around an asset carries facts about what the asset shows without describing the asset back to the reader.
+Headings come from the outline only when the brief's register uses them. A register whose corpus passages carry no headings, such as a letter or a short note, gets none. The outline's sections then become paragraphs. The paragraph around an asset carries facts about what the asset shows without describing the asset back to the reader.
 
 Steps of a flow go in the list or table asset that the brief plans for them, so no paragraph walks through steps in prose. Steps are actions the reader performs one after another, each depending on the one before. The settings of one command or one screen (its flags, fields or options) are not steps, so a numbered list of settings presented as if they were steps is wrong. They belong in a table or in the sentence that names the command.
 

@@ -59,7 +59,7 @@ When the shape can be matched by a regular expression, add at least one pattern 
 pv rule update <rule id> --add-pattern "<regex>"
 ```
 
-Test the pattern at once, on the draft and on every file of the author's own corpus, which sits in `<voice>/corpus/` beside its `index.json` (`<voice>` is the directory `pv voice path` prints). Run the corpus check whatever severity the rule has, because `pv eval` lists only block and warn false alarms and a candidate rule would never show there.
+Test the pattern at once, on the draft and on every file of the author's own corpus. `pv corpus list` names the files, which sit in `<voice>/corpus/` (`<voice>` is the directory `pv voice path` prints). Run the corpus check whatever severity the rule has, because `pv eval` lists only block and warn false alarms and a candidate rule would never show there.
 
 ```
 pv check <draft> --only V-RULE

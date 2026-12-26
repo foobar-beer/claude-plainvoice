@@ -19,6 +19,8 @@ When the author asks where one piece stands, also run `pv gate --draft <draft>` 
 
 - "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive, with `pv waive voice:overall --quote "<the author's words>"`.
 - The same condition on `no` is answered only by rewriting the draft through `/plainvoice:rewrite <slug>`. So is "cold reader would act" with its `COLD-NOACT` finding.
-- "every must fact carried by the draft" is answered by writing the missing fact in, or by the author marking it `may` in the brief.
+- "every must fact carried by the draft", with its `FACT-MISSING` finding, is answered by writing the missing fact in, or by the author marking it `may` in the brief.
+- "the two voice readers agree", which exists only when the external reader is enabled, is answered by the author in the draft or with `pv waive external:disagree --quote "<the author's words>"`.
+- "external reader ok" on a status other than `ok` is the author's to waive with `pv waive external:status --quote "<the author's words>"`.
 - "connective share within dials" or "connective run within dials" means too many units carry no fact, or too many in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 - Every other FAIL is answered by what its detail names.
