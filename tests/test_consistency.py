@@ -119,7 +119,7 @@ class OverallAgreesWithParagraphs(_Base):
         PC.ingest("voice", a, str(k.draft))
         line = ("overall voice answer yes, confidence medium, 2 of 3 paragraphs yes, 1 cannot tell (paragraph 4), "
                 "because the steps carry their reasons the way the sink-stone notes do.")
-        out = self.pv("findings", "--draft", k.draft).stdout.splitlines()
+        out = K.unwrap(self.pv("findings", "--draft", k.draft).stdout)
         self.assertEqual(out[:2], [line, "  paragraph 4 cannot tell - The corpus has no passage about soaking."])
         self.assertIn(line, self.pv("audit", "status", "--draft", k.draft).stdout.splitlines())
 
@@ -189,10 +189,11 @@ class MustFacts(_Base):
     def test_a_unit_cites_at_most_three_ids(self):
         k = self.k
         art = k.artifact("facts")
-        art["map"][0]["facts"] = ["F1", "F2", "F3", "F4"]
-        self.assertIn("map[0] (unit %d) cites 4 ids, more than 3. A sentence that states four facts is a list; "
-                      "split it or cite what it states" % art["map"][0]["unit"], self.rejected("facts", art))
-        art["map"][0]["facts"] = ["F1", "F2", "F3"]
+        # map[0] is the draft's title, which names no facts, so the first sentence.
+        art["map"][1]["facts"] = ["F1", "F2", "F3", "F4"]
+        self.assertIn("map[1] (unit %d) cites 4 ids, more than 3. A sentence that states four facts is a list; "
+                      "split it or cite what it states" % art["map"][1]["unit"], self.rejected("facts", art))
+        art["map"][1]["facts"] = ["F1", "F2", "F3"]
         PC.ingest("facts", art, str(k.draft))
 
     def drop_f3(self, art):

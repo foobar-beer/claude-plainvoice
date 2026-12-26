@@ -271,7 +271,16 @@ def cmd_corpus_add(args):
     name, added = s.corpus_add(args.file, args.provenance, args.register, args.note, args.date,
                                not args.unconfirmed)
     out(("added corpus/%s" if added else "already in the corpus as %s") % name)
+    if added:
+        out(corpus_metrics_line(s))
     return 0
+
+
+def corpus_metrics_line(s):
+    """After the corpus changed: the metrics recomputed and stored, in one line, so no check reads stale ones."""
+    m = s.compute_metrics()
+    return "recomputed the voice metrics over %d confirmed file%s (corpus sha %s); pv voice metrics shows them" % (
+        m["n_files"], "" if m["n_files"] == 1 else "s", m["corpus_sha"][:12])
 
 
 def cmd_corpus_list(args):
@@ -305,6 +314,7 @@ def cmd_corpus_remove(args):
         out("removed %s from the corpus; the file is kept at %s" % (args.file, moved))
     else:
         out("removed %s from the corpus index; there was no file to keep" % args.file)
+    out(corpus_metrics_line(s))
     if pair:
         out("note: it was the own side of pair %s, which stays in pairs.jsonl; the pair still teaches "
             "and still reaches packs" % pair)

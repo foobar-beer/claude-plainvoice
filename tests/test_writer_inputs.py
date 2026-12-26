@@ -99,7 +99,9 @@ class Approval(_Base):
         self.assertEqual(r.stdout.splitlines()[0], PK.NOT_APPROVED)
         self.assertEqual(PK.NOT_APPROVED,
                          "THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.")
-        self.assertEqual(r.stderr.strip(), "pv: " + PK.NOT_APPROVED)
+        # The banner shows once: in full on the pack's first line, as a short pointer on stderr.
+        self.assertEqual(r.stderr.strip(), "pv: a trial pack, since the brief is not approved (its first line says so)")
+        self.assertEqual((r.stdout + r.stderr).count("NOT APPROVED"), 1)
 
     def test_approved_pack_names_the_sha_and_words(self):
         ap = PC.approve_brief(self.k.piece, "Yes, write that piece.")

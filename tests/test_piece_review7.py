@@ -764,7 +764,8 @@ class ReadCodes(_Base):
 
 class Wording(_Base):
     def test_a_heading_classed_structure_draws_no_info(self):
-        self.put(B.replace("# Sharpening a kitchen knife on a whetstone", "# Whetstone basics", 1))
+        # An H2: the first H1 would be the draft's title, which takes the class title.
+        self.put(B.replace("# Sharpening a kitchen knife on a whetstone", "## Whetstone basics", 1))
         self.k.ingest_all()
         art = self.k.artifact("facts")
         head = next(u for u in self.k.d().map_units() if u.kind == "heading")
@@ -792,9 +793,10 @@ class Wording(_Base):
         PC.ingest("facts", art, str(self.k.draft))
         conds, _ = self.gate()
         n = len(units)
-        self.assertEqual(conds["fact map covers every unit"].detail, "%d units in the map, %d of them prose" % (n, n - 2))
+        # Two header cells and the title are no prose.
+        self.assertEqual(conds["fact map covers every unit"].detail, "%d units in the map, %d of them prose" % (n, n - 3))
         self.assertEqual(conds["connective share within dials"].detail,
-                         "0 of %d prose units carry no fact, at most 10%% may" % (n - 2))
+                         "0 of %d prose units carry no fact, at most 10%% may" % (n - 3))
 
     def test_piece_length_says_what_it_counts(self):
         r = self.pv("piece", "length", "--piece", "whetstone")

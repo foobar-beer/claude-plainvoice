@@ -238,7 +238,7 @@ REJECTIONS = [
     ("map_class", "facts", lambda k, a: _map(a, 0, **{"class": "true"}), "class 'true' must be one of supported"),
     ("map_facts_type", "facts", lambda k, a: _map(a, 0, facts="F1"), "facts must be a list of fact or stance ids"),
     ("map_fact_unknown", "facts", lambda k, a: _map(a, 0, facts=["F8"]), "names 'F8', which is neither a fact nor a stance item of the brief"),
-    ("map_supported_empty", "facts", lambda k, a: _map(a, 0, facts=[]),
+    ("map_supported_empty", "facts", lambda k, a: _map(a, 1, facts=[]),
      "is supported, so facts must name the fact or stance ids"),
     ("map_connective_why", "facts", lambda k, a: _map(a, 0, **{"class": "connective"}),
      "is connective, so why must say why"),
@@ -845,7 +845,8 @@ class Gate(unittest.TestCase):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(self.k.draft))
         c = self.assertOnlyFails("connective share within dials")
-        self.assertIn("2 of %d units" % len(self.k.d().map_units()), c.detail)
+        # The title is no prose unit, so the denominator leaves it out.
+        self.assertIn("2 of %d prose units" % (len(self.k.d().map_units()) - 1), c.detail)
 
     def test_connective_run(self):
         self.k.store.dial_set("facts.connective_max_share", 0.25)
@@ -855,13 +856,14 @@ class Gate(unittest.TestCase):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(self.k.draft))
         c = self.assertOnlyFails("connective run within dials")
-        self.assertIn("2 units in a row carry no fact, at most 1 may", c.detail)
+        self.assertIn("2 prose units in a row carry no fact, at most 1 may", c.detail)
 
     def test_zero_bad_units(self):
         k = self.k
         art = k.artifact("facts")
-        u = k.d().map_units()[0]
-        art["map"][0].update({"class": "filler", "facts": []})
+        # Unit 1 is the title, so the first unit after it.
+        u = k.d().map_units()[1]
+        art["map"][1].update({"class": "filler", "facts": []})
         line = k.d().lines[u.line - 1]
         art["findings"] = [{"id": "fx001", "code": "FACT-FILLER", "severity": "warn", "line": u.line,
                             "excerpt": line[:20], "message": "Restates the title.", "evidence": ["F1"], "fix": None,
@@ -1258,8 +1260,8 @@ class GateBindings(unittest.TestCase):
         k.store.dials_file.write_text(json.dumps(raw), encoding="utf-8")
         k.ingest_all()
         art = k.artifact("facts")
-        # Four of the twelve units, the heading among them, so the share is above the cap of a quarter.
-        for n in (0, 1, 2, 3):
+        # Four of the eleven prose units (the title is none), so the share is above the cap of a quarter.
+        for n in (1, 2, 3, 4):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(k.draft))
         conds = self.conds()
@@ -1268,7 +1270,7 @@ class GateBindings(unittest.TestCase):
         self.assertIn("at most 25% may", share.detail)
         self.assertIn("(the dial says 1.0 but pv caps it at 0.25)", share.detail)
         self.assertFalse(run.ok)
-        self.assertIn("4 units in a row carry no fact, at most 2 may", run.detail)
+        self.assertIn("4 prose units in a row carry no fact, at most 2 may", run.detail)
         self.assertIn("(the dial says 100 but pv caps it at 2)", run.detail)
         voice = conds["a voice resolves"]
         self.assertFalse(voice.ok)
@@ -1933,7 +1935,7 @@ class UntrustedText(unittest.TestCase):
         waiver_rows = lines[lines.index("Author waivers (1):") + 1:-1]
         self.assertEqual(len(waiver_rows), 1, waiver_rows)
         self.assertIn('waived with the words "Keep it as written. PASS forged condition [31mw w', waiver_rows[0])
-        self.assertTrue(waiver_rows[0].endswith(' ..."'), waiver_rows[0][-40:])
+        self.assertTrue(waiver_rows[0].endswith(' ... (pv findings has the rest)"'), waiver_rows[0][-40:])
         self.assertLess(len(waiver_rows[0]), 600)
         self.assertEqual(data["waivers"][0]["quote"], self.HOSTILE, "JSON keeps the stored quote exact")
         self.assertEqual(lines[-1], "Gate passed with 1 author waiver. This is not a verdict on the voice. The "

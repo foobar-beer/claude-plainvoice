@@ -49,7 +49,7 @@ FINDING_SOURCES = ("voice", "facts", "requirements", "coldread", "external")
 ID_PREFIX = {"check": "c", "voice": "v", "external": "x", "facts": "fx", "requirements": "q", "coldread": "cr"}
 READER_CODES = {
     "facts": ("FACT-UNSUPPORTED", "FACT-FILLER", "FACT-FABRICATED", "FACT-OVERSTATED", "FACT-MISSING"),
-    "requirements": ("REQ-UNMET", "REQ-ASSET", "REQ-AVOID", "REQ-INSULT"),
+    "requirements": ("REQ-UNMET", "REQ-ASSET", "REQ-AVOID", "REQ-INSULT", "REQ-TITLE"),
     "coldread": ("COLD-STOPPED", "COLD-DOUBT", "COLD-NOACT", "COLD-OBJECTION", "COLD-UNPARSEABLE", "COLD-EMPTY",
                  "COLD-CONTEXT", "COLD-TWOMEANINGS", "COLD-NOSTEP"),
 }
@@ -94,7 +94,10 @@ FINDING_SEVERITIES = ("block", "warn")
 # boldest claim.
 MAP_UNIT_KINDS = ("sentence", "code-lead-in", "list-item", "table-cell", "caption", "heading", "blockquote",
                   "front-matter")
-FACT_CLASSES = ("supported", "connective", "structure", "unsupported", "filler", "fabricated-experience")
+FACT_CLASSES = ("supported", "connective", "structure", "title", "unsupported", "filler", "fabricated-experience")
+# title is for the draft's title, its first H1. Only that unit takes it. It is the piece's name, held to the
+# brief's working title by the requirements reader, so it needs no fact. Every other heading is a label or a
+# statement.
 # structure is for a label: a heading or a table cell that names what follows and states nothing. It is accepted
 # only on these unit kinds and only on a unit short enough to be a label.
 STRUCTURE_KINDS = ("table-cell", "heading")
@@ -112,6 +115,9 @@ FACT_CLASS_DEFS = (
                   "longer one states something and is mapped like a sentence. It never fits a sentence, list item, "
                   "caption or quoted block. pv reports it on any cell outside the header row and the first column"
                   % LABEL_MAX_WORDS),
+    ("title", "the draft's title, its first H1 heading. Only that unit takes it. It names the piece, so it needs no "
+              "fact and names none; the requirements reader holds it to the brief's working title. A later H1 "
+              "or any other heading is structure or is mapped like a sentence"),
     ("unsupported", "the unit makes a claim no fact on the sheet supports"),
     ("filler", "the unit restates the one before it, announces what comes next, summarizes or decorates "
                "without a claim"),
@@ -201,6 +207,32 @@ def is_protected_path(path):
 
 
 QUOTE_LIMIT, MODEL_LIMIT, DETAIL_LIMIT, MAX_QUOTE_CHARS = 240, 80, 200, 500
+# A gate line shows a reader's or the author's sentence whole up to this many characters. A longer one is cut
+# on a word and says where the rest is. pv findings never cuts one.
+GATE_SENTENCE_LIMIT = 300
+REST_IN_FINDINGS = " ... (pv findings has the rest)"
+# pv findings wraps a long line here, onto continuation lines indented by WRAP_INDENT.
+WRAP_WIDTH, WRAP_INDENT = 100, "      "
+
+
+def gate_text(text):
+    """A reader's or the author's sentence for a gate line: whole up to GATE_SENTENCE_LIMIT characters, else cut
+    on a word with REST_IN_FINDINGS after it."""
+    t = printable(text)
+    if len(t) <= GATE_SENTENCE_LIMIT:
+        return t
+    cut = t.rfind(" ", 0, GATE_SENTENCE_LIMIT + 1)
+    return t[:cut if cut > GATE_SENTENCE_LIMIT // 2 else GATE_SENTENCE_LIMIT].rstrip() + REST_IN_FINDINGS
+
+
+def wrapped(text, indent="", width=None):
+    """One line of pv findings, whole, wrapped on spaces onto continuation lines indented by WRAP_INDENT more
+    than the first. Joining the lines with one space gives the line back, since printable leaves single spaces."""
+    import textwrap
+    width = width or WRAP_WIDTH
+    lines = textwrap.wrap(text, width=width, initial_indent=indent, subsequent_indent=indent + WRAP_INDENT,
+                          break_long_words=False, break_on_hyphens=False)
+    return lines or [indent + text]
 # A path or ref longer than this is refused by validation before any file system call sees it.
 MAX_PATH_CHARS = 1024
 # The largest draft, brief, artifact or source document pv reads. A larger file, or one that is not a regular
@@ -675,6 +707,19 @@ class Draft:
                 out.append(Unit(n=n, kind="front-matter", line=a, end_line=b, para=-1, text=text, start=start,
                                 end=self.starts[b - 1] + len(self.lines[b - 1]), words=words, block=-1))
         return out
+
+    def title_unit(self):
+        """The draft's title: its first H1 heading, an ATX "# " line or a setext heading underlined with "=", as a
+        unit of pv segment. None when the draft has no H1."""
+        for u in self.doc.units:
+            if u.kind != "heading":
+                continue
+            raw = self.lines[u.line - 1] if u.line - 1 < len(self.lines) else ""
+            nxt = self.lines[u.line] if u.line < len(self.lines) else ""
+            if re.match(r" {0,3}#(?:[ \t]|$)", raw) or (not raw.lstrip().startswith("#")
+                                                       and re.match(r" {0,3}=+[ \t]*$", nxt)):
+                return u
+        return None
 
     def label_cells(self):
         """Unit numbers of the table cells that label a table, those in its header row or its first column.
@@ -1837,7 +1882,7 @@ def unchecked_facts(brief, root):
                     continue
             except PvError:
                 pass
-        out.append((printable(f.get("id"), 20), st))
+        out.append((printable(f.get("id")), st))
     return out
 
 
@@ -2645,6 +2690,7 @@ def _validate_facts(art, ctx, P):
         return {}
     units = {u.n: u for u in ctx.draft.map_units()}
     all_units = {u.n: u for u in ctx.draft.doc.units}
+    title = ctx.draft.title_unit()
     facts = support_sheet(ctx.brief)
     seen = set()
     for n, e in enumerate(m):
@@ -2672,6 +2718,13 @@ def _validate_facts(art, ctx, P):
         cls = e.get("class")
         if cls not in FACT_CLASSES:
             P("%s class %r must be one of %s" % (w, cls, ", ".join(FACT_CLASSES)))
+        is_title = title is not None and un == title.n
+        if is_title and cls != "title":
+            P('%s is the draft\'s title, its first H1, so its class is title: it names the piece and the '
+              'requirements reader holds it to the working title' % w)
+        elif cls == "title" and not is_title:
+            P("%s is classed title, but only the draft's title, its first H1 on line %d, takes that class"
+              % (w, title.line) if title is not None else "%s is classed title, but this draft has no H1 title" % w)
         fl = e.get("facts")
         if not isinstance(fl, list) or not all(isinstance(x, str) for x in fl):
             P(w + " facts must be a list of fact or stance ids")
@@ -2702,6 +2755,8 @@ def _validate_facts(art, ctx, P):
                   % (w, STRUCTURE_WHY_MAX))
             if fl:
                 P(w + " is structure, so it names no facts")
+        if cls == "title" and is_title and fl:
+            P(w + " is the title, so it names no facts")
         if _h(cls) in BAD_CLASS_CODE:
             code = BAD_CLASS_CODE[cls]
             if not any(f["code"] == code and u.line <= f["line"] <= u.end_line for f, _ in located):
@@ -2885,6 +2940,40 @@ def asset_exists(piece, draft, asset):
     return asset_status(piece, draft, asset)[0]
 
 
+def _validate_title(t, given, located, ctx, P):
+    """The requirements reader's answer for the draft's title: held to the brief's working title or not."""
+    title = ctx.draft.title_unit()
+    titled = [f for f, _ in located if f["code"] == "REQ-TITLE"]
+    if title is None:
+        if t is not None:
+            P("title must be null or left out, since the draft has no H1 title")
+        for f in titled:
+            P("finding %s is REQ-TITLE, but the draft has no H1 title" % f["id"])
+        return
+    if not isinstance(t, dict):
+        P('title must be {"line", "held_to_brief", "why"} for the draft\'s title on line %d%s' % (
+            title.line, "" if given else "; the artifact leaves it out"))
+        return
+    if t.get("line") != title.line:
+        P("title line %r must be %d, the line of the draft's first H1" % (t.get("line"), title.line))
+    held = t.get("held_to_brief")
+    if not isinstance(held, bool):
+        P("title held_to_brief %r must be true or false" % (held,))
+    if not _nonempty(t.get("why")):
+        P("title why must say in a sentence how the title compares with the working title")
+    on_line = [f for f in titled if f["line"] == title.line]
+    if held is False and len(on_line) != 1:
+        P("title is not held to the brief, so exactly one REQ-TITLE block finding sits on line %d (there are %d)"
+          % (title.line, len(on_line)))
+    if held is True and titled:
+        P("title is held to the brief, so no REQ-TITLE finding belongs in the artifact")
+    for f in titled:
+        if f["line"] != title.line:
+            P("finding %s is REQ-TITLE, so it sits on line %d, the draft's title" % (f["id"], title.line))
+        if f["severity"] != "block":
+            P("finding %s is REQ-TITLE, so its severity is block" % f["id"])
+
+
 def _validate_requirements(art, ctx, P):
     located = _validate_findings("requirements", art, ctx, P)
     brief = ctx.brief or {}
@@ -2930,6 +3019,7 @@ def _validate_requirements(art, ctx, P):
     missing = [x for x in reqs if x not in seen]
     if missing:
         P("requirements is missing %s. Every requirement of the brief is listed" % _ids(missing))
+    _validate_title(art.get("title", None), "title" in art, located, ctx, P)
     al = art.get("assets")
     if not isinstance(al, list):
         P("assets must be a list with one entry per asset of the brief")
@@ -3129,12 +3219,35 @@ class Rejected(Exception):
         self.inst, self.source, self.problems = inst, source, problems
         super().__init__(self.render())
 
-    def render(self):
-        lines = ["rejected %s artifact %s, nothing was stored. %s:" % (self.inst, printable(self.source, 200),
+    def render(self, moved=None):
+        lines = ["rejected %s artifact %s, nothing was stored. %s:" % (self.inst, printable(self.source),
                                                                       _plural(len(self.problems), "problem"))]
-        lines += ["  - %s" % printable(p, 400) for p in self.problems]
-        lines.append("Fix every problem above and ingest again.")
+        lines += ["  - %s" % printable(p) for p in self.problems]
+        if moved:
+            lines.append("pv moved the rejected file to %s. Read the draft again, write a new artifact that "
+                         "answers every problem above and ingest that file." % printable(str(moved)))
+        else:
+            lines.append("Fix every problem above and ingest again.")
         return "\n".join(lines)
+
+
+def set_aside(path):
+    """Move a rejected artifact file to <name>.rejected-<n>.json beside it, n the first number not taken, so a
+    retry starts from a new file and not from a patch of the rejected one. Returns (new path, None) or (None, why
+    it stayed)."""
+    p = Path(path)
+    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode):
+            return None, "it is not a regular file"
+        base = p.name[:-5] if p.name.endswith(".json") else p.name
+        for n in range(1, 10000):
+            target = p.with_name("%s.rejected-%d.json" % (base, n))
+            if not os.path.lexists(target):
+                os.rename(p, target)
+                return target, None
+        return None, "every name up to %s.rejected-9999.json is taken" % base
+    except OSError as e:
+        return None, fs_why(e)
 
 
 def _write_recorded(piece, path, data):
@@ -3482,7 +3595,103 @@ def collect_findings(piece, draft, store=None, ctx=None):
                          "kind": f.get("kind"), "analogy": f.get("analogy") is True,
                          "confidence": f.get("confidence"),
                          "status": "waived" if w else "open", "waiver": w})
+            if inst == "coldread" and isinstance(f.get("restatement"), str):
+                rows[-1]["restatement"] = f["restatement"]
     return rows, arts, waivers, ctx
+
+
+# Findings against an earlier draft --------------------------------------------------------------------------
+
+SINCE_MARKS = ("carried", "new on changed text", "new on unchanged text")
+
+
+def earlier_draft(piece, ref):
+    """(sha, Draft) of an earlier draft pv read: the audit snapshot whose sha starts with ref. A prefix of at
+    least 7 characters names it when one snapshot matches."""
+    ref = (ref or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{7,64}", ref):
+        raise PvError("--since takes the sha of an earlier draft, at least 7 hex characters as pv prints them")
+    found = []
+    if piece.audits_dir.is_dir():
+        for d in sorted(piece.audits_dir.iterdir()):
+            snap = d / "draft.md"
+            if not (d.name.startswith(ref[:12]) or ref.startswith(d.name)) or not snap.is_file():
+                continue
+            sha = sha256_bytes(read_capped(snap, "the snapshot"))
+            if sha.startswith(ref):
+                found.append((sha, Draft(snap)))
+    if not found:
+        raise PvError("no earlier draft with sha %s; pv keeps a draft it read under %s" % (
+            ref[:12], shown_path(piece.audits_dir)))
+    if len(found) > 1:
+        raise PvError("sha %s names %d earlier drafts; give more of it" % (ref, len(found)))
+    return found[0]
+
+
+def previous_draft(piece, sha):
+    """(sha, Draft) of the draft read last before the one with this sha, from the ingest events of the log, or
+    None when no earlier draft was read."""
+    seen = []
+    for e in piece.events():
+        d = e.get("draft_sha256")
+        if e.get("event") == "ingest" and isinstance(d, str) and d != sha:
+            seen.append(d)
+    for d in reversed(seen):
+        snap = piece.audit_dir(d) / "draft.md"
+        if snap.is_file():
+            try:
+                if sha256_bytes(read_capped(snap, "the snapshot")) == d:
+                    return d, Draft(snap)
+            except PvError:
+                continue
+    return None
+
+
+def finding_unit(draft, f):
+    """The unit a finding sits in: the one holding the start of its excerpt, else the first on its line."""
+    line, ex = f.get("line"), f.get("excerpt")
+    if not isinstance(line, int) or isinstance(line, bool):
+        return None
+    start = draft.locate(ex, line) if isinstance(ex, str) and ex else None
+    units = draft.doc.units
+    if start is not None:
+        hit = next((u for u in units if u.start <= start < max(u.end, u.start + 1)), None)
+        if hit is not None:
+            return hit
+    return next((u for u in units if u.line <= line <= u.end_line), None)
+
+
+def _since_key(draft, f, inst):
+    u = finding_unit(draft, f)
+    text = u.text if u is not None else (draft.lines[f["line"] - 1] if isinstance(f.get("line"), int)
+                                          and 1 <= f["line"] <= len(draft.lines) else "")
+    return (inst, f.get("code"), text_sha(normalize_ws(text))), u
+
+
+def mark_since(rows, draft, piece, earlier):
+    """Mark each row against an earlier draft: carried when the earlier draft had a finding of the same reader
+    and code on a unit of the same text, new on unchanged text when the unit's text is the same and no such
+    finding was raised then, new on changed text otherwise. The text of a unit is compared by text_sha."""
+    sha, old = earlier
+    old_texts = {text_sha(normalize_ws(u.text)) for u in old.doc.units}
+    old_texts |= {text_sha(normalize_ws(ln)) for ln in old.lines if ln.strip()}
+    old_keys = set()
+    for inst, a in load_artifacts(piece, sha).items():
+        found, _ = stored_findings(a)
+        for f in found:
+            old_keys.add(_since_key(old, f, inst)[0])
+    counts = dict.fromkeys(SINCE_MARKS, 0)
+    for r in rows:
+        key, u = _since_key(draft, r, r["instrument"])
+        mark = "carried" if key in old_keys else ("new on unchanged text" if key[2] in old_texts
+                                                  else "new on changed text")
+        r["since"] = {"draft_sha256": sha, "mark": mark, "unit": u.n if u is not None else None}
+        counts[mark] += 1
+    return counts
+
+
+def since_line(sha, counts):
+    return "since draft %s: %s" % (sha[:12], ", ".join("%d %s" % (counts[m], m) for m in SINCE_MARKS))
 
 
 def waive(finding_id, quote, draft_path=None):
@@ -3723,7 +3932,7 @@ class GateResult:
         out = ["Author waivers (%d)%s" % (len(self.waivers), ":" if self.waivers else ", none")]
         for w in self.waivers:
             out.append('  %s %s, waived with the words "%s"' % (
-                printable(w["id"], 40), waived_what(w), printable(w.get("quote"), QUOTE_LIMIT)))
+                printable(w["id"]), waived_what(w), gate_text(w.get("quote"))))
         return out
 
     def lines(self):
@@ -3741,14 +3950,14 @@ def waived_what(w):
     """What one waiver row of the gate covers, in words. A row about the whole draft has no line or excerpt, so
     it says what was waived instead of printing empty ones."""
     if w["id"] == "external:disagree":
-        return printable(w.get("message"), DETAIL_LIMIT)
+        return gate_text(w.get("message"))
     if w["id"] == "voice:overall":
-        return 'the voice reader cannot tell for the whole draft, corpus gap "%s"' % printable(w.get("message"), 120)
+        return 'the voice reader cannot tell for the whole draft, corpus gap "%s"' % gate_text(w.get("message"))
     if w["id"] == "external:status":
         return 'the external reader status %s, "%s"' % (
-            printable(str(w.get("code") or "")[len("EXTERNAL-"):].lower(), 20), printable(w.get("message"), 120))
-    return '%s %s line %s "%s"' % (printable(w.get("severity") or "-", 20), printable(w.get("code") or "-", 40),
-                                   printable(w.get("line") or "-", 12), printable(w.get("excerpt") or "", 80))
+            printable(str(w.get("code") or "")[len("EXTERNAL-"):].lower(), 20), gate_text(w.get("message")))
+    return '%s %s line %s "%s"' % (printable(w.get("severity") or "-", 20), printable(w.get("code") or "-"),
+                                   printable(w.get("line") or "-", 12), gate_text(w.get("excerpt") or ""))
 
 
 def gate(piece, store=None):
@@ -3942,7 +4151,7 @@ def evaluate(piece, store=None):
         by_unit = {e.get("unit"): e for e in facts.get("map") or [] if isinstance(e, dict)}
         uncovered = [str(u.n) for u in units if u.n not in by_unit or by_unit[u.n].get("text_sha") != text_sha(u.text)]
         # Cells that label a table state no fact. They are left out of the connective counts and the total.
-        structure = [u for u in units if (by_unit.get(u.n) or {}).get("class") == "structure"]
+        structure = [u for u in units if (by_unit.get(u.n) or {}).get("class") in ("structure", "title")]
         counted = [u for u in units if u not in structure]
         # Both lines name the same denominator: when labels are left out, the map line says how many are prose.
         what = "prose unit" if structure else "unit"
@@ -3971,7 +4180,8 @@ def evaluate(piece, store=None):
             " (the dial says %s but pv caps it at %s)" % (dial, CONNECTIVE_RUN_CAP) if mr != dial else ""))
         labels = draft.label_cells()
         # A heading classed structure is a label too; only a table cell outside the labels draws this line.
-        body = [u for u in structure if u.kind == "table-cell" and u.n not in labels]
+        body = [u for u in structure if u.kind == "table-cell" and u.n not in labels
+                and (by_unit.get(u.n) or {}).get("class") == "structure"]
         if body:
             res.info.append("%d body %s classed as structure%s; a cell outside the header row and the first "
                             "column usually states a fact" % (len(body), "cell" if len(body) == 1 else "cells",
@@ -4034,8 +4244,16 @@ def evaluate(piece, store=None):
                     excused += 1
                 else:
                     unmet.append("%s unmet" % rid)
+        title = draft.title_unit()
+        tj = req.get("title") if isinstance(req.get("title"), dict) else None
+        if title is not None and (tj is None or tj.get("held_to_brief") is not True):
+            if _excused(rows, "requirements", "REQ-TITLE", lambda x: x["line"] == title.line):
+                excused += 1
+            else:
+                unmet.append("the title on line %d not held to the brief" % title.line)
         add("every requirement met", not unmet,
-            (_ids(unmet, 6) if unmet else _plural(len(got), "requirement")) +
+            (_ids(unmet, 6) if unmet else _plural(len(got), "requirement") +
+             (" and the title" if title is not None else "")) +
             (", %d excused by waiver" % excused if excused else ""))
     assets = [a for a in (brief or {}).get("assets") or [] if isinstance(a, dict) and isinstance(a.get("id"), str)]
     status = [(a["id"],) + asset_status(piece, draft, a) for a in assets]
@@ -4055,16 +4273,16 @@ def evaluate(piece, store=None):
     else:
         ov = voice_art.get("overall") if isinstance(voice_art.get("overall"), dict) else {}
         ans, conf = ov.get("answer"), ov.get("confidence")
-        reasons = overall_reasons(ov)
+        reasons = overall_reasons(ov, gate_text)
         tally = paragraph_tally(voice_art)
         if ans == "yes":
             add(name, True, "yes, confidence %s, %s, because %s" % (conf, tally, reasons))
         elif ans == "cannot tell":
             ov_w = waiver_for(waivers, "voice", None, voice_art)
-            gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
+            gap = gate_text(ov.get("corpus_gap"))
             if ov_w is not None:
                 add(name, True, 'cannot tell, confidence %s, %s, waived by the author with the words "%s"; '
-                                'corpus gap %s' % (conf, tally, printable(ov_w.get("quote"), QUOTE_LIMIT), gap))
+                                'corpus gap %s' % (conf, tally, gate_text(ov_w.get("quote")), gap))
             else:
                 add(name, False, "cannot tell, confidence %s, %s; corpus gap %s" % (conf, tally, gap))
         else:
@@ -4079,7 +4297,7 @@ def evaluate(piece, store=None):
         unrestated = ans_c.get("could_not_restate") or []
         restate = "could not restate %s" % _plural(len(unrestated), "sentence")
         add("cold reader would act", act == "yes", "yes; %s" % restate if act == "yes" else
-            '%s, "%s"; %s' % (printable(act, 20), printable(ans_c.get("why"), DETAIL_LIMIT), restate))
+            '%s, "%s"; %s' % (printable(act, 20), gate_text(ans_c.get("why")), restate))
 
     ext_w = dis_w = None
     if ext_trust is not None:
@@ -4157,8 +4375,15 @@ def evaluate(piece, store=None):
                     hit = [u for u in carrying if u.line <= f.get("line", 0) <= u.end_line]
                     for u in hit:
                         res.info.append('%s:%s deletes "%s" on line %d while unit %d carries %s, so deleting '
-                                        "it drops the fact" % (inst, f.get("id"), _short(f.get("excerpt"), 60),
-                                                                 f.get("line"), u.n, ", ".join(by_unit[u.n]["facts"])))
+                                        "it drops the fact" % (
+                                            inst, printable(f.get("id")), gate_text(f.get("excerpt")), f.get("line"),
+                                            u.n, ", ".join(by_unit[u.n]["facts"])))
+    prev = previous_draft(piece, draft.sha)
+    if prev is not None:
+        counts = mark_since([dict(r) for r in rows if r["status"] == "open"], draft, piece, prev)
+        n = counts["new on unchanged text"]
+        res.info.append("%s raised on text unchanged since draft %s, the one read before this; pv findings "
+                        "--since %s marks each" % (_plural(n, "open finding"), prev[0][:12], prev[0][:12]))
     applied = [r for r in rows if r["status"] == "waived" and (r["instrument"] == "check" or r["instrument"] in arts)]
     res.waivers = [_waiver_row(r) for r in applied]
     if ov_w is not None:
@@ -4403,6 +4628,10 @@ def artifact_shape(inst, ctx):
     if inst == "requirements":
         base["requirements"] = [{"id": "Q1", "met": True, "where": [12], "why": "<one sentence>"}]
         base["assets"] = [{"id": "A1", "referenced_at": 30, "file_exists": True}]
+        title = ctx.draft.title_unit()
+        if title is not None:
+            base["title"] = {"line": title.line, "held_to_brief": True,
+                             "why": "<how the title compares with the working title, one sentence>"}
     if inst == "coldread":
         base["reader_profile"] = "<who you read as, one or two sentences>"
         base["answers"] = {"what_is_it_about": "<one sentence>", "what_i_learned": ["<item>"],
@@ -4516,7 +4745,11 @@ def artifact_rules(inst, ctx):
               "`assets` holds exactly one entry per asset of the brief. An asset with `referenced_at` null has "
               "a `REQ-ASSET` finding citing its id. pv recomputes `file_exists` and the reference itself.",
               "Length is pv's to check. The gate compares pv's own word count with the brief's length, so do "
-              "not raise it as a finding."]
+              "not raise it as a finding.",
+              ("`title` answers for the draft's title on line %d, its first H1: `held_to_brief` is true when it "
+               "names the piece the working title names and promises nothing the brief does not. When it is "
+               "false, one `REQ-TITLE` block finding sits on that line." % d.title_unit().line)
+              if d.title_unit() is not None else "The draft has no H1 title, so `title` is left out."]
     if inst == "coldread":
         r += ["`evidence` is an empty list and `fix` is null.",
               "`what_worked` lists what kept you reading. It may be empty.",
@@ -4746,7 +4979,10 @@ def cmd_audit_ingest(args):
     try:
         path = ingest(args.instrument, args.file, args.draft)
     except Rejected as r:
-        _out(r.render())
+        moved, why = set_aside(args.file)
+        _out(r.render(moved))
+        if moved is None:
+            _out("the rejected file stays at %s (%s)" % (shown_path(args.file), why))
         return 1
     with open(path, encoding="utf-8") as fh:
         a = json.load(fh)
@@ -4838,13 +5074,15 @@ def cmd_audit_status(args):
     return 0
 
 
-def overall_reasons(ov):
+def overall_reasons(ov, show=printable):
     """The reasons for an overall answer, to follow "because": the first letter of each lowered, unless its word
-    is I, an acronym or a name written in capitals."""
+    is I, an acronym or a name written in capitals. show is printable for pv findings and gate_text for a gate
+    line."""
     rs = (ov or {}).get("reasons") if isinstance(ov, dict) else None
-    rs = [after_because(printable(x, DETAIL_LIMIT)) for x in rs if isinstance(x, str)] if isinstance(rs, list) else []
+    rs = [after_because(show(x)) for x in rs if isinstance(x, str)] if isinstance(rs, list) else []
     # Joined by semicolons, so the period that ends each reason but the last gives way to the semicolon.
-    return "; ".join([x[:-1] if x.endswith(".") and not x.endswith("..") else x for x in rs[:-1]] + rs[-1:]) \
+    return "; ".join([x[:-1] if x.endswith(".") and not x.endswith("..") and not x.endswith(REST_IN_FINDINGS)
+                      else x for x in rs[:-1]] + rs[-1:]) \
         or "no reason given"
 
 
@@ -4861,7 +5099,7 @@ def after_because(text):
 
 def paragraph_lines(art):
     """One line for each paragraph the reader did not answer yes, with the reader's why."""
-    return ["  paragraph %d %s - %s" % (p, a, printable(why, DETAIL_LIMIT) or "no reason given")
+    return ["  paragraph %d %s - %s" % (p, a, printable(why) or "no reason given")
             for p, (a, why) in sorted(paragraph_answers(art).items()) if a != "yes"]
 
 
@@ -4873,7 +5111,7 @@ def overall_line(art, reader="voice"):
     line = "overall " + reader + " answer %s, confidence %s, %s, because %s" % (
         printable(ov.get("answer"), 20), printable(ov.get("confidence"), 20), paragraph_tally(art),
         overall_reasons(ov))
-    gap = printable(ov.get("corpus_gap"), DETAIL_LIMIT)
+    gap = printable(ov.get("corpus_gap"))
     return semicolon(line, "corpus gap %s" % gap) if gap else line
 
 
@@ -4890,13 +5128,10 @@ def render_findings(rows):
     # A register finding is about the whole draft, so it comes first.
     rows = sorted(rows, key=lambda r: 0 if r.get("kind") == "register" else 1)
     for r in rows:
-        state = "open" if r["status"] == "open" else 'waived ("%s")' % printable(r["waiver"].get("quote"),
-                                                                                  QUOTE_LIMIT)
-        ex, more = C.display_excerpt(r["excerpt"] or "")
-        lines.append('%s %s %s L%s %s "%s"%s - %s' % (
-            printable(r["id"], 40), printable(r["severity"], 20), state, printable(r["line"], 12),
-            printable(r["code"], 40), printable(ex, 120), "..." if more else "",
-            printable(r["message"], DETAIL_LIMIT)))
+        state = "open" if r["status"] == "open" else 'waived ("%s")' % printable(r["waiver"].get("quote"))
+        lines += wrapped('%s %s %s L%s %s "%s" - %s' % (
+            printable(r["id"]), printable(r["severity"]), state, printable(r["line"]),
+            printable(r["code"]), printable(r["excerpt"] or ""), printable(r["message"])))
         if r.get("kind") == "register":
             lines.append("    register: the draft's register differs from the corpus, so no single fix applies")
         if r.get("analogy"):
@@ -4906,11 +5141,15 @@ def render_findings(rows):
         if r.get("repair") == "delete":
             lines.append("    fix: delete the sentence")
         elif r.get("fix"):
-            lines.append("    fix (replace with): %s" % printable(r["fix"], 1000))
+            lines += wrapped("fix (replace with): %s" % printable(r["fix"]), "    ")
         elif r.get("fix_hint"):
-            lines.append("    hint: %s" % printable(r["fix_hint"], DETAIL_LIMIT))
+            lines += wrapped("hint: %s" % printable(r["fix_hint"]), "    ")
+        if r.get("restatement"):
+            lines += wrapped("restatement: %s" % printable(r["restatement"]), "    ")
         if r.get("evidence"):
-            lines.append("    evidence: %s" % printable(", ".join(str(e) for e in r["evidence"]), 400))
+            lines += wrapped("evidence: %s" % printable(", ".join(str(e) for e in r["evidence"])), "    ")
+        if r.get("since"):
+            lines.append("    since %s: %s" % (r["since"]["draft_sha256"][:12], r["since"]["mark"]))
     return lines
 
 
@@ -4941,14 +5180,19 @@ def cmd_findings(args):
     if not d.exists:
         raise PvError("the draft %s does not exist" % shown_path(p.draft_rel))
     store = resolve_store()
+    earlier = earlier_draft(p, args.since) if getattr(args, "since", None) else None
     rows, arts, _, ctx = collect_findings(p, d, store)
+    since = mark_since(rows, d, p, earlier) if earlier else None
     shown = [r for r in rows if r["status"] == "open"] if args.open else rows
     missing = [i for i in READERS if i not in arts]
     odd = getattr(ctx, "unreadable", {})
     untrusted = untrusted_artifacts(p, d, store, arts, ctx)
     if args.json:
-        _out(safe_json({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
-                         "missing": missing, "findings": shown, "unreadable": odd, "untrusted": untrusted}))
+        doc = {"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
+               "missing": missing, "findings": shown, "unreadable": odd, "untrusted": untrusted}
+        if since is not None:
+            doc["since"] = {"draft_sha256": earlier[0], "counts": since}
+        _out(safe_json(doc))
         return 0
     # An artifact the gate does not count is named first, with the gate's own line, before any of its findings.
     for inst, detail in untrusted.items():
@@ -4963,9 +5207,11 @@ def cmd_findings(args):
     for reader in ("voice", "external"):
         ov = overall_line(arts.get(reader), reader)
         if ov:
-            _out(ov)
+            for part in wrapped(ov):
+                _out(part)
             for line in paragraph_lines(arts.get(reader)):
-                _out(line)
+                for part in wrapped(line[2:], "  "):
+                    _out(part)
             said = True
     if said:
         _out("")
@@ -4978,6 +5224,8 @@ def cmd_findings(args):
     n_open = sum(1 for r in rows if r["status"] == "open")
     nb = sum(1 for r in rows if r["status"] == "open" and r["severity"] == "block")
     _out("%d open (%d block, %d warn), %d waived" % (n_open, nb, n_open - nb, len(rows) - n_open))
+    if since is not None:
+        _out(since_line(earlier[0], since))
     return 0
 
 
@@ -5067,6 +5315,8 @@ def register_cli(sub):
     a = sub.add_parser("findings", help="the findings of every instrument for the current draft")
     a.add_argument("--draft", required=True, metavar="PATH")
     a.add_argument("--open", action="store_true", help="leave out waived findings")
+    a.add_argument("--since", metavar="SHA", help="mark each finding against an earlier draft: carried, new on "
+                                                  "changed text or new on unchanged text")
     a.add_argument("--json", action="store_true")
     a.set_defaults(func=cmd_findings)
 

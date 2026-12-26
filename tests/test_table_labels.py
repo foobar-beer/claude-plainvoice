@@ -105,24 +105,27 @@ class StructureClass(_Base):
         line = k.line_of("| Grit | Use |")
         a, b = self.unit("Grit").n, self.unit("Use").n
         self.assertFalse(conds[SHARE].ok)
-        self.assertEqual(conds[SHARE].detail, "2 of %d units carry no fact, at most 10%% may (unit %d line %d, "
-                                              "unit %d line %d)" % (n, a, line, b, line))
+        # The draft's title is no prose unit, so the total leaves it out.
+        self.assertEqual(conds[SHARE].detail, "2 of %d prose units carry no fact, at most 10%% may (unit %d line %d, "
+                                              "unit %d line %d)" % (n - 1, a, line, b, line))
         self.assertFalse(conds[RUN].ok)
-        self.assertEqual(conds[RUN].detail, "2 units in a row carry no fact, at most 1 may (unit %d line %d, "
+        self.assertEqual(conds[RUN].detail, "2 prose units in a row carry no fact, at most 1 may (unit %d line %d, "
                                             "unit %d line %d)" % (a, line, b, line))
         PC.ingest("facts", self.structure(k.artifact("facts"), "Grit", "Use"), str(k.draft))
         conds, info = self.gate()
         self.assertTrue(conds[SHARE].ok, conds[SHARE].detail)
         # With labels left out, both lines count prose units and the map line says how many there are.
-        self.assertEqual(conds[SHARE].detail, "0 of %d prose units carry no fact, at most 10%% may" % (n - 2))
+        # Two header cells and the title are no prose.
+        self.assertEqual(conds[SHARE].detail, "0 of %d prose units carry no fact, at most 10%% may" % (n - 3))
         self.assertEqual(conds["fact map covers every unit"].detail, "%d units in the map, %d of them prose" % (
-            n, n - 2))
+            n, n - 3))
         self.assertTrue(conds[RUN].ok, conds[RUN].detail)
         self.assertEqual(conds[RUN].detail, "0 prose units in a row carry no fact, at most 1 may")
         self.assertFalse([x for x in info if "structure" in x])
 
     def test_structure_leaves_the_total_it_divides_by(self):
-        # Three connectives are 3 of 12 units (25%) with the label cells counted and 3 of 8 (38%) without them.
+        # Three connectives are 3 of 11 prose units (27%) with the label cells counted and 3 of 7 (43%) without
+        # them; the title is never counted.
         # Only the smaller total takes the share past the 25% maximum.
         k = self.k
         k.store.dial_set("facts.connective_max_share", 0.25)
@@ -135,9 +138,9 @@ class StructureClass(_Base):
                 {"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(k.draft))
         conds, _ = self.gate()
-        counted = len(units) - 4
+        counted = len(units) - 5
         self.assertIn("3 of %d prose units carry no fact, at most 25%% may" % counted, conds[SHARE].detail)
-        self.assertEqual(counted, 8)
+        self.assertEqual(counted, 7)
         self.assertFalse(conds[SHARE].ok)
 
     def test_structure_runs_do_not_join_connectives(self):
@@ -162,9 +165,9 @@ class StructureClass(_Base):
         next(e for e in art["map"] if e["unit"] == u.n).update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(k.draft))
         conds, _ = self.gate()
-        self.assertEqual(conds[SHARE].detail, "1 of %d units carries no fact, at most 10%% may (unit %d line %d)"
-                         % (len(k.d().map_units()), u.n, u.line))
-        self.assertEqual(conds[RUN].detail, "1 unit in a row carries no fact, at most 1 may (unit %d line %d)"
+        self.assertEqual(conds[SHARE].detail, "1 of %d prose units carries no fact, at most 10%% may (unit %d line %d)"
+                         % (len(k.d().map_units()) - 1, u.n, u.line))
+        self.assertEqual(conds[RUN].detail, "1 prose unit in a row carries no fact, at most 1 may (unit %d line %d)"
                          % (u.n, u.line))
         self.assertTrue(conds[SHARE].ok)
         self.assertTrue(conds[RUN].ok)

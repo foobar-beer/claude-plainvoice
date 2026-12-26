@@ -193,7 +193,7 @@ class Overall(_Base):
         line = ("overall voice answer yes, confidence medium, 3 of 3 paragraphs yes, because the steps carry "
                 "their reasons the way the "
                 "sink-stone notes do.")
-        self.assertEqual(self.pv("findings", "--draft", k.draft).stdout.splitlines()[0], line)
+        self.assertEqual(K.unwrap(self.pv("findings", "--draft", k.draft).stdout)[0], line)
         self.assertIn(line, self.pv("audit", "status", "--draft", k.draft).stdout.splitlines())
 
     def test_voice_artifact_missing(self):

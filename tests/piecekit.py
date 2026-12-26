@@ -271,6 +271,20 @@ if TEMPLATE:
     _quiet_argparse()
 
 
+def unwrap(text):
+    """The lines of pv findings output with each wrapped line joined back: a line indented six or more spaces
+    deeper than the line before it continues that line."""
+    out, depth = [], []
+    for line in text.splitlines():
+        ind = len(line) - len(line.lstrip(" "))
+        if out and ind >= depth[-1] + len(PC.WRAP_INDENT) and line.strip():
+            out[-1] += " " + line.strip()
+        else:
+            out.append(line)
+            depth.append(ind)
+    return out
+
+
 class Kit:
     """A temporary project with a voice, a draft and a piece directory ready for a brief."""
 
@@ -430,7 +444,13 @@ class Kit:
     def facts(self):
         a = self.envelope("facts")
         a["map"] = []
-        for u in self.d().map_units():
+        d = self.d()
+        title = d.title_unit()
+        for u in d.map_units():
+            if title is not None and u.n == title.n:
+                # The draft's title, its first H1, names the piece and carries no fact.
+                a["map"].append({"unit": u.n, "text_sha": PC.text_sha(u.text), "facts": [], "class": "title"})
+                continue
             fid = next((f for w, f in self.FACT_WORDS if w in u.text), "F1")
             a["map"].append({"unit": u.n, "text_sha": PC.text_sha(u.text), "facts": [fid], "class": "supported"})
         return a
@@ -443,6 +463,10 @@ class Kit:
                               "why": "The image shows the angle."}]
         a["assets"] = [{"id": "A1", "referenced_at": self.line_of("<!-- A1 -->"), "file_exists": True},
                        {"id": "A2", "referenced_at": self.line_of("<!-- A2 -->"), "file_exists": True}]
+        title = self.d().title_unit()
+        if title is not None:
+            a["title"] = {"line": title.line, "held_to_brief": True,
+                          "why": "It names the working title's subject in the same words."}
         return a
 
     def coldread(self):
