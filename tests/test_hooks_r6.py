@@ -740,6 +740,43 @@ class TestTheProjectItself(CheckCase):
                 self.assertIsNone(self.check(cmd))
 
 
+class TestPluginOwnWork(CheckCase):
+    """The skills run the plugin's own scripts on .plainvoice/work paths and copy a draft into a work directory."""
+
+    def setUp(self):
+        super().setUp()
+        r = helpers.run_pv("work", "new", "--piece", "field-notes", env=self.env(), cwd=str(self.proj))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.work = next(p for p in (self.proj / ".plainvoice" / "work").iterdir() if p.is_dir())
+        self.plugin = self.tmp / "plugin"
+        (self.plugin / "skills" / "rewrite").mkdir(parents=True)
+        (self.plugin / "skills" / "rewrite" / "scope_check.py").write_text("print('ok')\n", encoding="utf-8")
+        old = os.environ.get("CLAUDE_PLUGIN_ROOT")
+        os.environ["CLAUDE_PLUGIN_ROOT"] = str(self.plugin)
+        self.addCleanup(lambda: os.environ.pop("CLAUDE_PLUGIN_ROOT") if old is None else
+                        os.environ.__setitem__("CLAUDE_PLUGIN_ROOT", old))
+
+    def test_allowed(self):
+        w = self.work
+        for cmd in ("python3 ${CLAUDE_PLUGIN_ROOT}/skills/rewrite/scope_check.py %s/a.md docs/draft.md %s/c.json" % (w, w),
+                    "python3 %s/skills/rewrite/scope_check.py %s/a.md" % (self.plugin, w),
+                    "cp docs/draft.md %s/draft-before-0.md" % w, "cp docs/draft.md %s/" % w):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.check(cmd))
+
+    def test_still_refused(self):
+        w = self.work
+        own = self.proj / ".plainvoice" / "work" / "by-hand"
+        own.mkdir()
+        (self.tmp / "other" / "skills" / "a").mkdir(parents=True)
+        (self.tmp / "other" / "skills" / "a" / "b.py").write_text("print(1)\n", encoding="utf-8")
+        for cmd in ("cp docs/draft.md %s/x.md" % REC, "cp docs/draft.md %s/x.md" % own,
+                    "python3 fix.py %s/a.md" % w, "python3 %s/other/skills/a/b.py %s/a.md" % (self.tmp, w),
+                    "CLAUDE_PLUGIN_ROOT=/tmp; python3 ${CLAUDE_PLUGIN_ROOT}/skills/rewrite/scope_check.py %s/a.md" % w):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(self.check(cmd))
+
+
 class TestPvPathOptions(CheckCase):
     """Finding 7: pv's own parser decides which --voice, --out, --key and --draft pv takes."""
 

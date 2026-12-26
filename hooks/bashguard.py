@@ -1317,11 +1317,36 @@ def _wrapper_bases(words, via, st):
     return bases
 
 
-def _check_target(text, word, st, bases, what, label):
+def _in_pv_work_dir(path, real):
+    """True when a path, as written and as it resolves, lies in a work directory pv work new made.
+
+    pv's own test decides (plainvoice.work.work_dir_of): the name, the marker
+    file pv writes and no symlink on the way. A directory given as the target
+    counts for the file cp puts in it.
+    """
+    parts = _parts(real)
+    if ".plainvoice" not in parts:
+        return False
+    root = os.sep.join(parts[:parts.index(".plainvoice")]) or os.sep
+    try:
+        from plainvoice.work import work_dir_of
+    except Exception:  # noqa: BLE001 (no library to ask, so the path stays refused)
+        return False
+    probes = [(path, real)]
+    if os.path.isdir(real):
+        probes = [(os.path.join(path, "x"), os.path.join(real, "x"))]
+    try:
+        return all(work_dir_of(p, root) is not None and work_dir_of(r, root) is not None for p, r in probes)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _check_target(text, word, st, bases, what, label, work_ok=False):
     """Raises when a path a command writes to may lie in the tree or cannot be seen.
 
     text is the path as written. It is the whole word or, for an option
-    with its value attached, the end of it.
+    with its value attached, the end of it. work_ok lets the path lie in a
+    work directory pv work new made (cp of a draft into it, as the skills do).
     """
     texts = [text]
     if word.dynamic:
@@ -1340,6 +1365,8 @@ def _check_target(text, word, st, bases, what, label):
                     raise refuse(what, Mention(t, "a path the guard cannot resolve", None), write=True)
                 raise _unsafe("%s writes to `%s`, a relative path after a cd the guard cannot follow" % (label, t))
             if under_plainvoice(real):
+                if work_ok and _in_pv_work_dir(os.path.join(b, os.path.expanduser(t)), real):
+                    continue
                 raise refuse(what, Mention(t, protected_where(real) or "inside the .plainvoice tree", real),
                              write=True)
             if any(c in t for c in "*?[{"):
@@ -1456,7 +1483,38 @@ def _check_xargs(name, words, i, simple, st, pv):
 PY_SPEC = "bBdEhiIOPqsSuvVx"
 
 
+# The plugin this guard ships in. Its skills run scripts of their own on .plainvoice/work paths.
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def _plugin_script(w, st):
+    """True when the word names a script of the plugin's own skills: <plugin root>/skills/<skill>/<name>.py."""
+    t = w.text
+    roots = [r for r in (os.environ.get("CLAUDE_PLUGIN_ROOT"), PLUGIN_ROOT) if r]
+    if w.subs:
+        return False
+    texts = [t]
+    if w.dynamic:
+        if "CLAUDE_PLUGIN_ROOT" in st.values:
+            return False  # the script sets it itself
+        texts = [t.replace("${CLAUDE_PLUGIN_ROOT}", r).replace("$CLAUDE_PLUGIN_ROOT", r) for r in roots]
+        if any("$" in x or "`" in x for x in texts):
+            return False
+    for x in texts:
+        for b in st.bases:
+            real = resolve(x, b) if b or x.startswith("/") else None
+            if real is None or not real.endswith(".py") or not os.path.isfile(real):
+                continue
+            for r in roots:
+                rel = os.path.relpath(real, os.path.realpath(r)).split(os.sep)
+                if len(rel) == 3 and rel[0] == "skills" and ".." not in rel:
+                    return True
+    return False
+
+
 def _check_python(name, simple, words, i, st):
+    if i + 1 < len(words) and _plugin_script(words[i + 1], st):
+        return  # the plugin's own code, trusted as pv is
     k, body, module, script = i + 1, None, None, None
     while k < len(words):
         w = words[k]
@@ -1849,7 +1907,7 @@ def _check_copy(name, simple, words, i, st, bases):
             "mkdir": "`mkdir` creates a directory in the plainvoice tree",
             "tee": "`tee` writes to a plainvoice piece"}[name]
     for text, word in targets:
-        _check_target(text, word, st, bases, what, "`%s`" % name)
+        _check_target(text, word, st, bases, what, "`%s`" % name, work_ok=name == "cp")
 
 
 GIT_TEXT_OPTS = {"-m", "--message", "--trailer"}
