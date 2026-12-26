@@ -113,6 +113,8 @@ python3 TOOLS/questions.py add LOOP/questions.json LOOP/findings-N.json LOOP/seg
 
 The ledger keeps every question across rounds. It holds one question per finding and never folds two findings into one question.
 
+A finding whose message begins `Angle.` says the brief holds nothing that backs its angle. The writer may not change the angle, so it goes to the author as a `decision`: `Your angle says "<the part the finding names>". Which of your words or facts back it, or how should the angle read?`
+
 A `pv check` finding whose words lie inside a stance quote the draft reproduces arrives as a candidate whose message ends `(the author's words, stance O1)`. The voice reader answers it and it is nobody's to repair. A locked floor finding (a long dash or an attribution line) or a `U-` read code inside a quote stays a finding. The writer may not change the author's words, so it goes to the author as a `decision`: `Your words in O1 hold <what the finding names>. Keep them as they are?`
 
 **Hand the writer its share.** Write it to `LOOP/writer-findings-N.json`, keeping only the rows whose ids are not questions in the ledger and not in a conflicting pair:

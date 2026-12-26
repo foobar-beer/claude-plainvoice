@@ -31,6 +31,8 @@ A fact of weight `may` can be left out of the draft for length, so raise no find
 
 A code asset is left out of the map, but its text is part of what the reader reads. Its text is the brief's own content, which the author approves with the brief. The pack shows each one under "Code assets" with its source. Read each one against the fact sheet and its source. When a line of it claims something the sheet does not support, or its source does not hold it, raise a `FACT-UNSUPPORTED` block finding on that line quoting the words, with the asset id in `evidence`.
 
+The brief's angle is in the pack under "Angle". The draft carries it whole and the writer may not cut or weaken it, so it is mapped like any sentence by the fact or stance item it rests on. An angle in the author's own words is usually a stance item too, whose quote holds it. Cite that id. When no fact or stance item of the sheet holds what the angle claims, the unit is `unsupported`. The fault then lies in the brief, since the draft cannot drop it. Its `FACT-UNSUPPORTED` message begins `Angle.`, quotes the angle and names the part of it no item holds. Its `fix` is null, since a fix that replaced the angle would ask the writer to break the brief. The author answers it in the brief.
+
 A fact with `"verified": false` still counts as support in the map. When a unit uses one, raise it in the message of that unit's finding or of a `FACT-UNSUPPORTED` finding on it, since the gate blocks on it.
 
 ## Overstatement
