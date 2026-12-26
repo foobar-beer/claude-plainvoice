@@ -83,6 +83,9 @@ KIND_DRAFTS = {
     "table body cell": "\n| Stone | Note |\n| --- | --- |\n| 1000 | Certified by the Guild of Cutlers in 1912 |\n",
     "table label cell": "\n| Guild of Cutlers approved | Use |\n| --- | --- |\n| 1000 | Restore |\n",
     "caption": "\n![The Guild of Cutlers certified this very stone in 1912](../img/angle.png)\n",
+    "table caption": "\n| Stone | Use |\n| --- | --- |\n| 1000 | Restore |\n\n"
+                     "*The Guild of Cutlers certified these stones in 1912.*\n",
+    "caption lead": "\nTable 1: The Guild of Cutlers certified these stones in 1912.\n",
     "heading": "\n## The Guild of Cutlers certified this stone\n",
     "blockquote": "\n> The Guild of Cutlers certified this very stone in 1912 after a long trial.\n",
     "footnote body": "\nThe stone came with a paper from the shop that sold it to me.[^1]\n\n"
