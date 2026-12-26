@@ -464,6 +464,25 @@ class TestFloorNeverSilent(FloorCase):
                 reason = obj["hookSpecificOutput"]["permissionDecisionReason"]
                 self.assertIn("F-DASH, a long dash on line 3", reason)
 
+    def test_the_screen_runs_once(self):
+        # A copy whose check hangs and whose screen notes each call: one call, made before the fork, serves the
+        # check and the fallback alike.
+        hooks = self.hung_hooks()
+        calls = self.tmp / "screen-calls.txt"
+        p = hooks / "floorscan.py"
+        old = 'def possible(text, regions, codes, dials):\n    """'
+        text = p.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        p.write_text(text.replace(old, 'def possible(text, regions, codes, dials):\n    open(%r, "a").write("x")\n    """'
+                                  % str(calls), 1), encoding="utf-8")
+        env = self.env()
+        env["PLAINVOICE_HOOK_DEADLINE"] = "2"
+        payload = self.payload("PreToolUse", "Write", {"file_path": str(self.proj / "a.md"), "content": "A %s b.\n" % EM})
+        r = subprocess.run([sys.executable, "-E", "-S", str(hooks / "floor_guard.py")], input=json.dumps(payload).encode(),
+                           capture_output=True, env=env, cwd=str(self.proj), timeout=60)
+        self.assertIn("F-DASH, a long dash on line 1", json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(calls.read_text(), "x")
+
     def test_an_exempt_file_when_the_check_does_not_finish(self):
         dials_path = self.voice_dir / "dials.json"
         dials = json.loads(dials_path.read_text(encoding="utf-8"))
