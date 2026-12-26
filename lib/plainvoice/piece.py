@@ -2115,8 +2115,7 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None, d
         for a in assets:
             out.append("- %s %s, %s" % (_p(a.get("id")), _p(a.get("kind")), _p(a.get("status"))))
             if draft is not None and draft.exists and isinstance(a.get("id"), str):
-                at = asset_reference(draft, a)
-                out.append("  - %s" % ("in the draft at line %d" % at if at else "not in the draft yet"))
+                out.append("  - %s" % asset_place(piece, draft, a))
             for k in ("purpose", "shows", "near", "capture", "path"):
                 if _multi(a.get(k)) and "assets." + k in MULTILINE_FIELDS:
                     out += ["  - %s:" % k, ""] + _fenced(a[k]) + [""]
@@ -3193,6 +3192,21 @@ def _image_target(piece, draft, n, target):
     if not ok:
         return False, "the image on line %d points at %s, which %s" % (n, target, why)
     return True, None
+
+
+def asset_place(piece, draft, asset):
+    """Where the draft holds an asset, as the gate finds it: "in the draft at line N", the line of its block or
+    image under the marker; "marked at line M, but <why>" when the gate refuses what follows the marker; or "not
+    in the draft yet"."""
+    ref = asset_reference(draft, asset)
+    if ref is None:
+        return "not in the draft yet"
+    ok, how = asset_status(piece, draft, asset) if piece is not None else (True, None)
+    if not ok:
+        return "marked at line %d, but %s" % (ref, how)
+    n = next((k for k in range(ref + 1, draft.n_lines + 1) if draft.lines[k - 1].strip()
+              and not draft.lines[k - 1].strip().startswith("<!--")), None)
+    return "in the draft at line %d" % n if n else "marked at line %d, but nothing follows it" % ref
 
 
 def asset_status(piece, draft, asset):

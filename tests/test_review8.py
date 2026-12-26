@@ -516,8 +516,19 @@ class Render(_Base):
     def test_render_shows_each_asset_in_the_draft(self):
         r = self.pv("brief", "render", "--piece", "whetstone")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("- A1 table, ready\n  - in the draft at line %d\n" % self.k.line_of("<!-- A1 -->"), r.stdout)
-        self.assertIn("- A2 screenshot, ready\n  - in the draft at line %d\n" % self.k.line_of("<!-- A2 -->"),
+        # The line the gate names: the asset's block or image under its marker.
+        self.assertIn("- A1 table, ready\n  - in the draft at line %d\n" % self.k.line_of("| Grit | Use |"),
+                      r.stdout)
+        self.assertIn("- A2 screenshot, ready\n  - in the draft at line %d\n" % (self.k.line_of("<!-- A2 -->") + 1),
+                      r.stdout)
+        conds = self.conds()
+        self.assertIn("A1 in the draft at line %d" % self.k.line_of("| Grit | Use |"),
+                      conds["every asset file exists"].detail)
+        # A marker the gate refuses says so.
+        at = self.k.line_of("<!-- A1 -->")
+        self.k.draft.write_text(self.k.draft.read_text().replace("<!-- A1 -->\n", "<!-- A1 -->\nA plain line.\n\n"))
+        r = self.pv("brief", "render", "--piece", "whetstone")
+        self.assertIn("- A1 table, ready\n  - marked at line %d, but line %d after the reference is not " % (at, at + 1),
                       r.stdout)
         other = self.k.root / "drafts" / "other.md"
         other.write_text("# Sharpening\n\nNo assets here.\n", encoding="utf-8")
