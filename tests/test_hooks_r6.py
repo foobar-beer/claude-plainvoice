@@ -223,6 +223,27 @@ class TestRecordReport(WatchCase):
         self.assertIn("Some of them are not changes pv makes", ctx)
         self.assertIn("changed since the last session", obj["systemMessage"])
 
+    def test_an_append_between_sessions_is_not_claimed_for_pv(self):
+        # An appended line is the kind of change pv makes, but nothing says pv made it.
+        self.pre("ls")
+        self.post("ls")
+        self.append()
+        obj = obj_of(self.run_hook("session_context", self.payload("SessionStart", source="startup")))
+        ctx = obj["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("log.jsonl grew by appended lines", ctx)
+        self.assertIn("pv makes changes of this kind itself, so they may be the author's own pv runs", ctx)
+        self.assertIn("The hooks cannot tell who made them", ctx)
+        # The same between two Bash calls: reported at the next call, with the same care about who made it.
+        self.pre("ls", call="toolu_B")
+        self.post("ls", call="toolu_B")
+        self.append()
+        self.pre("ls", call="toolu_C")
+        ctx = self.post("ls", call="toolu_C")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("changed between two Bash calls", ctx)
+        self.assertIn("pv makes changes of this kind itself, as when the author runs pv in a terminal", ctx)
+        self.assertIn("The hooks cannot tell who made them", ctx)
+
+
 
 # B. Decisions only the author makes ---------------------------------------------------------
 

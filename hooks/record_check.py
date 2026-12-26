@@ -58,8 +58,8 @@ def explain(report):
         lines.append("plainvoice: the record of a plainvoice piece changed between two Bash calls, so something "
                      "outside them changed it (pv in a terminal, another session, a background process, git): "
                      "%s.%s" % (recordwatch.describe(report.between),
-                                " These are changes pv itself makes, such as the author running pv in a terminal."
-                                if pv_like else ""))
+                                " pv makes changes of this kind itself, as when the author runs pv in a terminal. "
+                                "The hooks cannot tell who made them." if pv_like else ""))
         short.append("changed outside the session's calls: %s" % recordwatch.describe(report.between, 3))
     if not lines:
         return None

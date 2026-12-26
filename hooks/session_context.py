@@ -165,7 +165,8 @@ def record_text(found):
         lines.append("plainvoice: the .plainvoice tree of %s changed since the hooks last looked, while no Bash call "
                      "of a session was running (pv in a terminal, another session, a background process, git): %s.%s"
                      % (root, recordwatch.describe(changes),
-                        " These are changes pv itself makes." if pv_like else
+                        " pv makes changes of this kind itself, so they may be the author's own pv runs. The "
+                        "hooks cannot tell who made them. Mention them to the author." if pv_like else
                         " Some of them are not changes pv makes. The gate fails on a record pv did not write, so "
                         "tell the author before anything else."))
         short.append(recordwatch.describe(changes, 3))
