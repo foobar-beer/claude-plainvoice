@@ -213,7 +213,8 @@ def authors_own_words(brief):
            "reproduces one, it is evidence of the voice and never a finding against it.", ""]
     quotes = PC.stance_quotes(brief)
     for sid, quote in quotes:
-        out += ["%s:" % _p(sid), "", fence(quote), ""]
+        # Verbatim, line by line, with any control character shown as pv shows it everywhere else.
+        out += ["%s:" % _p(sid), ""] + PC._fenced(quote, indent="") + [""]
     if not quotes:
         out += ["The brief quotes no stance.", ""]
     return out[:-1]
