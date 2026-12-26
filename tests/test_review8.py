@@ -86,6 +86,19 @@ class SetAside(_Base):
         self.assertIsNone(moved)
         self.assertTrue(self.k.piece.brief_file.is_file())
 
+    def test_a_symlinked_subdirectory_stays_even_when_it_points_inside_the_work_directory(self):
+        # No component under the work root may be a symlink, wherever it points: pv names the path it moves.
+        r = self.pv("work", "new", "--piece", "whetstone")
+        work = Path(r.stdout.strip())
+        (work / "real").mkdir()
+        (work / "real" / "cold.json").write_text("{}", encoding="utf-8")
+        os.symlink(work / "real", work / "alias")
+        moved, why = PC.set_aside(work / "alias" / "cold.json", self.k.root)
+        self.assertIsNone(moved)
+        self.assertTrue((work / "real" / "cold.json").is_file())
+        self.assertIsNone(W.work_dir_of(work / "alias" / "cold.json", self.k.root))
+        self.assertEqual(W.work_dir_of(work / "real" / "cold.json", self.k.root), work)
+
 
 # 71. --out never overwrites and never writes into a record ----------------------------------------------
 
@@ -559,6 +572,16 @@ class AuthorsWords(_Base):
             self.assertEqual(f["note"], "the author's words, stance O2")
             self.assertTrue(f["message"].endswith("(the author's words, stance O2)"))
 
+    def test_a_hit_that_reaches_past_the_quote_stays_a_finding(self):
+        # The quote starts inside "Here's the thing", so that hit is partly the writer's words and stays as it was.
+        self.rebrief(lambda b: b.update(stance=[{"id": "O2", "claim": "Angles matter more than stones.",
+                                                "quote": "the thing about angles that nobody tells you at the store."}]))
+        d = self.put(K.DRAFT.replace("Ten minutes is plenty.", "Ten minutes is plenty. " + self.Q))
+        res = PC.piece_check(d, self.k.store, self.k.piece.brief())
+        hits = [f for f in res.findings if f["code"] == "L-MACHINE" and "thing" in f.get("excerpt", "")]
+        self.assertTrue(hits, res.findings)
+        self.assertTrue(all(f["severity"] != "candidate" and "note" not in f for f in hits), hits)
+
     def test_the_same_phrase_outside_the_quote_is_a_finding(self):
         d = self.put(K.DRAFT.replace("Ten minutes is plenty.", "Ten minutes is plenty. Here's the thing, it works."))
         res = PC.piece_check(d, self.k.store, self.k.piece.brief())
@@ -703,6 +726,17 @@ class CorpusReuse(_Base):
         self.assertIn("- para %d, line 12 to 13: does not follow the corpus. 13 of its 28 words are in shared "
                       "runs\n  - stroke-note.md, a run of 13 words: \"I soak the stone in water for ten minutes "
                       "before the first stroke\"" % para, text)
+        # A listed paragraph the pack does not mark may not carry reused_from.
+        a = self.k.artifact("voice")
+        p = next(x for x in a["paragraphs"] if x["para"] == para)
+        p.update(would_author_write_it="cannot tell", why="Reused from corpus, my stroke note.",
+                 reused_from="stroke-note.md")
+        a["overall"].update(answer="cannot tell", corpus_gap="Nothing about grit numbers.")
+        with self.assertRaises(PC.Rejected) as cm:
+            PC.ingest("voice", a, str(self.k.draft))
+        self.assertIn("is said to be reused from the corpus, but the pack does not mark paragraph %d as following "
+                      "the corpus (13 of its 28 words are in shared runs); answer it as a paragraph of the draft"
+                      % para, cm.exception.render())
         # Half the words or more: the paragraph follows the corpus.
         self.add("glaze-note.md", "I soak the stone in water for ten minutes before the first stroke, because a "
                                   "dry stone glazes over.")
