@@ -25,7 +25,7 @@ from .safetext import printable, shown_path
 from .segment import segment
 from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
 
-EXTENSIONS = ("piece", "pack", "external")
+EXTENSIONS = ("piece", "pack", "external", "work")
 REGISTRARS = []
 
 
@@ -723,6 +723,8 @@ def build_parser():
     for reg in REGISTRARS:
         reg(sub)
     _load_extensions(sub)
+    from . import work
+    work.add_out_options(p)
     return p
 
 
@@ -735,6 +737,9 @@ def main(argv=None):
     # Every read pv runs from here on has a time bound (check.check_text_bounded).
     was_bounded, C.DEFAULT_BOUNDED = C.DEFAULT_BOUNDED, True
     try:
+        if getattr(args, "_pv_out", False) and getattr(args, "out", None):
+            from . import work
+            return work.run_with_out(args.func, args)
         return args.func(args) or 0
     except PvError as e:
         # One line of stderr, or one per error when a brief does not pass validation, which exits 1.

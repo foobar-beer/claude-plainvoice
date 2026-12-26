@@ -25,8 +25,8 @@ _BLANK = ([0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0xFFF9, 0xFFFA, 0xFFFB, 0x034
            0xFFA0] + list(range(0xFE00, 0xFE10)) + list(range(0xE0100, 0xE01F0)))
 
 # Lone surrogates. JSON can spell one as an escape such as \\ud800, but it is half of a pair and no character,
-# so it cannot be printed or written as UTF-8. pv treats it like a control character: refused where an author or
-# a reader supplies text, a space where a stored value reaches a terminal.
+# so it cannot be printed or written as UTF-8. pv treats it like a control character. It is refused where an
+# author or a reader supplies text and becomes a space where a stored value reaches a terminal.
 _SURROGATES = list(range(0xD800, 0xE000))
 
 UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE + _BLANK + _SURROGATES)

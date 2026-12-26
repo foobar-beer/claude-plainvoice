@@ -63,6 +63,14 @@ class Ids(_Base):
         stored = json.loads((k.piece.audit_dir(k.d().sha) / "voice.json").read_text())
         self.assertEqual(stored["findings"][0]["evidence"], printed)
 
+    def test_a_long_finding_id_prints_whole(self):
+        k = self.k
+        a = k.artifact("voice")
+        a["findings"][0]["id"] = "v" + "0" * 30 + "1"
+        PC.ingest("voice", a, str(k.draft))
+        out = K.unwrap(self.pv("findings", "--draft", k.draft).stdout)
+        self.assertTrue(any(l.startswith("voice:v%s1 warn open" % ("0" * 30)) for l in out), out)
+
     def test_findings_and_the_gate_print_a_long_id_whole(self):
         k = self.k
         ids = self.add_long_rules()

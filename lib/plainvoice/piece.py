@@ -2568,6 +2568,18 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             P("%s would_author_write_it %r must be yes, no or cannot tell" % (w, verdict))
         if not _nonempty(p.get("why")):
             P(w + " why must say what the compared passages do that the paragraph does or does not do")
+        if "reused_from" in p:
+            rf = p.get("reused_from")
+            files = {e.get("file") for e in ctx.store.index() if isinstance(e, dict)} if ctx.store is not None \
+                else set()
+            if not _nonempty(rf):
+                P(w + " reused_from must name the corpus file the paragraph is reused from, or be left out")
+            elif rf not in files:
+                P("%s reused_from %s is not a file of the corpus index (pv corpus list shows them)"
+                  % (w, printable(rf)))
+            if verdict != "cannot tell":
+                P("%s names reused_from, so it is answered cannot tell, since the author's own words cannot be judged "
+                  "against themselves" % w)
         elif verdict == "cannot tell" and quote_words(p["why"]) < MIN_QUOTE_WORDS:
             P("%s is cannot tell, so why must say in at least %d different words what the corpus lacks to tell"
               % (w, MIN_QUOTE_WORDS))
@@ -2607,6 +2619,37 @@ def _weak_no(f):
             and (f.get("analogy") is True or (ev and all(str(e).startswith("corpus:") for e in ev))))
 
 
+# A paragraph the reader recognized as the author's own corpus, reused, has a why that starts with these words or
+# names the corpus file in reused_from. The reader cannot judge the author's words against themselves, so it is
+# cannot tell. The gate and pv findings count it on its own.
+REUSED_PREFIX = "reused from corpus"
+
+
+def is_reused(p):
+    """True for a paragraph entry answered cannot tell because the paragraph is reused from the corpus."""
+    if not isinstance(p, dict) or p.get("would_author_write_it") != "cannot tell":
+        return False
+    why = p.get("why")
+    return _nonempty(p.get("reused_from")) or (isinstance(why, str) and why.strip().lower().startswith(REUSED_PREFIX))
+
+
+def reused_paragraphs(art):
+    """The para numbers of the well-formed entries answered cannot tell because they are reused from the corpus."""
+    paras = (art or {}).get("paragraphs") if isinstance(art, dict) else None
+    ans = paragraph_answers(art)
+    return sorted({p["para"] for p in paras if isinstance(paras, list) and is_reused(p)
+                   and isinstance(p.get("para"), int) and ans.get(p["para"], ("",))[0] == "cannot tell"}) \
+        if isinstance(paras, list) else []
+
+
+def paragraph_counts(art):
+    """{yes, no, cannot_tell, reused_from_corpus}: the paragraph answers counted, reused ones among cannot tell."""
+    ans = paragraph_answers(art)
+    out = {k.replace(" ", "_"): sum(1 for a, _ in ans.values() if a == k) for k in VOICE_ANSWERS}
+    out["reused_from_corpus"] = len(reused_paragraphs(art))
+    return out
+
+
 def paragraph_answers(art):
     """{para: (answer, why)} for the well-formed paragraph entries of a voice or external artifact."""
     out = {}
@@ -2635,6 +2678,9 @@ def paragraph_tally(art):
         ps = [p for p, (a, _) in ans.items() if a == kind]
         if ps:
             out.append("%d %s (%s)" % (len(ps), kind, _para_names(ps)))
+    reused = reused_paragraphs(art)
+    if reused:
+        out.append("%d of them reused from the corpus (%s)" % (len(reused), _para_names(reused)))
     return ", ".join(out)
 
 
@@ -2720,7 +2766,7 @@ def _validate_facts(art, ctx, P):
             P("%s class %r must be one of %s" % (w, cls, ", ".join(FACT_CLASSES)))
         is_title = title is not None and un == title.n
         if is_title and cls != "title":
-            P('%s is the draft\'s title, its first H1, so its class is title: it names the piece and the '
+            P('%s is the draft\'s title, its first H1, so its class is title. It names the piece and the '
               'requirements reader holds it to the working title' % w)
         elif cls == "title" and not is_title:
             P("%s is classed title, but only the draft's title, its first H1 on line %d, takes that class"
@@ -4153,7 +4199,7 @@ def evaluate(piece, store=None):
         # Cells that label a table state no fact. They are left out of the connective counts and the total.
         structure = [u for u in units if (by_unit.get(u.n) or {}).get("class") in ("structure", "title")]
         counted = [u for u in units if u not in structure]
-        # Both lines name the same denominator: when labels are left out, the map line says how many are prose.
+        # Both lines name the same denominator. When labels are left out, the map line says how many are prose.
         what = "prose unit" if structure else "unit"
         add("fact map covers every unit", not uncovered,
             "unit %s not mapped" % _ids(uncovered, 8) if uncovered else
@@ -4707,6 +4753,9 @@ def artifact_rules(inst, ctx):
                  "tell`), your `confidence` (`high`, `medium` or `low`), one to three `reasons` and `corpus_gap`, "
                  "which says what the corpus lacks to tell and is empty when it was enough. The gate fails on `no` "
                  "and on `cannot tell`." % "required")
+        r.append("A paragraph that is the author's own corpus, reused, is answered `cannot tell` with a `why` that "
+                 "starts \"Reused from corpus\". It may name the corpus file in `reused_from`, a file of the corpus "
+                 "index. The gate counts it on its own; for an overall `yes` it counts as `cannot tell`.")
         r.append("`overall.answer` agrees with the paragraphs. It cannot be `yes` while any paragraph is `no`, "
                  "while more than a third of the paragraphs are `cannot tell` or with confidence `low`; each of "
                  "those is a `cannot tell` or a `no`.")
@@ -5115,6 +5164,40 @@ def overall_line(art, reader="voice"):
     return semicolon(line, "corpus gap %s" % gap) if gap else line
 
 
+def reader_overall(arts):
+    """What each reader thinks of the whole draft, for pv findings --json: voice and external with their answer,
+    confidence, whole reasons, corpus gap and paragraph counts; the cold reader with would_i_act and why."""
+    out = {}
+    for reader in ("voice", "external"):
+        a = arts.get(reader)
+        ov = a.get("overall") if isinstance(a, dict) else None
+        if isinstance(ov, dict):
+            rs = ov.get("reasons")
+            out[reader] = {"answer": ov.get("answer"), "confidence": ov.get("confidence"),
+                           "reasons": [x for x in rs if isinstance(x, str)] if isinstance(rs, list) else [],
+                           "corpus_gap": ov.get("corpus_gap") if isinstance(ov.get("corpus_gap"), str) else "",
+                           "paragraphs": paragraph_counts(a)}
+    cold = arts.get("coldread")
+    ans = cold.get("answers") if isinstance(cold, dict) else None
+    if isinstance(ans, dict):
+        cnr = ans.get("could_not_restate")
+        out["coldread"] = {"would_i_act": ans.get("would_i_act"),
+                           "why": ans.get("why") if isinstance(ans.get("why"), str) else "",
+                           "could_not_restate": len(cnr) if isinstance(cnr, list) else 0}
+    return out
+
+
+def cold_overall_line(art):
+    """One line for what the cold reader thinks of the whole draft, or None without answers."""
+    ans = art.get("answers") if isinstance(art, dict) else None
+    if not isinstance(ans, dict):
+        return None
+    cnr = ans.get("could_not_restate")
+    line = "overall coldread would act %s, because %s" % (
+        printable(ans.get("would_i_act")), after_because(printable(ans.get("why"))) or "no reason given")
+    return semicolon(line, "could not restate %s" % _plural(len(cnr) if isinstance(cnr, list) else 0, "sentence"))
+
+
 def semicolon(before, after):
     """before; after, with the single period that ends before giving way to the semicolon."""
     if before.endswith(".") and not before.endswith(".."):
@@ -5189,7 +5272,8 @@ def cmd_findings(args):
     untrusted = untrusted_artifacts(p, d, store, arts, ctx)
     if args.json:
         doc = {"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
-               "missing": missing, "findings": shown, "unreadable": odd, "untrusted": untrusted}
+               "missing": missing, "overall": reader_overall(arts), "findings": shown, "unreadable": odd,
+               "untrusted": untrusted}
         if since is not None:
             doc["since"] = {"draft_sha256": earlier[0], "counts": since}
         _out(safe_json(doc))
@@ -5213,6 +5297,11 @@ def cmd_findings(args):
                 for part in wrapped(line[2:], "  "):
                     _out(part)
             said = True
+    cold = cold_overall_line(arts.get("coldread"))
+    if cold:
+        for part in wrapped(cold):
+            _out(part)
+        said = True
     if said:
         _out("")
     for line in render_findings(shown):
