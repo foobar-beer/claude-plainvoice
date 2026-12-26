@@ -51,32 +51,15 @@ Then answer `would_author_write_it` for the paragraph.
 - `no` means the author would not write it. A `no` has at least one finding on the paragraph's lines, as the section on severity says.
 - `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` of at least three different words saying what the corpus lacks to tell. It carries no finding.
 
-A paragraph that follows a corpus passage sentence by sentence, whole or with words swapped in each sentence, says nothing about whether the writer can write like the author. A paragraph that keeps the author's concrete items, distinctive phrases and attitude in sentences of its own order is not reuse. That is the writer doing what the author asked, so judge it as written. Measure whenever a paragraph reminds you of a passage: put the paragraph and the passage between the triple quotes and run this.
+A paragraph that follows a corpus passage sentence by sentence, whole or with words swapped in each sentence, says nothing about whether the writer can write like the author. A paragraph that keeps the author's concrete items, distinctive phrases and attitude in sentences of its own order is not reuse. That is the writer doing what the author asked, so judge it as written. Measure it with the script that ships with the plugin, which holds every prose paragraph of the draft against every confirmed corpus passage. Words that sit inside a stance quote of the brief are the author's own material and are not counted.
 
 ```
-python3 - <<'EOF'
-import difflib, re
-para = """<the draft paragraph>"""
-passage = """<the corpus or stance passage>"""
-words = lambda t: re.findall(r"[a-z0-9']+", t.lower())
-sents = lambda t: [x for x in re.split(r"(?<=[.!?])\s+", t.strip()) if words(x)]
-run = lambda a, b, k: sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks() if m.size >= k)
-ps, cs = sents(para), [words(c) for c in sents(passage)]
-follow, last = 0, -1
-for x in ps:
-    a = words(x)
-    j, share = max(((j, run(a, c, 3) / len(a)) for j, c in enumerate(cs)), key=lambda t: t[1], default=(-1, 0))
-    if share >= 0.5 and j > last:
-        follow, last = follow + 1, j
-a, b = words(para), words(passage)
-long = run(a, b, 8)
-reused = (follow >= 2 and 2 * follow >= len(ps)) or 2 * long >= len(a)
-print("%d of %d sentences follow the passage in order, %d of %d words in shared runs of 8 or more: %s"
-      % (follow, len(ps), long, len(a), "reused" if reused else "not reused"))
-EOF
+python3 ${CLAUDE_PLUGIN_ROOT}/skills/write/measure.py reuse <draft>
 ```
 
-On `reused`, answer the paragraph `cannot tell`, begin the `why` with `Reused from corpus <file>` followed by the line the script printed and name the passage it follows in `compared_with`. On `not reused` judge the paragraph as written, shared phrases and all. It counts toward the share of `cannot tell` paragraphs, never as evidence that the draft sounds like the author. `overall` says how many paragraphs were reused.
+It prints one line per paragraph, such as `line 5: 3 of 3 sentences follow corpus:workshop-notes.md#When the hub started, 11 of 38 words in shared runs of 8 or more: reused`. You create no file of your own for it.
+
+On `reused`, answer the paragraph `cannot tell`, begin the `why` with `Reused from corpus <file>` followed by the line the script printed for that paragraph and name the passage it follows in `compared_with`. A reused paragraph counts toward the share of `cannot tell` paragraphs, never as evidence that the draft sounds like the author. `overall` says how many paragraphs were reused. On `not reused` judge the paragraph as written, shared phrases and all.
 
 The `why` says what the two passages do that the paragraph does or does not do. Raise a finding for every sentence in the paragraph the author would not write, looking first for what the pairs and flags show the author rejecting and then for shapes of the same family that no pattern matched. A family the author has rejected once in a pair is rejected in all its forms.
 

@@ -58,7 +58,7 @@ When it reports block findings, spawn a fresh writer in repair mode on them, onc
 Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/check-write.json.
 ```
 
-Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json` and `cp <draft> WORK/draft-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json`, with the same restore and single retry when it exits 1. Then run `pv check <draft>` again and carry its result forward whatever it shows.
+Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json` and `cp <draft> WORK/draft-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json` without `--stance`, since no facts artifact exists before the first audit, with the same restore and single retry when it exits 1. Run each command as a Bash call of its own, as the rewrite skill says. Then run `pv check <draft>` again and carry its result forward whatever it shows.
 
 ## 4. Audit
 
@@ -74,7 +74,7 @@ Report in this order. Add nothing else: no summary paragraph, no verdict of your
 
 1. On a trial, the trial line from step 1, alone on the first line. Then the full path of the draft and the five corpus sentences with their joiners as the writer returned them.
 2. The fact ids per section, the measurements the writer returned (commas before "and", the five habit rates beside the corpus rates, the reuse shares and the corpus ending it followed) and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
-3. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`, so the author can make them.
+3. The assets that still need capturing, read from the gate's line "every asset file exists". An asset the line names as in the draft, or whose file exists, needs nothing, whatever status `pv brief render --piece <slug>` shows for it. For each asset the line names as missing, give the capture instructions from `pv brief render`.
 4. When the repair loop ran, its items 3 and 4 as the rewrite report gives them: the questions for the author with the full path of `ASK/questions.md`, the length line, the findings that conflict and the voice reader's overall answer read whole from the stored voice artifact, corpus gap first when the rewrite report says so. When the loop did not run, the voice overall the same way.
 5. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any, in one fenced block with nothing else inside it. Below the block, for every line it cut short with ` ...`, the finding's id with its whole message and excerpt, as the audit Procedure's P7 says.
 6. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
