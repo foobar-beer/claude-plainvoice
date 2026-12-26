@@ -37,7 +37,7 @@ The check output lists findings with severity `candidate`, each with an id such 
 
 ## Paragraphs
 
-Every prose paragraph the pack lists gets an entry in `paragraphs`. Headings, captions and tables get no voice question and no entry.
+Every prose paragraph the pack lists gets an entry in `paragraphs`. A prose paragraph holds sentences, list items or the sentence that introduces a code block. The pack says what the paragraph question leaves out and why: headings, captions, tables, quoted blocks, code blocks and front matter get no voice question and no entry. A heading, caption or table cell that reads wrong still gets a finding on its line. Text inside an HTML block is not in the pack at all, since pv cannot read it. The gate fails on its own while one holds words a reader would see.
 
 For each paragraph, take the two corpus passages closest to it in subject or register and name them in `compared_with` as `corpus:<file>#<first words of the passage>`. A passage is one paragraph of a corpus file, so the two entries name two different paragraphs, which may come from the same file. Put them beside the paragraph and compare them sentence by sentence before you answer. When no passage is close in subject or register, still name the two nearest and begin the `why` with "No corpus passage is close".
 
@@ -45,7 +45,7 @@ Then answer `would_author_write_it` for the paragraph.
 
 - `yes` means the paragraph reads like the author wrote it. The joiners, the sentence lengths, the asides, the person and the stance are the author's as the corpus shows them. A paragraph that only breaks no rule is not a yes.
 - `no` means the author would not write it. A `no` has at least one finding on the paragraph's lines, as the section on severity says.
-- `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` that says what is missing and no finding.
+- `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` of at least three different words saying what the corpus lacks to tell. It carries no finding.
 
 The `why` says what the two passages do that the paragraph does or does not do. Raise a finding for every sentence in the paragraph the author would not write, looking first for what the pairs and flags show the author rejecting and then for shapes of the same family that no pattern matched. A family the author has rejected once in a pair is rejected in all its forms.
 
@@ -146,7 +146,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
       "read": true,
       "would_author_write_it": "cannot tell",
       "compared_with": ["corpus:workshop-notes.md#I keep a chain checker on the hook", "corpus:club-letter.md#The cheapest fix I know"],
-      "why": "No corpus passage is close. The paragraph gives advice to riders and the corpus never addresses anyone."
+      "why": "No corpus passage is close. The paragraph gives advice to riders and the corpus holds no passage that addresses a reader."
     },
     {
       "para": 3,

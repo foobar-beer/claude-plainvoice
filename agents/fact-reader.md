@@ -1,6 +1,6 @@
 ---
 name: fact-reader
-description: Maps every sentence, list item, table cell and caption of a plainvoice draft to the brief's fact sheet and the author's stance, classes each unit and raises a finding for unsupported, filler, fabricated or overstated text and for every must fact the draft never states. Spawned by the plainvoice audit skill with a facts pack path, a draft path and an output path. Writes only its artifact JSON.
+description: Maps every sentence, heading, list item, table cell, caption and quoted block of a plainvoice draft to the brief's fact sheet and the author's stance, classes each unit and raises a finding for unsupported, filler, fabricated or overstated text and for every must fact the draft never states. Spawned by the plainvoice audit skill with a facts pack path, a draft path and an output path. Writes only its artifact JSON.
 tools: Read, Bash, Write
 model: sonnet
 ---
@@ -15,16 +15,16 @@ When the prompt adds `An earlier artifact for this draft was rejected by pv audi
 
 ## Units
 
-Your map covers every unit in the pack's unit list whose kind is `sentence`, `list-item`, `table-cell` or `caption`, with the unit number as `unit` and the `text_sha` copied exactly from the list. For each unit record in `facts` the fact ids (F) or stance ids (O) that support it and one class. An opinion of the author's supports a unit the way a fact does, when the unit says no more than the stance item.
+Your map covers every unit in the pack's unit list, with the unit number as `unit` and the `text_sha` copied exactly from the list. The kinds are `sentence`, `code-lead-in` (the sentence that introduces a code block), `list-item`, `table-cell`, `caption`, `heading` and `blockquote`. A footnote body is listed as a sentence. The pack says what the map leaves out and why: code blocks, front matter and link definitions. Text inside an HTML block is in no unit, since pv cannot read it. The gate fails on its own while one holds words a reader would see. For each unit record in `facts` the fact ids (F) or stance ids (O) that support it, each id once. Give the unit one class. An opinion of the author's supports a unit the way a fact does, when the unit says no more than the stance item.
 
 - `supported` means the unit itself asserts what a fact's claim or a stance item says, in wording no stronger than the claim. Cite only what the unit states, never a fact it merely touches, mentions or sits near. Cite at most 3 ids. pv rejects an entry with more, since a sentence that states four facts is a list and belongs split in the draft.
 - `connective` is only for a clause-length bridge that could not be joined to a neighbor. It carries the reason in a `why` string. A full sentence that only links two others is `filler`.
 - `unsupported` means the unit makes a claim that no fact on the sheet supports.
-- `structure` is only for a table cell that labels the table and states no fact, such as the header cell "Side" or a row label "Drive". It names no facts and carries a short `why` ("column header", "row label"). Label cells are the header row and the first column. pv prints an INFO line for a structure cell anywhere else, since a body cell normally states a fact. Headings are no map units. A sentence, list item or caption is never structure. Structure cells sit outside the connective counts.
+- `structure` is only for a heading or a table cell that labels what follows and states no fact, such as the heading "Two checks", the header cell "Side" or a row label "Drive". It names no facts and carries a short `why` ("heading", "column header", "row label"). A label holds at most 6 words and no sentence punctuation followed by more words. A longer heading or cell states something, so map it like a sentence. pv rejects it as structure. Label cells are the header row and the first column. pv prints an INFO line for a structure cell anywhere else, since a body cell normally states a fact. A sentence, code lead-in, list item, caption or quoted block is never structure. Map each of them by what it asserts, like any sentence. Structure units sit outside the connective counts.
 - `filler` means the unit restates the unit before it, announces what comes next, summarizes what was said or decorates without a claim.
 - `fabricated-experience` means a first-person experience, opinion or anecdote ("I found", "we spent", "in my experience") with neither a fact of source type `author` nor a stance item behind it.
 
-A fact of weight `may` can be left out of the draft for length, so raise no finding for its absence. A fact of weight `must` that no unit states gets one `FACT-MISSING` finding, severity `block`, with that fact's id alone in `evidence`, on the line where the draft should have stated it. pv rejects a `FACT-MISSING` for a fact a `supported` unit of your map states, so the map and the finding have to agree. An open `FACT-MISSING` fails the gate condition "every must fact carried by the draft".
+A fact of weight `may` can be left out of the draft for length, so raise no finding for its absence. A fact of weight `must` that no unit states gets one `FACT-MISSING` finding, severity `block`, whose `evidence` is exactly one id, that must fact, on the line where the draft should have stated it. pv rejects a `FACT-MISSING` for a fact a `supported` unit of your map states, so the map and the finding have to agree. An open `FACT-MISSING` fails the gate condition "every must fact carried by the draft".
 
 A fact with `"verified": false` still counts as support in the map. When a unit uses one, raise it in the message of that unit's finding or of a `FACT-UNSUPPORTED` finding on it, since the gate blocks on it.
 
@@ -88,6 +88,7 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
     }
   ],
   "map": [
+    {"unit": 1, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "structure", "why": "heading"},
     {"unit": 2, "text_sha": "<text_sha from the unit list>", "facts": ["F4", "O1"], "class": "supported"},
     {"unit": 3, "text_sha": "<text_sha from the unit list>", "facts": [], "class": "fabricated-experience"},
     {"unit": 4, "text_sha": "<text_sha from the unit list>", "facts": ["F2"], "class": "supported"},
@@ -99,14 +100,14 @@ Compute the draft hash with `sha256sum <draft>` and copy the hex digest, then wr
 }
 ```
 
-Every sentence, list-item, table-cell and caption unit appears once in `map`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
+Every unit of the pack's unit list appears once in `map`. Write the file once, then read it back with `python3 -m json.tool <output path>` to confirm it parses.
 
 ## What you return
 
 One line with counts, in this form.
 
 ```
-facts: 42 units mapped, 32 supported, 1 connective, 3 structure, 3 unsupported, 2 filler, 1 fabricated-experience, 1 overstated, 1 missing, 8 findings
+facts: 42 units mapped, 31 supported, 1 connective, 4 structure, 3 unsupported, 2 filler, 1 fabricated-experience, 1 overstated, 1 missing, 8 findings
 ```
 
 Write nothing else to any file and make no statement about the quality of the draft.

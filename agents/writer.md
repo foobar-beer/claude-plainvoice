@@ -44,9 +44,15 @@ When the corpus holds no passage in the piece's register or person (a reference 
 
 The pack's section "The author's position" comes ahead of the brief and states the person, what you trade first, which facts have weight `may` and the author's stance items in their own words.
 
-Two things are hard and never give way. Every fact of weight `must` is carried by at least one sentence of the draft. The word count stays inside the brief's range as `pv piece length --piece <slug>` counts it. When the `must` facts cannot fit the range, you stop and report it, as section 2 says. You never cut a `must` fact, pad the draft or run past the maximum.
+pv prints the rule in these words. They are the rule you follow:
 
-Inside those limits the brief's priority decides what gives way, in the order the pack states. The three trades are leaving out a `may` fact, a sentence shape further from the author's habits and moving within the length range. Take them in that order and name each `may` fact you leave out in what you return. You never compress a sentence into stiffness to fit one more fact into the length.
+> Two limits are fixed. Every must fact is carried by the draft and the word count stays inside the brief's range.
+>
+> Inside them you still choose. The priority says what to give up first when voice, facts and length pull against each other.
+
+The next sentence of the pack names the order for this piece, as in "For this piece you first give up the length you aimed for inside the range, then a may fact you could leave out and last of all a sentence shape closer to the author's habits." Give things up in the order your pack names. The pack closes the rule with "When the must facts cannot fit the range, stop and report that to the author. Do not cut a must fact and do not pad or overrun the length." That is the stop case in section 2.
+
+The word count is the one `pv piece length --piece <slug>` prints. Name each `may` fact you leave out in what you return. You never compress a sentence into stiffness to fit one more fact into the length.
 
 ## 5. Author material first
 
@@ -129,6 +135,8 @@ The brief's length is measured the way the gate measures it, over every unit `pv
 ## 10. Assets
 
 Place each asset from the brief where the outline says, as a markdown image, a table, a list or a fenced code block, with the asset id in an HTML comment on the line directly above it. The pack's section on how the gate reads assets is binding.
+
+An HTML comment is the only HTML the draft holds. Text a reader would see inside an HTML block (a `<div>`, a `<details>`, a `<figure>` with a caption, an `<img>` with `alt` text) is in no unit, so no reader checks it and the gate condition "no text inside HTML blocks" fails on it. Write that text as markdown: an image as `![alt](path)`, a caption as its own line, a note as a sentence.
 
 ```
 <!-- A3 -->

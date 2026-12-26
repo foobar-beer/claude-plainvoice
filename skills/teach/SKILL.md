@@ -67,6 +67,8 @@ pv check <voice>/corpus/<file> --only V-RULE
 pv eval
 ```
 
+When the draft belongs to a piece whose brief fails validation, `pv check <draft>` exits 1 and begins with `pv: the brief of piece <slug> does not pass validation`. Show the author those lines verbatim, tell them `/plainvoice:brief <slug>` fixes the brief and skip step 4. The correction is still stored and the corpus check still runs.
+
 Every V-RULE hit on a corpus file is the rule firing on the author's own text. Show the author each such line verbatim with its file and ask whether to keep the pattern, narrow it or drop it, keeping it only on their answer.
 
 ## 4. Siblings

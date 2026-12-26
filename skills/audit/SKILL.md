@@ -19,7 +19,9 @@ If the argument is a slug, `pv piece list` gives its draft path. If it is a path
 pv piece find <path>
 ```
 
-When a piece owns the file, use its slug and draft path. Show the author the first line of `pv brief validate --piece <slug>`, the approval state, before any instrument runs. The audit runs on a brief in any state, then go to the Procedure section.
+When a piece owns the file, use its slug and draft path. Show the author the first line of `pv brief validate --piece <slug>`, the approval state, before any instrument runs. The audit runs on a valid brief whether or not it is approved, then go to the Procedure section.
+
+A brief that fails validation stops everything. `pv brief validate` then ends with `invalid` and every other pv command for the piece exits 1 with `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it`, followed by the errors. When you see either, stop. Show the author those lines verbatim in a fenced block and send them to `/plainvoice:brief <slug>` to fix the brief. No instrument, pack or gate runs until it passes.
 
 When no piece owns it, the fact and requirements readers have no brief to read against, so you build a short brief first.
 
@@ -116,14 +118,16 @@ Some gate conditions rest on the readers' judgment of the whole draft.
 
 - "every must fact carried by the draft" fails when the fact map leaves a fact of weight `must` with no supported unit. Its detail names the fact reader's `FACT-MISSING` finding for it.
 - "the voice reader says the draft sounds like the author" passes only when the voice reader's overall answer is `yes`. The gate line and `pv findings` print the paragraph counts and each paragraph that is not `yes`.
-- "the two voice readers agree" is there only when the external reader is enabled. It fails when the voice reader and the external reader give different overall answers.
+- "the two voice readers agree" is there only when the external reader is enabled. The two answers are compared only when the voice reader says `yes`. It fails when the external reader says `no` or `cannot tell`, since either leaves the yes unconfirmed. When the voice reader did not say `yes` it already fails its own line, so the gate prints `INFO  the two voice readers agree: not compared, the voice reader did not say yes` in place of a PASS or FAIL.
+- An artifact line such as "facts artifact for the current draft" that fails with `stored by an older pv, run the audit again` is answered by running this audit again.
+- An INFO line such as `not in the fact map: 1 code block; not in the voice paragraphs: 1 heading, 1 caption, 1 table, 1 code block` counts what the draft holds that no reader was asked about. The packs say why. The line fails nothing. "no text inside HTML blocks" fails while the draft holds words a reader would see inside HTML, which pv cannot read. Writing that text as markdown answers it.
 
 What the author may waive and what only a rewrite answers:
 
 - Any open reader finding, by its id as `pv findings` prints it, with `pv waive <id> --quote "<the author's words>"`. A warn of the deterministic check (`check:c003`) can be waived too. A check candidate is no finding and is answered by the voice reader's disposition.
 - A `cannot tell` from the voice reader for the whole draft, which fails the gate condition "the voice reader says the draft sounds like the author", with `pv waive voice:overall --quote "<the author's words>"`.
 - An external status other than `ok`, with `pv waive external:status --quote "<the author's words>"`.
-- A split between the two voice readers, which fails "the two voice readers agree", with `pv waive external:disagree --quote "<the author's words>"`, once the author has read the draft and settled it.
+- A split between the two voice readers, an external `no` or `cannot tell` against a voice `yes`, which fails "the two voice readers agree", with `pv waive external:disagree --quote "<the author's words>"`, once the author has read the draft and settled it.
 - A block finding of `pv check` cannot be waived, since the gate reruns the check. Neither can a `COLD-NOACT` finding, which says the cold reader would not act, nor an overall `no` from the voice reader. Only a rewrite of the draft answers these, or for the overall `no` a change to the corpus. A `FACT-MISSING` finding is answered by writing the fact in, or by the author marking it `may` in the brief.
 
 ## 2. Report

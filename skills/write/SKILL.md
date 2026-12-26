@@ -18,6 +18,8 @@ pv brief validate --piece <slug>
 test -s <draft>
 ```
 
+A brief that fails validation stops everything. `pv brief validate` then ends with `invalid` and every other pv command for the piece exits 1 with `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it`, followed by the errors. When you see either, stop. Show the author those lines verbatim in a fenced block and send them to `/plainvoice:brief <slug>` to fix the brief. No instrument, pack or gate runs until it passes.
+
 Show the author the first line of `pv brief validate`, the approval state. Unless it reads `approval: approved`, send the author to `/plainvoice:brief <slug>` and stop, except when they ask in their own words for a trial run. Then every writer prompt below ends with `Trial run, the brief is not approved.` and the report says so.
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.

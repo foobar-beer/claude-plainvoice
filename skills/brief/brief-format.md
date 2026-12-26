@@ -55,7 +55,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 ## What pv requires
 
 - `schema` is `plainvoice.brief.v1`. `working_title`, `publication`, `register`, `goal`, `call_to_action` and `angle` are strings that are not empty. When the voice records registers, `register` must be one of them. When it records none, any name is accepted.
-- `length` holds whole numbers with `min` above 0 and at most `max`. The gate compares it with pv's own word count of the draft, which counts every unit `pv segment` finds and leaves out quoted blocks and code.
+- `length` holds whole numbers `min` and `max`, each between 1 and 100000, with `min` at most `max`. The gate compares it with pv's own word count of the draft, which counts every unit `pv segment` finds and leaves out quoted blocks and code.
 - `audience` holds `who`, `knows`, `uses_today`, `wants` and `acts_when` as strings that are not empty. `insulted_by` and `not_for` are lists of strings that are not empty. `origin` is optional on the audience and counts as `author` when it is left out.
 - `origin` sits on requirements and the audience only. It is `author` for the author's own words, with no `from`. It is `derived` for an agent's wording of something the author said, with `from` quoting what they said in at least three different words. Approving the brief makes a derived item the author's. A fact carries no `origin`, since its `source` says where it comes from. pv rejects a fact that carries one.
 - `person` is `first`, `second` or `impersonal`. When it is left out, pv warns that the writer cannot tell whether "I" is wanted.
@@ -65,6 +65,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 - `facts` holds at least one entry, with ids like `F1`. Each has a `claim`, `verified` as true or false and a `source` with `type`, `ref` and `quote`. `weight` is `must` or `may` and counts as `must` when it is left out. A `may` fact can be left out of the draft for length. The gate fails when a `must` fact is missing from it.
   - A fact of source type `author` always carries the author's own words in `quote`.
   - `verified` true means you checked the claim against its source in this session. A verified fact needs a `quote` and a `how`.
+  - A `source.ref` never starts with `~`, since pv never expands it.
   - For a verified `doc` fact, `ref` is a path relative to the project or an absolute path. pv confirms that `quote` appears in the file. The match ignores differences of whitespace, so a quote may span a line break in the file. Copy the words exactly otherwise.
   - `verified` false is allowed. pv warns about it and any sentence that uses the fact blocks the gate.
 - `assets` may be empty. Ids look like `A1`. Each has a `kind` from the list above and `purpose`, `shows`, `near` and `capture` as strings that are not empty. A `screenshot` always names its image file in `path`. Any other kind with an empty `path` lives in the draft as a block. A `path` is relative to the project and stays inside it.
@@ -72,7 +73,7 @@ The brief lives at the path `pv brief path --piece <slug>` prints, beside the `p
 - `avoid` is a list of strings, which may be empty.
 - `approval` stays `null` in a brief you write, because only `pv brief approve` writes it and an approval written by hand does not count.
 - An approval quote, like a waiver quote, holds at least three different words of the author's own.
-- No string may hold a control or invisible character, since the author approves what `pv brief show` displays and such a character would hide text from that view. Newline and tab are allowed only in quote fields and fields meant to run over several lines.
+- No string may hold a control or invisible character, since the author approves what `pv brief show` displays and such a character would hide text from that view. Four fields may span lines and hold a newline or a tab: `facts[].source.quote`, `stance[].quote`, `assets[].shows` and `assets[].capture`. Every other field is one line.
 
 Some warnings speak to the substance of the brief rather than its form.
 
@@ -80,7 +81,9 @@ Some warnings speak to the substance of the brief rather than its form.
 - Fewer than 25 words of length per `must` fact draws "N must facts in at most M words leaves K words per fact; mark some may or raise the length".
 - A brief whose facts are all `may` draws "no fact is required, so the gate checks none; make the facts the piece cannot do without must".
 
-These call-outs print wherever the brief is used. `pv brief validate` prints them as warnings, `pv brief approve` prints them on its second line as `NOTE`, the writer pack prints them as `NOTE` under its first line and `pv gate` prints them as `INFO`. The first line of the writer pack is either `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` or `Brief approved by the author, sha <sha>. The words of the approval are in the brief below.`
+Each of the three call-outs prints wherever the brief is used. `pv brief validate` prints it as a warning, `pv brief approve` prints it on its second line as `NOTE`, the writer pack prints it as `NOTE` under its first line and `pv gate` prints it as `INFO`.
+
+A brief that fails validation stops every pv command for the piece. Each one exits 1 and prints `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it` with the errors, until `pv brief validate` passes. The first line of the writer pack is either `THE BRIEF IS NOT APPROVED. This pack is for a trial only and no gate can pass.` or `Brief approved by the author, sha <sha>. The words of the approval are in the brief below.`
 
 ## Synthetic example of one fact, one stance item and one asset
 

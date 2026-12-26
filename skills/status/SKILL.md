@@ -15,12 +15,14 @@ pv piece list
 
 `pv piece list` prints one line per piece with its slug, its draft path and its gate state (pass, fail or no audit). Show each output in its own fenced block exactly as printed and add no summary, advice or verdict after them.
 
-When the author asks where one piece stands, also run `pv gate --draft <draft>` for its draft and show that output verbatim in its own fenced block. When it shows a FAIL, add one line per FAIL saying only what answers it. These lines are the one addition this skill makes to what pv prints.
+When the author asks where one piece stands, also run `pv gate --draft <draft>` for its draft and show that output verbatim in its own fenced block. When it exits 1 with `pv: the brief of piece <slug> does not pass validation`, show those lines verbatim and add only that `/plainvoice:brief <slug>` fixes the brief. When it shows a FAIL, add one line per FAIL saying only what answers it. These lines are the one addition this skill makes to what pv prints.
 
 - "the voice reader says the draft sounds like the author" on `cannot tell` is the author's to waive, with `pv waive voice:overall --quote "<the author's words>"`.
 - The same condition on `no` is answered only by rewriting the draft through `/plainvoice:rewrite <slug>`. So is "cold reader would act" with its `COLD-NOACT` finding.
 - "every must fact carried by the draft", with its `FACT-MISSING` finding, is answered by writing the missing fact in, or by the author marking it `may` in the brief.
-- "the two voice readers agree", which exists only when the external reader is enabled, is answered by the author in the draft or with `pv waive external:disagree --quote "<the author's words>"`.
+- "the two voice readers agree", which exists only when the external reader is enabled, fails on an external `no` or `cannot tell` against a voice `yes`. It is answered by the author in the draft or with `pv waive external:disagree --quote "<the author's words>"`.
+- An artifact line failing with `stored by an older pv, run the audit again` is answered by `/plainvoice:audit <draft>`.
+- "no text inside HTML blocks" is answered by writing that text as markdown.
 - "external reader ok" on a status other than `ok` is the author's to waive with `pv waive external:status --quote "<the author's words>"`.
 - "connective share within dials" or "connective run within dials" means too many units carry no fact, or too many in a row. Rewriting those units to carry a fact, or cutting them, answers it.
 - Every other FAIL is answered by what its detail names.
