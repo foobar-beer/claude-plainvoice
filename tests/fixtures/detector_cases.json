@@ -687,6 +687,36 @@
         "```\n{HUGE}\n```",
         "> {HUGE}"
       ]
+    },
+    "U-TIMEOUT": {
+      "bounded_seconds": 0.5,
+      "rules": [
+        {
+          "id": "r-slow",
+          "title": "Slow",
+          "statement": "Cut it.",
+          "kind": "ban",
+          "severity": "warn",
+          "scope": "sentence",
+          "origin": "author",
+          "patterns": [
+            {
+              "regex": "(a+)+$",
+              "flags": ""
+            }
+          ]
+        }
+      ],
+      "pos": [
+        "Third aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab line.",
+        "{L}\n\nThen aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab.",
+        "- item one\n- item aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+      ],
+      "neg": [
+        "{L}",
+        "Third aaaaaaaaaab line.",
+        "{FILL}\n\n{L2}"
+      ]
     }
   }
 }

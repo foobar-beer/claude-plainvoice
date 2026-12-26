@@ -42,6 +42,10 @@ CODE_CH = "\ue000"
 URL_CH = "\ue001"
 PLACEHOLDERS = CODE_CH + URL_CH
 
+# A bounded check (check.check_text_bounded) sets this to a shared int array. Index 0 holds the line the
+# reader is on, so the parent can name it when the read runs out of time.
+PROGRESS = None
+
 # Normalization for matching (see the module docstring).
 MAX_SPACE_RUN = 200
 _INLINE_SPACE = " \t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000\x0b\x0c"
@@ -101,7 +105,10 @@ _SEP_CELL = r":?-+:?[ \t]*"
 RE_TABLE_SEP = re.compile(
     r"^[ \t]*(?:\|[ \t]*)?" + _SEP_CELL + r"(?:\|[ \t]*" + _SEP_CELL + r")+(?:\|[ \t]*)?$"
     r"|^[ \t]*\|[ \t]*" + _SEP_CELL + r"\|[ \t]*$")
-RE_HTML_LINE = re.compile(r"^[ \t]*(?:</?[A-Za-z][\w:-]*(?:\s[^<>]*)?/?>[ \t]*)+$")
+# The attribute part never takes the slash of '/>', so a self-closing tag has one parse and a line of
+# them cannot backtrack exponentially.
+_TAG = r"</?[A-Za-z][\w:-]*(?:\s(?:[^<>/\n]|/(?!>))*)?/?>"
+RE_HTML_LINE = re.compile(r"^[ \t]*(?:" + _TAG + r"[ \t]*)+$")
 RE_LINKDEF = re.compile(r"^ {0,3}\[(?!\^)[^\]]+\]:[ \t]+\S")
 RE_FOOTDEF = re.compile(r"^ {0,3}\[\^[^\]]+\]:[ \t]*")
 RE_IMAGE_ONLY = re.compile(r"^\s*\[?!\[([^\]]*)\]\([^)]*\)(?:\]\([^)]*\))?\s*$")
@@ -110,19 +117,23 @@ RE_CAPTION_LEAD = re.compile(
 RE_EMPH_LINE = re.compile(r"^\s*([*_])[^*_\s].*\1\s*$")
 
 RE_TICKS = re.compile(r"`+")
-RE_AUTOLINK = re.compile(r"<(?:https?|ftp|mailto):[^>\s]+>|<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>")
-# Link text and nested brackets are bounded, so an unclosed '[' cannot make the scan quadratic.
+# The link body stops at the next '<', so an unclosed autolink is read once in all, never once per '<'.
+RE_AUTOLINK = re.compile(r"<(?:https?|ftp|mailto):[^<>\s]+>|<[\w.+-]+@[\w-]+(?:\.[\w-]+)+>")
+# Link text and nested brackets are bounded, so an unclosed '[' cannot make the scan quadratic. The
+# destination stops at the next bracket, so it never runs into the next link. The blanks before it
+# and the destination itself are atomic (a lookahead and a backreference), so a failed link is
+# given up at once instead of retried at every shorter length.
 RE_LINK = re.compile(
-    r"(!?\[)((?:[^\[\]\n]|\[[^\[\]\n]{0,200}\]){0,500})(\]\(\s*<?[^)\s>]{0,2000}>?(?:\s+(?:\"[^\"\n]{0,500}\"|"
-    r"'[^'\n]{0,500}'))?\s*\))")
+    r"(!?\[)((?:[^\[\]\n]|\[[^\[\]\n]{0,200}\]){0,500})(\]\((?=(\s*))\4<?(?=([^)\s>\[\]]{0,2000}))\5>?"
+    r"(?:\s+(?:\"[^\"\n]{0,500}\"|'[^'\n]{0,500}'))?\s*\))")
 RE_REFLINK = re.compile(r"(!?\[)((?:[^\[\]\n])+)(\]\[[^\]\n]*\])")
-RE_FOOTREF = re.compile(r"\[\^[^\]\s]+\]")
+RE_FOOTREF = re.compile(r"\[\^[^\[\]\s]+\]")
 RE_URL = re.compile(r"(?<![\w/@.])(?:https?://|ftp://|www\.)[^\s<>\[\]\"'`]+")
 RE_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 RE_DOMAIN = re.compile(
     r"(?<![\w@./-])(?:[A-Za-z0-9-]+\.)+(?:com|org|net|io|dev|ai|app|co|cz|sk|de|uk|eu|us|gov|"
     r"edu|info|me|sh|so|tv|xyz|cloud|tech|site)(?![\w-])(?:/[^\s<>()\[\]\"'`]*)?")
-RE_HTML_TAG = re.compile(r"</?[A-Za-z][\w:-]*(?:\s[^<>\n]*)?/?>")
+RE_HTML_TAG = re.compile(_TAG)
 RE_ESCAPE = re.compile(r"\\(?=[!-/:-@\[-`{-~])")
 RE_EMPH = re.compile(r"\*{1,3}(?=\S)|(?<=\S)\*{1,3}|~~(?=\S)|(?<=\S)~~"
                      r"|(?<![\w\\])_{1,3}(?=\S)|(?<=\S)_{1,3}(?![\w])")
@@ -466,7 +477,9 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
         ch = region[nxt]
         word = RE_START_WORD.match(region, nxt)
         lower_ok = bool(word) and word.group(0).rstrip(".") in starts
-        if not (ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS or lower_ok):
+        # Punctuation that ends a line inside a paragraph ends the sentence whatever the next letter's case.
+        line_end = "\n" in m.group(3)
+        if not (line_end or ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS or lower_ok):
             continue
         p = m.end(2)
         if p in covered:
@@ -524,6 +537,8 @@ def segment(text):
     fence = None
     fence_line = None
     for i in range(n):
+        if PROGRESS is not None:
+            PROGRESS[0] = i + 1
         if doc.front_matter and lines[i][1] <= doc.front_matter[1]:
             continue
         text = source[lines[i][0]:lines[i][1]]
@@ -589,6 +604,8 @@ def segment(text):
         blocks.append(Block(kind, [(i + 1, ls, ls)]))
 
     for i in range(n):
+        if PROGRESS is not None:
+            PROGRESS[0] = i + 1
         ls, le = lines[i]
         if is_code[i]:
             if code_open[i]:
@@ -739,6 +756,8 @@ def segment(text):
         if b.kind in ("code", "html", "break") or not b.lines:
             continue
         a, e = b.start, b.end
+        if PROGRESS is not None:
+            PROGRESS[0] = b.lines[0][0]
         seg = "".join(masked[a:e])
         seg = _mask_inline(seg, a, doc)
         masked[a:e] = list(seg)
@@ -780,6 +799,8 @@ def segment(text):
             continue
         para += 1
         b.para = para
+        if PROGRESS is not None and b.lines:
+            PROGRESS[0] = b.lines[0][0]
         spans = []
         if b.kind == "heading":
             kind = "heading"

@@ -3,14 +3,17 @@ import unittest
 from helpers import FIXTURES, L, L2, expand, load_cases
 
 from plainvoice import detect
-from plainvoice.check import check_text
+from plainvoice.check import check_text, check_text_bounded
 
 CASES = load_cases()
 
 
 def run_case(case, text):
-    return check_text(expand(text), dials=case.get("dials"), rules=case.get("rules"),
-                      voice_metrics=case.get("voice_metrics"))
+    kw = {"dials": case.get("dials"), "rules": case.get("rules"), "voice_metrics": case.get("voice_metrics")}
+    if "bounded_seconds" in case:
+        # U-TIMEOUT comes only from a bounded read.
+        return check_text_bounded(expand(text), seconds=case["bounded_seconds"], **kw)
+    return check_text(expand(text), **kw)
 
 
 class DetectorCases(unittest.TestCase):

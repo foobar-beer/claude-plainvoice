@@ -190,13 +190,14 @@ class SeverityDial(unittest.TestCase):
 class Speed(unittest.TestCase):
     """Every detector and the segmenter grow linearly with the text, whatever the text is made of.
 
-    Each payload is repeated to 50,000 and to 200,000 characters. A run fails when
-    a detector takes more than 1 second at 50,000, or when four times the text
-    costs more than six times the time (against a floor, so that a detector
-    measured in milliseconds cannot flake). Time is the process's own CPU time
-    with the garbage collector paused, as timeit does it. A failing pair is
-    measured up to four more times and the fastest run counts, so a busy
-    machine does not fail the test.
+    Each payload is repeated to four sizes from 12,500 to 100,000 characters. A
+    detector fails when its cost per character at the largest size is more than
+    RATIO times its cost per character at the smallest, or when it takes more
+    than LIMIT seconds at 50,000. The smallest size is charged at least FLOOR
+    seconds, so a detector measured in microseconds cannot flake. Time is the
+    process's own CPU time with the garbage collector paused. Each size
+    counts its best of up to five runs. The runs stop early once no detector
+    fails, so a quiet machine measures once and a busy one keeps measuring.
     """
 
     PAYLOADS = {
@@ -229,10 +230,11 @@ class Speed(unittest.TestCase):
         "zero-width joined words": "word\u2060",
         "CJK run": "\u6f22\u5b57\u306e\u6587",
     }
-    SMALL, LARGE = 50000, 200000
+    SIZES = (12500, 25000, 50000, 100000)
     LIMIT = 1.0
-    RATIO = 6.0
-    FLOOR = 0.05
+    RATIO = 4.0
+    FLOOR = 0.01
+    TRIES = 5
 
     @staticmethod
     def _text(p, n):
@@ -258,27 +260,31 @@ class Speed(unittest.TestCase):
                 gc.enable()
         return out
 
-    def _bad(self, small, large):
-        return sorted(k for k in small if small[k] > self.LIMIT
-                      or large[k] > self.RATIO * max(small[k], self.FLOOR))
+    def _bad(self, best):
+        lo, hi = self.SIZES[0], self.SIZES[-1]
+        out = []
+        for k in best[lo]:
+            small = max(best[lo][k], self.FLOOR) / lo
+            if best[hi][k] / hi > self.RATIO * small or best[50000][k] > self.LIMIT:
+                out.append(k)
+        return sorted(out)
 
-    def test_each_detector_on_each_payload_at_two_sizes(self):
+    def test_each_detector_on_each_payload_at_four_sizes(self):
         dials, rules = default_dials(), default_rules()
         for name, p in self.PAYLOADS.items():
-            small_text, large_text = self._text(p, self.SMALL), self._text(p, self.LARGE)
-            small = self._times(small_text, dials, rules)
-            large = self._times(large_text, dials, rules)
-            for _ in range(4):
-                if not self._bad(small, large):
+            texts = {n: self._text(p, n) for n in self.SIZES}
+            best = {n: self._times(t, dials, rules) for n, t in texts.items()}
+            for _ in range(self.TRIES - 1):
+                if not self._bad(best):
                     break
-                for k, v in self._times(small_text, dials, rules).items():
-                    small[k] = min(small[k], v)
-                for k, v in self._times(large_text, dials, rules).items():
-                    large[k] = min(large[k], v)
+                for n, t in texts.items():
+                    for k, v in self._times(t, dials, rules).items():
+                        best[n][k] = min(best[n][k], v)
             with self.subTest(payload=name):
-                self.assertEqual(self._bad(small, large), [],
-                                 "; ".join("%s %.2fs at 50k, %.2fs at 200k" % (k, small[k], large[k])
-                                           for k in self._bad(small, large)))
+                bad = self._bad(best)
+                self.assertEqual(bad, [], "; ".join(
+                    "%s %s" % (k, ", ".join("%.3fs at %dk" % (best[n][k], n // 1000) for n in self.SIZES))
+                    for k in bad))
 
     def test_a_token_longer_than_200_characters_is_opaque(self):
         doc = segment("We read " + "x" * 201 + " and then " + "y" * 200 + " twice.")

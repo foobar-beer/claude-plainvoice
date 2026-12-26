@@ -29,6 +29,13 @@ DIAL_SEVERITIES = ("block", "warn", "candidate", "off")
 SCOPES = ("sentence", "paragraph", "piece")
 ORIGINS = ("author", "default")
 NO_LABEL = "(none)"
+LIMIT_SECONDS = (2, 120)  # the range of limits.check_seconds
+
+RE_SLUG_GAP = re.compile(r"[^a-z0-9]+")
+RE_SHA256 = re.compile(r"[0-9a-f]{64}")
+RE_PAIR_ID = re.compile(r"p\d{4,}")
+RE_RULE_ID = re.compile(r"r-[a-z0-9][a-z0-9-]*")
+RE_ITEM_ID = {"f": re.compile(r"f\d{4,}"), "p": RE_PAIR_ID}
 
 
 class PvError(Exception):
@@ -103,7 +110,7 @@ def _jsonl_bytes(items):
 
 
 def slug(text, limit=40):
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    s = RE_SLUG_GAP.sub("-", text.lower()).strip("-")
     return (s[:limit].rstrip("-") or "rule")
 
 
@@ -471,7 +478,7 @@ class Store:
             if not (self.corpus_dir / f).is_file():
                 E(where + " file %s is missing from corpus/" % f)
             elif "sha256" in e:
-                if not isinstance(e["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", e["sha256"]):
+                if not isinstance(e["sha256"], str) or not RE_SHA256.fullmatch(e["sha256"]):
                     E(where + " sha256 must be 64 lowercase hex characters")
                 elif hashlib.sha256((self.corpus_dir / f).read_bytes()).hexdigest() != e["sha256"]:
                     W("corpus/%s was edited in place since it was added (sha256 differs); the author "
@@ -486,7 +493,7 @@ class Store:
                 E(where + " date must be a string")
             if "note" in e and not isinstance(e["note"], str):
                 E(where + " note must be a string")
-            if "from_pair" in e and not (isinstance(e["from_pair"], str) and re.fullmatch(r"p\d{4,}", e["from_pair"])):
+            if "from_pair" in e and not (isinstance(e["from_pair"], str) and RE_PAIR_ID.fullmatch(e["from_pair"])):
                 E(where + " from_pair must be a pair id such as p0001")
         if self.corpus_dir.is_dir():
             for p in self.corpus_dir.iterdir():
@@ -804,7 +811,7 @@ class Store:
         return "heldout" if n % 2 == 0 else "dev"
 
     def _next_id(self, items, prefix):
-        nums = [int(i["id"][1:]) for i in items if re.fullmatch(prefix + r"\d{4,}", str(i.get("id", "")))]
+        nums = [int(i["id"][1:]) for i in items if RE_ITEM_ID[prefix].fullmatch(str(i.get("id", "")))]
         return "%s%04d" % (prefix, (max(nums) + 1) if nums else 1)
 
     def teach_add(self, text, rewrite=None, comment="", labels=(), rule_ids=(), draft=None, source=None,
@@ -888,14 +895,23 @@ class Store:
                 parts = [(e, t, by_file[e["file"]]) for e, t in texts]
                 _HABIT_CACHE[key] = parts
                 return parts
-        from .check import check_text, deep_merge, default_dials
+        from . import check as C
         from .detect import Ctx, metric_sentences, triads
         dials, rules = self.dials_override(), self.rules()
-        merged = deep_merge(default_dials(), dials)
+        merged = C.deep_merge(C.default_dials(), dials)
+        read = C.check_text_bounded if C.DEFAULT_BOUNDED else C.check_text
         parts = []
         for e, text in texts:
-            res = check_text(text, dials=dials, rules=rules, include_quotes=True)
+            res = read(text, dials=dials, rules=rules, include_quotes=True)
             doc = res.doc
+            if doc is None:
+                # The read ran out of time, so the file adds nothing to the habits. The empty part is
+                # cached so the next check does not wait for it again.
+                part = _empty_profile()
+                part["paras"] = {}
+                part["timed_out"] = True
+                parts.append((e, text, part))
+                continue
             paras = {}
 
             def sub(pid):
@@ -1093,7 +1109,7 @@ def validate_rule(r, seen_ids):
         return ["rules.json entries must be objects"]
     rid = r.get("id")
     where = "rule %s" % rid
-    if not isinstance(rid, str) or not re.fullmatch(r"r-[a-z0-9][a-z0-9-]*", rid):
+    if not isinstance(rid, str) or not RE_RULE_ID.fullmatch(rid):
         errs.append("%s id must look like r-some-name" % where)
     elif rid in seen_ids:
         errs.append("%s repeats an id" % where)
@@ -1142,7 +1158,7 @@ def validate_item(it, prefix, required, rule_ids, where):
     errs = []
     if not isinstance(it, dict):
         return [where + " must be an object"]
-    if not re.fullmatch(prefix + r"\d{4,}", str(it.get("id", ""))):
+    if not RE_ITEM_ID[prefix].fullmatch(str(it.get("id", ""))):
         errs.append(where + " id must look like %s0001" % prefix)
     for k in required:
         if not isinstance(it.get(k), str) or not it[k].strip():
@@ -1249,6 +1265,10 @@ def validate_dials(merged, raw=None):
     if not isinstance(pn, list) or not all(isinstance(x, str) and x.strip() for x in pn):
         errs.append("dial personification.person_nouns must be a list of words")
     errs.extend(validate_severity_map(merged.get("severity", {})))
+    secs = merged.get("limits", {}).get("check_seconds")
+    lo, hi = LIMIT_SECONDS
+    if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not lo <= secs <= hi:
+        errs.append("dial limits.check_seconds must be a number from %d to %d" % (lo, hi))
     ext = merged.get("external", {})
     if not isinstance(ext.get("enabled"), bool):
         errs.append("dial external.enabled must be true or false")

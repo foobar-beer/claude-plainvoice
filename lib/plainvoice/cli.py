@@ -277,24 +277,30 @@ def cmd_corpus_list(args):
     for e in idx:
         p = s.corpus_dir / e["file"]
         words = segment(read_utf8(p)).word_count() if p.is_file() else 0
-        tags = [e.get("provenance", "?"), e.get("register", "?"), "%d words" % words]
+        tags = [e.get("provenance", "?"), e.get("register", "?"), "%d word%s" % (words, "" if words == 1 else "s")]
         if not e.get("confirmed"):
             tags.append("unconfirmed")
         if e.get("from_pair"):
             tags.append("own side of pair %s" % e["from_pair"])
         out("%s  %s" % (e["file"], ", ".join(tags)))
     n_pair = sum(1 for e in idx if e.get("from_pair"))
-    out("%d files, %d of them the own side of a pair" % (len(idx), n_pair))
+    out("%d file%s, %d of them the own side of a pair" % (len(idx), "" if len(idx) == 1 else "s", n_pair))
     return 0
 
 
 def cmd_corpus_remove(args):
     s = store_for(args)
+    s._require()
+    name = Path(args.file).name
+    pair = next((e.get("from_pair") for e in s.index() if e.get("file") == name), None)
     moved = s.corpus_remove(args.file)
     if moved:
         out("removed %s from the corpus; the file is kept at %s" % (args.file, moved))
     else:
         out("removed %s from the corpus index; there was no file to keep" % args.file)
+    if pair:
+        out("note: it was the own side of pair %s, which stays in pairs.jsonl; the pair still teaches "
+            "and still reaches packs" % pair)
     return 0
 
 
@@ -590,7 +596,7 @@ def cmd_check(args):
     store, note = check_store(args)
     res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
                              voice_rules=not getattr(args, "no_voice", False))
-    for w in res.doc.warnings:
+    for w in res.warnings:
         err("pv: warning: %s" % w)
     if args.json:
         payload = res.to_json()
@@ -688,6 +694,8 @@ def main(argv=None):
     if not getattr(args, "func", None):
         p.print_help()
         return 2
+    # Every read pv runs from here on has a time bound (check.check_text_bounded).
+    was_bounded, C.DEFAULT_BOUNDED = C.DEFAULT_BOUNDED, True
     try:
         return args.func(args) or 0
     except PvError as e:
@@ -717,6 +725,8 @@ def main(argv=None):
             raise
         err("pv: internal error %s (%s); set PV_DEBUG=1 for the traceback" % (type(e).__name__, e))
         return 2
+    finally:
+        C.DEFAULT_BOUNDED = was_bounded
 
 
 if __name__ == "__main__":

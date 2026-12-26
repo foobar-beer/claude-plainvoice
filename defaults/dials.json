@@ -38,6 +38,9 @@
     "signposts": "warn"
   },
   "severity": {},
+  "limits": {
+    "check_seconds": 20
+  },
   "facts": {
     "connective_max_share": 0.10,
     "connective_max_run": 1

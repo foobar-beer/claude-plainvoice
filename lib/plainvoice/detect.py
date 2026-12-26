@@ -11,12 +11,18 @@ URLs and tokens longer than segment.MAX_TOKEN never match. The floor rules
 text, so nothing can hide a dash or an attribution from them. Quoted blocks
 are skipped because they hold someone else's words.
 
-Two bounds hold whatever a pattern does. The segmenter collapses every run
-of more than segment.MAX_SPACE_RUN blanks inside a line (see segment). A
-unit longer than segment.MAX_UNIT characters is not read by any prose
-detector. It gets one U-TOOLONG finding and the floor rules still scan it.
-Every pattern in this module and in the lexicon is also run against a battery
-of repeated inputs by the test suite, which fails on any that is not linear.
+Three bounds hold whatever a pattern does. The segmenter collapses every
+run of more than segment.MAX_SPACE_RUN blanks inside a line (see segment).
+A unit longer than segment.MAX_UNIT characters is not read by any prose
+detector. It gets one U-TOOLONG finding, while the floor rules and the
+author's ban rules still scan it (the ban rules window by window). And pv
+runs every read under a time limit (check.check_text_bounded), so a pattern
+that turns out slow costs a U-TIMEOUT block, never a hang.
+
+The test suite also runs every pattern in the library and the lexicon
+against inputs built from the pattern's own parse tree (tests/test_linear.py)
+and fails on any that is slow. Sampling cannot prove a pattern linear, which
+is why the time limit exists.
 """
 
 import bisect
@@ -28,6 +34,7 @@ from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from pathlib import Path
 
+from . import segment as _segment
 from .segment import CJK, MAX_UNIT, PLACEHOLDERS
 from .segment import _sentence_spans as seg_sentence_spans
 from .segment import count_words as seg_count_words
@@ -50,7 +57,7 @@ SEV_RANK = {"off": -1, "candidate": 0, "warn": 1, "block": 2}
 # dials.severity may set a code to any of these; off drops its findings.
 OVERRIDE_SEVERITIES = ("block", "warn", "candidate", "off")
 # Codes whose findings are always block, whatever a dial or rule says.
-LOCKED_BLOCK = ("F-DASH", "F-ATTR")
+LOCKED_BLOCK = ("F-DASH", "F-ATTR", "U-TIMEOUT")
 DEFAULTS_DIR = Path(__file__).resolve().parents[2] / "defaults"
 
 # A word, or a single CJK character, which counts as a word of its own.
@@ -482,6 +489,10 @@ class Ctx:
             d = d[p]
         return d
 
+    def long_units(self):
+        """(start, end) of every unit the prose detectors skip because it is longer than MAX_UNIT."""
+        return [(u.start, u.end) for u in self.funits if u.end - u.start > MAX_UNIT]
+
     def severity(self, code, default):
         """The severity a code reports at.
 
@@ -502,6 +513,8 @@ class Ctx:
 
     def m(self, u):
         # Curly apostrophes read as straight ones; the length is the same, so offsets hold.
+        if _segment.PROGRESS is not None:
+            _segment.PROGRESS[0] = u.line
         key = (u.start, u.end)
         t = self._m.get(key)
         if t is None:
@@ -510,6 +523,8 @@ class Ctx:
 
     def fm(self, u):
         """A unit's floor view. It is masked like m(u), except that long tokens stay plain text."""
+        if _segment.PROGRESS is not None:
+            _segment.PROGRESS[0] = u.line
         key = (u.start, u.end)
         t = self._fm.get(key)
         if t is None:
@@ -565,6 +580,10 @@ class Ctx:
                 yield u, m
 
 
+def _words(n):
+    return "%d word%s" % (n, "" if n == 1 else "s")
+
+
 def _sev_ok(sev):
     return sev in SEVERITIES
 
@@ -572,7 +591,8 @@ def _sev_ok(sev):
 # Floor ---------------------------------------------------------------
 
 RE_ATTR = [re.compile(p, re.I) for p in (
-    r"co-authored-by:[^\n]*\b(?:claude|anthropic|gpt|openai|copilot|gemini|grok|chatgpt|llm|ai)\b",
+    # A trailer is one short line; the bound keeps a line of repeated trailers linear.
+    r"co-authored-by:[^\n]{0,200}?\b(?:claude|anthropic|gpt|openai|copilot|gemini|grok|chatgpt|llm|ai)\b",
     r"\bgenerated\s+(?:with|by|using|via)\s+\W*(?:claude|chatgpt|gpt[-\w.]*|openai|copilot|gemini|grok|"
     r"an?\s+(?:ai|llm|language model)|ai|llm|bard|llama|mistral)\b",
     r"\b(?:written|drafted|created|produced|composed|authored|edited|assisted|made|built|polished|"
@@ -907,25 +927,37 @@ def d_num(ctx):
 
 # Units too long to read ---------------------------------------------
 
+# Sentence punctuation, then blanks, then a letter. Inside a unit the segmenter could not split it means
+# prose glued together; a unit without it is data.
+RE_GLUED = re.compile(r"[.?!\u2026][\"')\]]*\s+[^\W\d_]")
+
+
 @detector(("U-TOOLONG", "unit",
-           "A sentence, list item or cell longer than %d characters, with no sentence break in it. No "
-           "prose detector reads it; the floor rules still do. Warn." % MAX_UNIT))
+           "A sentence, list item or cell longer than %d characters that the segmenter could not split. "
+           "No prose detector reads it; the floor rules and the author's ban rules still do. Block when "
+           "it holds sentence punctuation followed by a space and a letter (prose glued together), warn "
+           "when it holds none (data)." % MAX_UNIT))
 def d_toolong(ctx):
-    sev = ctx.severity("U-TOOLONG", "warn")
-    if not _sev_ok(sev):
-        return
     full = ctx.full
     for u in ctx.funits:
         if u.end - u.start > MAX_UNIT:
+            glued = RE_GLUED.search(full.masked, u.start, u.end) is not None
+            sev = ctx.severity("U-TOOLONG", "block" if glued else "warn")
+            if not _sev_ok(sev):
+                continue
             n = full.to_orig_end(u.end) - full.to_orig(u.start)
             # The finding marks how the unit opens, so its excerpt stays short.
             e = min(u.end, u.start + 60)
             while e < u.end and e < u.start + 120 and not full.source[e].isspace():
                 e += 1
             where = "line %d" % u.line if u.line == u.end_line else "lines %d to %d" % (u.line, u.end_line)
-            yield ctx.hit("U-TOOLONG", sev, u.start, e,
-                          "%d characters without a sentence break (%s) cannot be read as prose" % (n, where),
-                          "break it up, or fence it as code if it is data", whole=True)
+            if glued:
+                msg = "%d characters of prose run together as one unit (%s) cannot be read" % (n, where)
+                fix = "break it into sentences and paragraphs the segmenter can find"
+            else:
+                msg = "%d characters without a sentence break (%s) cannot be read as prose" % (n, where)
+                fix = "break it up, or fence it as code if it is data"
+            yield ctx.hit("U-TOOLONG", sev, u.start, e, msg, fix, whole=True)
 
 
 # Rhythm --------------------------------------------------------------
@@ -979,7 +1011,7 @@ def d_runs(ctx):
         elif _sev_ok(single):
             u = run[0]
             yield ctx.hit("R-SHORT", single, u.start, u.end,
-                          "short sentence (%d words)" % u.words,
+                          "short sentence (%s)" % _words(u.words),
                           "does it land a point, or does it belong joined to its neighbor?",
                           whole=True)
 
@@ -1057,7 +1089,7 @@ def d_oneline(ctx):
             u = b.units[0]
             if u.words <= limit:
                 yield ctx.hit("R-ONELINE", sev, u.start, u.end,
-                              "one-line paragraph (%d words)" % u.words,
+                              "one-line paragraph (%s)" % _words(u.words),
                               "fold it into the paragraph it belongs to", whole=True)
 
 
@@ -2956,6 +2988,8 @@ def d_vrule(ctx):
             if rx is None:
                 continue
             for a, b in regions:
+                if _segment.PROGRESS is not None:
+                    _segment.PROGRESS[0] = doc.line_of(a)
                 text = doc.masked[a:b]
                 ms = [m for m in rx.finditer(text) if m.end() > m.start() and not in_quote(a + m.start())]
                 if kind in ("ban", "prefer"):
@@ -2967,19 +3001,58 @@ def d_vrule(ctx):
                     e = min(b, a + 200)
                     yield Hit("V-RULE", sev, a, e, "%s (required form missing)" % r.get("title", r["id"]),
                               fix, r["id"], True)
+            if kind == "ban" and r.get("origin", "author") == "author":
+                for a, b in ctx.long_units():
+                    if _segment.PROGRESS is not None:
+                        _segment.PROGRESS[0] = ctx.full.line_of(a)
+                    for s, e in _windowed(rx, ctx.full.masked, a, b):
+                        if not in_quote(s):
+                            yield Hit("V-RULE", sev, s, e, r.get("title", r["id"]), fix, r["id"])
 
 
-def run_detectors(ctx, only=None):
+# A unit longer than MAX_UNIT is scanned by ban rules in windows of RULE_WINDOW characters that overlap by
+# RULE_OVERLAP, so the cost of a pattern on it grows with its length even when the pattern is slow on long
+# text. A match is kept by the window it starts in, before that window's overlap, so it is found once.
+RULE_WINDOW = 2000
+RULE_OVERLAP = 300
+
+
+def _windowed(rx, text, a, b):
+    """(start, end) of every non-empty match of rx in text[a:b], scanned window by window."""
+    w = a
+    while w < b:
+        stop = min(b, w + RULE_WINDOW)
+        keep = stop if stop == b else stop - RULE_OVERLAP
+        for m in rx.finditer(text, w, stop):
+            if m.start() >= keep:
+                break
+            if m.end() > m.start():
+                yield m.start(), m.end()
+        w = keep
+
+
+CODES["U-TIMEOUT"] = Spec(
+    "U-TIMEOUT", "unit",
+    "The read did not finish within limits.check_seconds, so the draft cannot pass. pv check runs the "
+    "read in a child process and stops it at the limit. The finding names the last line the reader "
+    "started. Always block.")
+
+
+def run_detectors(ctx, only=None, on_group=None):
     """Run every detector and apply dials.severity.
 
     A detector that picks between severities itself (a density limit, a
     corpus rate) still reports at the author's override, unless a voice rule
     is bound to the code. Findings set to off are dropped.
+
+    No two detectors share a code, so the hits of one detector are complete
+    once it returns. on_group, when given, is called with them right then.
     """
     hits = []
     for codes, f in FUNCS:
         if only and not any(_wanted(c, only) for c in codes):
             continue
+        group = []
         for h in f(ctx):
             if only and not _wanted(h.code, only):
                 continue
@@ -2989,7 +3062,10 @@ def run_detectors(ctx, only=None):
                 h.severity = "block"
             if h.severity == "off":
                 continue
-            hits.append(h)
+            group.append(h)
+        hits.extend(group)
+        if on_group is not None:
+            on_group(group)
     return hits
 
 
