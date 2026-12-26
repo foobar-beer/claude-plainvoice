@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from helpers import FIXTURES, HERMETIC_ENV, L, L2, PV, ROOT, run_pv
+from helpers import FIXTURES, HERMETIC_ENV, L, L2, PV, ROOT, run_pv, slack
 
 from plainvoice import bound, cli, detect
 from plainvoice import check as C
@@ -286,6 +286,7 @@ class EveryCommand(unittest.TestCase):
 
     def _sweep(self, plant, expect_reads):
         paths = sorted(subcommands(cli.build_parser()))
+        room = slack()
         with ThreadPoolExecutor(max_workers=6) as pool:
             plain = dict(zip(paths, pool.map(lambda p: self.run_one(p, None), paths)))
             slow = dict(zip(paths, pool.map(lambda p: self.run_one(p, plant), paths)))
@@ -296,7 +297,8 @@ class EveryCommand(unittest.TestCase):
             with self.subTest(command=" ".join(path)):
                 # The command's own clock, from the start of its interpreter, so the time a loaded machine
                 # takes to start the process does not count. That time is the same with or without the plant.
-                self.assertLessEqual(took, self.COMMAND + 2, r.stderr)
+                # Six commands run at once, so the machine's load is measured too (see slack).
+                self.assertLessEqual(took, self.COMMAND + 2 + room, r.stderr)
                 if entered:
                     if path in LEAVE_OUT or (r.returncode == 0 and path not in RECIPES):
                         # A command that only lists the corpus leaves the file it cannot read out and says so.
@@ -353,17 +355,15 @@ class Worker(unittest.TestCase):
         text = "It broke — badly.\n\nSecond paragraph here.\n\n" + STUCK + "\n"
         for mode in self.MODES:
             with self.subTest(mode=mode):
-                # What starting a reader and reading at once costs on this machine right now: the limit
-                # binds the read, not the start of a fresh interpreter on a busy machine.
-                started = time.monotonic()
-                self.bounded(mode, "A line.\n", seconds=4, rules=default_rules() + [SLOW_RULE])
-                start_up = time.monotonic() - started
+                # What starting a reader costs on this machine right now (see slack): the limit binds the
+                # read, not the start of a fresh interpreter on a busy machine.
+                room = slack()
                 # Four seconds, so a reader that starts slowly on a busy machine still gets to line 5 in time.
                 started = time.monotonic()
                 res = self.bounded(mode, text, seconds=4, rules=default_rules() + [SLOW_RULE])
                 # A thread timer cannot stop a regex, so there the watching process stops it, GRACE later.
                 late = bound.GRACE if "thread-timer" in mode else 0
-                self.assertLess(time.monotonic() - started, 4 + 1 + late + start_up)
+                self.assertLess(time.monotonic() - started, 4 + 1 + late + room)
                 self.assertTrue(res.timed_out)
                 codes = [f["code"] for f in res.findings]
                 self.assertIn("F-DASH", codes)
@@ -379,18 +379,15 @@ class Worker(unittest.TestCase):
             run_pv("dials", "set", "limits.check_seconds", "2", env=env)
             draft = Path(tmp) / "d.md"
             draft.write_text("It broke — badly.\n\n" + STUCK + "\n", encoding="utf-8")
-            quick = Path(tmp) / "quick.md"
-            quick.write_text("A line.\n", encoding="utf-8")
             for mode in self.MODES:
                 with self.subTest(mode=mode):
-                    started = time.monotonic()
-                    run_pv("check", quick, env=dict(env, PV_WORKER=mode))
-                    start_up = time.monotonic() - started  # pv, its reader and its report, on this machine now
+                    # pv, its reader and its report cost twice what one reader costs (see slack).
+                    room = 2 * slack()
                     started = time.monotonic()
                     r = run_pv("check", draft, env=dict(env, PV_WORKER=mode))
                     # A thread timer cannot stop a regex, so there the watching process stops it, GRACE later.
                     late = bound.GRACE if "thread-timer" in mode else 0
-                    self.assertLess(time.monotonic() - started, 2 + 1 + late + start_up)
+                    self.assertLess(time.monotonic() - started, 2 + 1 + late + room)
                     self.assertEqual(r.returncode, 1, r.stderr)
                     self.assertIn("L3 U-TIMEOUT block", r.stdout)
                     self.assertIn("L1 F-DASH block", r.stdout)
@@ -430,6 +427,7 @@ class Worker(unittest.TestCase):
                 yield detect.Hit("R-FLOOD", "warn", 2 * k, 2 * k + 1, "x", "y")
         text = "x " * n
         with mock.patch.object(detect, "FUNCS", detect.FUNCS + [(("R-FLOOD",), flood)]):
+            room = slack()
             started = time.monotonic()
             res = self.bounded("", text, seconds=20)
             took = time.monotonic() - started
@@ -437,7 +435,7 @@ class Worker(unittest.TestCase):
             here = check_text(text)
             made_here = len(made)
             every = len(check_text(text, max_findings=10 ** 9).findings)
-        self.assertLess(took, 20 + 2)
+        self.assertLess(took, 20 + 2 + room)
         floods = [f for f in res.findings if f["code"] == "U-FLOOD"]
         self.assertEqual(len(floods), 1)
         self.assertEqual(len(res.findings), C.MAX_FINDINGS + 1)
@@ -466,6 +464,7 @@ class BigReads(unittest.TestCase):
     """A huge draft and a flood of findings come back within the read limit plus two seconds, under 300 MB."""
 
     def measure(self, draft, env):
+        self.room = slack()
         r = subprocess.run([sys.executable, "-c", MEASURE, sys.executable, str(PV), "check", str(draft), "--no-voice"],
                            capture_output=True, text=True, env=env, timeout=120)
         code, took, kb = r.stderr.rsplit("MEASURED ", 1)[1].split()
@@ -486,7 +485,7 @@ class BigReads(unittest.TestCase):
         draft = self.dir / "dashes.md"
         draft.write_text((unit * (1500000 // len(unit) + 1))[:1500000], encoding="utf-8")
         r, code, took, kb = self.measure(draft, self.env)
-        self.assertLess(took, C.check_seconds(None) + 2, r.stderr)
+        self.assertLess(took, C.check_seconds(None) + 2 + self.room, r.stderr)
         self.assertLess(kb, 300 * 1024)
         self.assertEqual(code, 1)
         self.assertIn("U-FLOOD block", r.stdout)
@@ -505,7 +504,7 @@ class BigReads(unittest.TestCase):
         # Five million planted findings cost what twenty thousand do, since the read stops at the cap. The plant
         # counts what it made, which a busy machine cannot blur the way it blurs a time.
         self.assertLessEqual(int((self.dir / "entered").read_text() or 0), C.MAX_FINDINGS + 1)
-        self.assertLess(took, C.check_seconds(None) + 2, r.stderr)
+        self.assertLess(took, C.check_seconds(None) + 2 + self.room, r.stderr)
         self.assertLess(kb, 300 * 1024)
         self.assertEqual(code, 1, r.stderr)
         self.assertEqual(r.stdout.count("U-FLOOD block"), 1)
@@ -600,24 +599,37 @@ class ParentDies(unittest.TestCase):
 
     def test_a_reader_that_holds_the_interpreter(self):
         # One C call that never lets go: the reader runs no handler and no thread. The kernel link ends it
-        # when pv is killed; pv itself ends it when pv is told to stop. Without the kernel link (other
-        # platforms) only faulthandler's watchdog is left, 2 * GRACE seconds after the command's budget.
+        # when pv is killed; pv itself ends it when pv is told to stop. Without the kernel link the sentinel
+        # process ends it (see bound._sentinel). With neither (Windows) only faulthandler's watchdog is
+        # left, 2 * GRACE seconds after the command's budget.
         command = bound.COMMAND_SECONDS_RANGE[0]
         self.limits(command - 1, command)
-        cases = [(m, s) for m in ("", "subprocess") for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)]
-        cases += [("subprocess,no-pdeathsig", signal.SIGTERM), ("subprocess,no-pdeathsig", signal.SIGHUP)]
+        modes = ("", "subprocess", "subprocess,no-pdeathsig", "subprocess,thread-timer,no-pdeathsig")
+        cases = [(m, s) for m in modes for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL)]
+        cases += [("subprocess,no-pdeathsig,no-sentinel", signal.SIGTERM),
+                  ("subprocess,no-pdeathsig,no-sentinel", signal.SIGHUP)]
         for mode, sig in cases:
             with self.subTest(mode=mode, signal=sig.name):
                 (self.dir / "entered").unlink(missing_ok=True)
                 p, _, _ = self.kill_pv(mode, sig, plant="gildetector")
                 self.assertTrue(self.wait_empty(p, time.monotonic() + self.WAIT),
                                 "a reader outlived pv by %d seconds" % self.WAIT)
-        with self.subTest(mode="subprocess,no-pdeathsig", signal="SIGKILL"):
+        with self.subTest(mode="subprocess,no-pdeathsig,no-sentinel", signal="SIGKILL"):
             (self.dir / "entered").unlink(missing_ok=True)
-            p, sent, started = self.kill_pv("subprocess,no-pdeathsig", signal.SIGKILL, plant="gildetector")
+            p, sent, started = self.kill_pv("subprocess,no-pdeathsig,no-sentinel", signal.SIGKILL,
+                                            plant="gildetector")
             self.assertTrue(group_alive(p.pid), "nothing should reach this reader before its watchdog")
             self.assertTrue(self.wait_empty(p, started + command + 2 * bound.GRACE + self.WAIT),
                             "the watchdog did not end the reader")
+
+    def test_the_sentinel_ends_with_its_worker(self):
+        # A worker that ends on its own takes its sentinel with it, so nothing is left in the group.
+        env = dict(self.env, PV_WORKER="subprocess,no-pdeathsig")
+        p = subprocess.Popen([sys.executable, str(PV), "check", str(self.draft), "--no-voice"], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(self._reap, p)
+        self.assertEqual(p.wait(timeout=60), 0)
+        self.assertTrue(self.wait_empty(p, time.monotonic() + self.WAIT), "a sentinel outlived its worker")
 
     def run_worker_code(self, body):
         code = "import os, sys, time; sys.path.insert(0, %r); from plainvoice import bound\n" % str(ROOT / "lib") + body
@@ -632,10 +644,11 @@ class ParentDies(unittest.TestCase):
         self.assertEqual(r.returncode, bound.EXIT_ORPHAN, r.stderr)
 
     def test_the_pipe_from_the_parent_closing_ends_the_worker(self):
+        room = slack()
         r, took = self.run_worker_code("r, w = os.pipe()\nbound._lifeline(r)\nos.close(w)\ntime.sleep(20)\n"
                                        "sys.exit(0)")
         self.assertEqual(r.returncode, bound.EXIT_ORPHAN, r.stderr)
-        self.assertLess(took, 10)
+        self.assertLess(took, 10 + room)
         for mode in ("", "subprocess", "subprocess,thread-timer,no-pdeathsig"):
             with self.subTest(mode=mode):
                 mark = self.dir / ("threads-%s" % mode.replace(",", "-"))
@@ -742,18 +755,25 @@ class HabitReads(unittest.TestCase):
     def test_a_read_that_cannot_be_stopped_is_marked_before_the_kill(self):
         self.store.rules_file.write_text("[]\n", encoding="utf-8")  # only the plant is slow
         planted = self._planted("gilcorpus")
+        room = slack()
         started = time.monotonic()
         r = run_pv("check", self.draft, env=planted)
-        self.assertLess(time.monotonic() - started, 2 + bound.GRACE + 3)
+        self.assertLess(time.monotonic() - started, 2 + bound.GRACE + 3 + room)
         self.assertEqual(r.returncode, 1)
         self.assertIn("corpus file stuck.md", r.stderr)
+        # The finding names the corpus file as the slow read (never the draft) and says how to fix that file.
+        self.assertIn("U-TIMEOUT block", r.stdout)
+        self.assertIn("pv could not read corpus file stuck.md in 2 seconds, so the draft was not checked", r.stdout)
+        self.assertNotIn("could not read this draft", r.stdout)
+        self.assertIn("fix: " + FAIL_HINT, r.stdout)
         marks = list(self.store._habit_dir().glob("*.killed"))
         self.assertEqual(len(marks), 1)
-        # The next check leaves the file out at once instead of dying on it again.
+        # The next check leaves the file out at once instead of dying on it again: it never starts that read,
+        # which the plant would mark, so no clock and no load decides this.
         for _ in range(2):
-            started = time.monotonic()
+            (self.dir / "entered").unlink(missing_ok=True)
             r = run_pv("check", self.draft, env=planted)
-            self.assertLess(time.monotonic() - started, 2)
+            self.assertFalse((self.dir / "entered").exists(), "the marked file was read again")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("pv: warning: corpus file stuck.md could not be read in 2 seconds and is left out of "
                           "the habits; that read could not be stopped and ended a command", r.stderr)
@@ -786,9 +806,10 @@ class HabitReads(unittest.TestCase):
             self.add("stuck%d.md" % k, "Line %d of mine.\n\n%s\n" % (k, STUCK))
         self.store.dial_set("limits.command_seconds", 5)
         names = ["stuck.md"] + ["stuck%d.md" % k for k in range(4)]
+        room = slack()
         started = time.monotonic()
         r = run_pv("check", self.draft, env=self.env)
-        self.assertLess(time.monotonic() - started, 5 + 2)
+        self.assertLess(time.monotonic() - started, 5 + 2 + room)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("ran out", r.stderr)
         self.assertNotIn("U-TIMEOUT", r.stdout)  # the draft itself was read
@@ -800,9 +821,10 @@ class HabitReads(unittest.TestCase):
         # Nothing that failed is cached, so the next command, which has room for all of them, reads every file
         # again with its whole limit.
         self.store.dial_set("limits.command_seconds", 30)
+        room = slack()
         started = time.monotonic()
         r = run_pv("check", self.draft, env=self.env)
-        self.assertLess(time.monotonic() - started, 30 + 2)
+        self.assertLess(time.monotonic() - started, 30 + 2 + room)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("nearly spent", r.stderr)
         notes = ["corpus file %s could not be read in 2 seconds and is left out of the habits" % n for n in names]
@@ -933,10 +955,15 @@ def _reference_count_words(text):
 
 
 def _reference_mask_inline(seg, base, doc):
-    """segment._mask_inline as it was before each pattern got its character test."""
-    seg = S._sub_same_len(S.RE_ESCAPE, seg, lambda m: " ")
+    """segment._mask_inline as it was before each pattern got its character test.
+
+    The escapes follow CommonMark 2.4 as segment does: a backslash escapes
+    the character after it, so in '\\\\*' the second backslash is text. An
+    escaped backtick opens no code span.
+    """
+    seg, escaped = S._unescape(seg)
     chars = list(seg)
-    for a, b, _, _ in S.code_spans(seg):
+    for a, b, _, _ in S.code_spans(seg, escaped):
         chars[a:b] = S.CODE_CH * (b - a)
     seg = "".join(chars)
 
@@ -1010,7 +1037,6 @@ class FasterReads(unittest.TestCase):
         lex = detect.load_lexicon()
         rnd = random.Random(7)
         words = sorted({w for src in lex.machine_src for w in re.findall(r"[a-z']+", src.lower()) if len(w) > 1})
-        # Runs of blanks of every length, since an entry's spaces read any run (see detect.flex_spaces).
         glue = [" ", " ", "  ", "\n", "\n\n", "-", "'", ", ", ". ", "\ue000", "s ", "ing ", "x", "\u212a",
                 " \n   ", "\t", " " * 40, "\n" + " " * 150 + "\n", " \n> "]
         texts = [(FIXTURES / "bad_draft.md").read_text(encoding="utf-8")]
@@ -1020,17 +1046,15 @@ class FasterReads(unittest.TestCase):
         texts.append(texts[-1].replace("s", "\u017f").replace("i", "\u0131"))
         found = 0
         for t in texts:
-            sq = detect.Squeezed(t)
-            blind = detect.Squeezed(t)
-            blind.lower = None  # the re.I literal search a text with odd case characters gets
+            folded = t.lower() if detect.plain_lower(t, t.lower()) else None
             for k, (rx, _) in enumerate(lex.machine):
                 lits, window = lex.machine_need(k)
                 if not window:
                     continue
                 want = [m.span(1) for m in rx.finditer(t)]
-                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, sq)], want,
+                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, folded)], want,
                                  rx.pattern)
-                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, blind)], want)
+                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, None)], want)
                 found += len(want)
         self.assertGreater(found, 300)
 

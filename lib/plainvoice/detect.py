@@ -35,7 +35,7 @@ from dataclasses import replace as dc_replace
 from pathlib import Path
 
 from . import segment as _segment
-from .segment import CJK, MAX_UNIT, PLACEHOLDERS, Squeeze
+from .segment import CJK, MAX_UNIT, PLACEHOLDERS
 from .segment import _sentence_spans as seg_sentence_spans
 from .segment import count_words as seg_count_words
 
@@ -208,138 +208,8 @@ def load_lexicon(path=None):
     return _LEX_CACHE[key]
 
 
-def _space_at(src, i, verbose):
-    """The length of a literal space written at src[i] (' ' or an escaped one), or 0."""
-    if src[i] == " " and not verbose:
-        return 1
-    if src.startswith("\\ ", i):
-        return 2
-    return 0
-
-
-RE_COUNTED_QUANT = re.compile(r"\{\d*(?:,\d*)?\}")
-
-
-def _quantified(src, i):
-    """True when a quantifier starts at src[i]."""
-    return i < len(src) and (src[i] in "?*+" or bool(RE_COUNTED_QUANT.match(src, i)))
-
-
-def _class_end(src, i):
-    """The offset just past the character class that opens at src[i], or -1 when it never closes."""
-    j = i + 1
-    if src.startswith("^", j):
-        j += 1
-    if src.startswith("]", j):
-        j += 1
-    while j < len(src):
-        if src[j] == "\\":
-            j += 2
-            continue
-        if src[j] == "]":
-            return j + 1
-        j += 1
-    return -1
-
-
-def _flex_class(body, negated, quantified):
-    """A character class body with its literal space made to read any blank, or None to keep the class.
-
-    A class repeated by a quantifier takes \\s in place of the space, so a
-    run of blanks is read one character at a time. A class read once becomes
-    an alternation with \\s+, so one class still reads a whole run. A class
-    whose space is an end of a range is kept as it is.
-    """
-    atoms, j = [], 0
-    while j < len(body):
-        step = 2 if body[j] == "\\" else 1
-        atoms.append(body[j:j + step])
-        j += step
-    spaces = [k for k, a in enumerate(atoms) if a in (" ", "\\ ")]
-    if not spaces:
-        return None
-    for k in spaces:
-        if (k + 1 < len(atoms) - 1 and atoms[k + 1] == "-") or (k >= 2 and atoms[k - 1] == "-"):
-            return None
-    rest = "".join(a for k, a in enumerate(atoms) if k not in spaces)
-    if rest[:1] == "]":
-        rest = "\\" + rest
-    if negated or quantified:
-        return "[" + ("^" if negated else "") + "\\s" + rest + "]"
-    if rest[:1] == "^":
-        rest = "\\" + rest
-    return "(?:[" + rest + "]|\\s+)" if rest else "\\s+"
-
-
-def flex_spaces(src, verbose=False):
-    """The pattern src with every literal space made to read any run of blanks.
-
-    A pattern for prose writes a space where words meet. Wrapped text meets
-    them across a line break, a tab or an indent, so 'a testament to' read
-    over 'a testament' at a line end and 'to' on the next line has to match
-    the same. A run of literal spaces becomes \\s+, a space with a quantifier
-    of its own becomes (?:\\s+) with that quantifier and a class holding a
-    space gets \\s (see _flex_class). Inside a lookbehind nothing changes,
-    since a lookbehind must keep a fixed width. In verbose mode only an
-    escaped space is literal, so only that one changes.
-    """
-    out, i, n = [], 0, len(src)
-    behind = []  # one flag per open group, True for a lookbehind
-    while i < n:
-        c = src[i]
-        if c == "[":
-            j = _class_end(src, i)
-            if j < 0:
-                out.append(src[i:])
-                break
-            negated = src.startswith("^", i + 1)
-            body = src[i + 1 + negated:j - 1]
-            new = None if any(behind) else _flex_class(body, negated, _quantified(src, j))
-            out.append(src[i:j] if new is None else new)
-            i = j
-            continue
-        k = _space_at(src, i, verbose)
-        if k and not any(behind):
-            run = 0
-            while i < n and _space_at(src, i, verbose):
-                i += _space_at(src, i, verbose)
-                run += 1
-            if _quantified(src, i):
-                out.append("\\s+" if run > 1 and src[i] in "?*" else "(?:\\s+)")
-                if run > 1 and src[i] in "?*":
-                    i += 1
-                    while i < n and src[i] in "?+":
-                        i += 1
-            else:
-                out.append("\\s+")
-            continue
-        if c == "\\":
-            out.append(src[i:i + 2])
-            i += 2
-            continue
-        if c == "(":
-            behind.append(src.startswith("(?<=", i) or src.startswith("(?<!", i))
-        elif c == ")" and behind:
-            behind.pop()
-        out.append(c)
-        i += 1
-    return "".join(out)
-
-
-def flex_compile(src, flags=0):
-    """re.compile of flex_spaces(src)."""
-    return re.compile(flex_spaces(src, bool(flags & re.X)), flags)
-
-
-def _wb_source(frag, flex=True):
-    """A lexicon fragment with word boundaries, as the source of a case-blind pattern.
-
-    The fragment's spaces read any run of blanks (see flex_spaces). With
-    flex False they stay single spaces, which is the form literal_window
-    measures.
-    """
-    if flex:
-        frag = flex_spaces(frag)
+def _wb_source(frag):
+    """A lexicon fragment with word boundaries, as the source of a case-blind pattern."""
     if frag.startswith("^"):
         return r"^[\s\"'(\[]*(" + frag[1:] + r")(?![\w'-])"
     return r"(?<![\w'\ue000\ue001-])(" + frag + r")(?![\w'-])"
@@ -444,14 +314,6 @@ def _assert_width(tree):
 _REPEAT_OPS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
 
 
-def _is_blank_run(op, av):
-    """True for the parsed form of \\s+, which flex_spaces writes where a pattern has a space."""
-    if str(op) != "MAX_REPEAT" or av[0] != 1 or av[1] != _sre_parse.MAXREPEAT or len(av[2]) != 1:
-        return False
-    iop, iav = av[2][0]
-    return str(iop) == "IN" and len(iav) == 1 and str(iav[0][0]) == "CATEGORY" and str(iav[0][1]) == "CATEGORY_SPACE"
-
-
 def _needed(tree):
     """A set of literals one of which every match of a parsed pattern contains, or None.
 
@@ -468,10 +330,6 @@ def _needed(tree):
             if len(c) == 1:
                 run += c
                 continue
-        if _is_blank_run(op, av):
-            # \s+ reads as one space in the squeezed text a literal is looked for in (see Squeezed).
-            run += " "
-            continue
         if run:
             found.append((run,))
             run = ""
@@ -564,71 +422,38 @@ def has_any(text, lower, lits):
     return any(re.search(re.escape(x), text, re.I) for x in lits)
 
 
-def windowed_finditer(rx, text, lits, window, squeezed=None):
+def windowed_finditer(rx, text, lits, window, lower=None):
     """The matches of rx in text, the same as rx.finditer(text), read only near each copy of a literal.
 
-    squeezed is Squeezed(text) when the caller has it. See Squeezed.finditer.
+    lits are lowercase literals one of which every match contains (see
+    required_any). lower is text.lower() when plain_lower holds for it, or
+    None. width and ahead come from literal_window. A match is at most width long and contains a copy of
+    lit, so it lies inside the window of width characters on each side of
+    that copy. Windows that overlap are merged. Inside a window rx sees the
+    same text as in the whole string: a lookbehind reads before the start
+    position and the scan stops ahead characters past the window, which is
+    as far as any lookaround or anchor reads. A match that starts in one
+    window always ends in it, so the scan of the windows in order finds
+    exactly the matches of one scan over the whole text.
     """
-    return (squeezed or Squeezed(text)).finditer(rx, lits, window)
-
-
-RE_ANY_BLANKS = re.compile(r"\s+")
-
-
-class Squeezed:
-    """A text with every run of blanks read as one space, for looking up the literals of patterns.
-
-    flat is text with each run of blanks (one or more) replaced by one space,
-    so an offset in flat is the squeezed offset of Squeeze. A pattern whose
-    spaces read any run (see flex_spaces) has literals with single spaces,
-    and flat holds a copy of such a literal wherever text holds a match.
-    """
-
-    def __init__(self, text):
-        self.text = text
-        self.flat = RE_ANY_BLANKS.sub(" ", text)
-        low = self.flat.lower()
-        self.lower = low if plain_lower(self.flat, low) else None
-        self.sq = Squeeze(text)
-
-    def has_any(self, lits):
-        return has_any(self.flat, self.lower, lits)
-
-    def finditer(self, rx, lits, window):
-        """The matches of rx in text, the same as rx.finditer(text), read only near each copy of a literal.
-
-        lits are lowercase literals one of which every match contains (see
-        required_any), found in flat. width and ahead come from
-        literal_window, measured with each run of blanks as one character, as
-        flat measures. A match is at most width long there and contains a copy
-        of a literal, so it lies inside the window of width characters on each
-        side of that copy. Windows that overlap are merged. Inside a window rx
-        sees the same text as in the whole string: a lookbehind reads before
-        the start position and the scan stops ahead characters past the
-        window, which is as far as any lookaround or anchor reads. A match
-        that starts in one window always ends in it, so the scan of the
-        windows in order finds exactly the matches of one scan over the whole
-        text.
-        """
-        width, ahead = window
-        if isinstance(lits, str):
-            lits = (lits,)
-        copies = sorted((p, p + len(x)) for x in lits for p in _copies(self.flat, self.lower, x))
-        sq, text = self.sq, self.text
-        n = len(text)
-        spans = []
-        for p, q in copies:
-            a, b = sq.lo(p - width), sq.hi(q + width)
-            if spans and a <= spans[-1][1]:
-                if b > spans[-1][1]:
-                    spans[-1][1] = b
-            else:
-                spans.append([a, b])
-        for a, b in spans:
-            for m in rx.finditer(text, a, min(n, sq.hi(sq.at(b) + ahead))):
-                if m.start() >= b:
-                    break
-                yield m
+    width, ahead = window
+    if isinstance(lits, str):
+        lits = (lits,)
+    copies = sorted((p, p + len(x)) for x in lits for p in _copies(text, lower, x))
+    spans = []
+    for p, q in copies:
+        a, b = max(0, p - width), q + width
+        if spans and a <= spans[-1][1]:
+            if b > spans[-1][1]:
+                spans[-1][1] = b
+        else:
+            spans.append([a, b])
+    n = len(text)
+    for a, b in spans:
+        for m in rx.finditer(text, a, min(n, b + ahead)):
+            if m.start() >= b:
+                break
+            yield m
 
 
 class Lexicon:
@@ -637,7 +462,6 @@ class Lexicon:
         # The machine entries are compiled when a draft first needs one (see machine_rx). Compiling all
         # of them up front cost more than reading a short draft.
         self.machine_src = []
-        self.machine_raw = []  # each entry with single spaces, which is what literal_window measures
         self.machine_sev = []
         self.machine_lit = []
         self._machine_rx = {}
@@ -646,24 +470,23 @@ class Lexicon:
         for e in data.get("machine", []):
             frag = e["re"] if isinstance(e, dict) else e
             self.machine_src.append(_wb_source(frag))
-            self.machine_raw.append(_wb_source(frag, flex=False))
             self.machine_sev.append(e.get("severity") if isinstance(e, dict) else None)
             self.machine_lit.append(required_literal(frag.lstrip("^")))
         sp = sorted(data.get("signposts", []), key=len, reverse=True)
-        self.signpost = flex_compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
-                                     + r")(?![\w'-])", re.I)
+        self.signpost = re.compile(r"^[\s\"'(\[]*(" + "|".join(re.escape(s) for s in sp)
+                                   + r")(?![\w'-])", re.I)
         # Every entry opens with a letter. The lookahead turns every other position away at once.
-        self.animate = flex_compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
-                                    + r")(?![\w'-])", re.I)
+        self.animate = re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + "|".join(data.get("animate", []))
+                                  + r")(?![\w'-])", re.I)
         base = "|".join(data.get("animate_after_aux", []))
-        self.animate_aux = flex_compile(
+        self.animate_aux = re.compile(
             r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(?:do|does|did|doesn't|don't|didn't|won't|will|would|wouldn't|can|can't|"
             r"cannot|could|couldn't|should|shouldn't|may|might|must|never|always|really|actually|"
             r"still|also|just|to)\s+(?:not\s+|really\s+|actually\s+|even\s+|truly\s+){0,4}(" + base
             + r")(?![\w'-])", re.I)
         self.persons = set(data.get("person_nouns", []))
         self.abstractions = set(data.get("abstractions", []))
-        self.verdicts = [flex_compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
+        self.verdicts = [re.compile(r"(?=[^\W\d_])(?<![\w'\ue000\ue001-])(" + v + r")[\s\"')\]*_.!?]*$", re.I)
                          for v in data.get("verdicts", [])]
         self.number_words = set(data.get("number_words", []))
         spell = data.get("spelling", {})
@@ -702,7 +525,7 @@ class Lexicon:
                 lits = (self.machine_lit[order],)
             window = None
             if lits and not src.startswith("^"):
-                window = literal_window(self.machine_raw[order], re.I)
+                window = literal_window(src, re.I, tree)
             self._windows[order] = (lits, window)
         return self._windows[order]
 
@@ -848,9 +671,11 @@ def prose_view(doc):
 class Ctx:
     """Everything a detector needs: the doc, merged dials, lexicon, rules and voice data.
 
-    doc is the prose view (see prose_view) and full the whole document. The
-    floor rules read full through funits and fm, every other detector reads
-    doc through units and m.
+    full is the reading view of the document (segment.ReadingDoc), where a
+    wrapped block reads as the block on one line. doc is its prose view (see
+    prose_view). Every offset a detector reports is into full. The floor
+    rules read full through funits and fm, every other detector reads doc
+    through units and m.
 
     The habits argument is the profile of the author's own confirmed corpus
     (see voice.Store.habit_profile), or None. With include_quotes the
@@ -859,6 +684,7 @@ class Ctx:
 
     def __init__(self, doc, dials, lexicon=None, rules=(), voice_metrics=None, habits=None,
                  include_quotes=False):
+        doc = doc.reading  # every offset a detector sees is into the reading view (see segment.ReadingDoc)
         self.full = doc
         self.doc = prose_view(doc)
         self.dials = dials
@@ -1004,7 +830,7 @@ def _sev_ok(sev):
 
 # Floor ---------------------------------------------------------------
 
-RE_ATTR = [flex_compile(p, re.I) for p in (
+RE_ATTR = [re.compile(p, re.I) for p in (
     # A trailer is one short line; the bound keeps a line of repeated trailers linear.
     r"co-authored-by:[^\n]{0,200}?\b(?:claude|anthropic|gpt|openai|copilot|gemini|grok|chatgpt|llm|ai)\b",
     r"\bgenerated\s+(?:with|by|using|via)\s+\W*(?:claude|chatgpt|gpt[-\w.]*|openai|copilot|gemini|grok|"
@@ -1430,7 +1256,7 @@ def d_runs(ctx):
                           whole=True)
 
 
-RE_SPLIT_OPEN = flex_compile(r"^[\s\"'(*_]*(?:It|That|This|They|These|Those|Neither|Both|Each|Such|"
+RE_SPLIT_OPEN = re.compile(r"^[\s\"'(*_]*(?:It|That|This|They|These|Those|Neither|Both|Each|Such|"
                            r"The same)(?![\w-])")
 
 
@@ -1560,7 +1386,7 @@ def d_sochain(ctx):
             mt = ctx.m(u)
             n = (1 if RE_SO_START.match(mt) else 0) + len(RE_SO_MID.findall(mt))
             hits.extend([u] * n)
-        if len(hits) >= limit:
+        if hits and len(hits) >= limit:  # a limit of 0 still needs a join to point at
             yield ctx.hit("R-SOCHAIN", sev, hits[0].start, hits[-1].end,
                           "%d 'so' joins in one paragraph" % len(hits),
                           "keep the one that carries the cause; restate the rest", whole=True)
@@ -2377,18 +2203,19 @@ def d_machine(ctx):
         texts.append(ctx.m(u))
         pos += len(texts[-1]) + len(sep)
     joined = sep.join(texts)
+    lower = joined.lower()
     covered = bytearray(len(ctx.doc.masked) + 1)
     found = []
-    squeezed = Squeezed(joined)
+    folded = lower if plain_lower(joined, lower) else None
     lex = ctx.lex
     for order, own in enumerate(lex.machine_sev):
         lits, window = (), None
         if ctx.lex.prefilter:
             lit = ctx.lex.machine_lit[order]
-            if lit and not squeezed.has_any((lit,)):
+            if lit and not has_any(joined, folded, (lit,)):
                 continue  # the entry cannot match without its literal
             lits, window = ctx.lex.machine_need(order)
-            if not lit and lits and not squeezed.has_any(lits):
+            if not lit and lits and not has_any(joined, folded, lits):
                 continue
         sev = ctx.severity("L-MACHINE", own or default)
         if not _sev_ok(sev):
@@ -2398,7 +2225,7 @@ def d_machine(ctx):
             hits = [(k, m) for k, mt in enumerate(texts) for m in [rx.match(mt)] if m]
         else:
             hits = []
-            scan = squeezed.finditer(rx, lits, window) if window else rx.finditer(joined)
+            scan = windowed_finditer(rx, joined, lits, window, folded) if window else rx.finditer(joined)
             for m in scan:
                 k = bisect.bisect_right(starts, m.start(1)) - 1
                 if m.end(1) <= starts[k] + len(texts[k]):
@@ -3435,8 +3262,8 @@ def rule_pattern(p):
         return None
     if key not in _RULE_CACHE:
         try:
-            _RULE_CACHE[key] = flex_compile(p["regex"], _rule_flags(p.get("flags")))
-        except (re.error, TypeError):
+            _RULE_CACHE[key] = re.compile(p["regex"], _rule_flags(p.get("flags")))
+        except (re.error, TypeError, OverflowError, RecursionError, ValueError):
             _RULE_CACHE[key] = None
     return _RULE_CACHE[key]
 

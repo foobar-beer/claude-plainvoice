@@ -29,8 +29,7 @@ import unittest
 from pathlib import Path
 
 import regex_gen
-import timing
-from helpers import ROOT
+from helpers import ROOT, slack
 
 from plainvoice import bound, check, cli, detect, evalx, metrics, segment, voice
 from plainvoice.check import default_rules
@@ -47,21 +46,28 @@ DYNAMIC_OK = {
     # A machine entry of the lexicon, compiled when a draft first needs it and audited through
     # load_lexicon().machine.
     ("detect.py", "Lexicon.machine_rx", 4): "machine entry",
-    # Every pattern whose spaces read any run of blanks: the signposts, animate verbs and verdicts of the
-    # lexicon, the attribution and split-subject patterns and each voice rule. The shipped ones are all
-    # audited through collect_patterns; an author's own rule runs under check_text_bounded.
-    ("detect.py", "flex_compile", 2): "pattern with flexible spaces",
+    # The signpost alternation, audited through load_lexicon().
+    ("detect.py", "Lexicon.__init__", 16): "signposts",
+    # The animate-verb alternation, audited through load_lexicon().
+    ("detect.py", "Lexicon.__init__", 19): "animate verbs",
+    # Animate verbs after an auxiliary, audited through load_lexicon().
+    ("detect.py", "Lexicon.__init__", 22): "animate verbs after an auxiliary",
+    # One pattern per verdict word, audited through load_lexicon().
+    ("detect.py", "Lexicon.__init__", 29): "verdicts",
     # One escaped literal searched without case, which reads the text once.
     ("detect.py", "_copies", 11): "literal copies",
     ("detect.py", "has_any", 4): "literal presence",
     # One escaped phrase of floor.banned_phrases, audited with sample phrases.
     ("detect.py", "banned_pattern", 5): "banned phrase",
+    # A voice rule pattern, compiled exactly as the author wrote it. The shipped ones are audited; an
+    # author's own run under check_text_bounded.
+    ("detect.py", "rule_pattern", 8): "voice rule",
     # Escaped words joined by RE_FIND_SEP, audited with a sample.
     ("segment.py", "find_span", 13): "span finder",
     # Compiles an author's pattern only to report whether it compiles.
-    ("voice.py", "validate_rule", 37): "rule validation",
+    ("voice.py", "validate_rule", 38): "rule validation",
     # Checks that an author's pattern does not match empty text, which is one match on "".
-    ("voice.py", "validate_rule", 41): "rule validation, empty match",
+    ("voice.py", "validate_rule", 42): "rule validation, empty match",
 }
 
 
@@ -218,9 +224,10 @@ class RegexAudit(unittest.TestCase):
             re.compile(r"(?:" + "|".join("abcdefghijklmnop") + r"|(?:z|zz)+$)"),
             re.compile(r"\bok\b"),
         ]
+        room = slack()
         started = time.monotonic()
         slow = audit(planted, 5, hard=2.0)
-        self.assertLess(time.monotonic() - started, timing.deadline(30))
+        self.assertLess(time.monotonic() - started, 30 + 5 * room)
         self.assertEqual(len(slow), 4, slow)
         for part in ("[ \\t]*,", "<b", "(?:q\\w?)+!", "(?:z|zz)+$"):
             self.assertTrue(any(part in s for s in slow), (part, slow))

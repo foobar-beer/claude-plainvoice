@@ -2,8 +2,8 @@
 
 check_text reads a draft in the calling process and has no time bound. A
 backtracking regex engine cannot be proven linear by testing, so pv itself
-never relies on that. check_text_bounded reads under limits.check_seconds,
-and every read a pv command makes goes through it or through bound.Read
+never relies on that. check_text_bounded reads under limits.check_seconds.
+Every read a pv command makes goes through it or through bound.Read
 (bound describes exactly what the limits guarantee). A draft that cannot be
 read in time gets one U-TIMEOUT block finding and cannot pass.
 """
@@ -77,29 +77,19 @@ def excerpt_span(doc, h):
         b = max(b, h.end)
     else:
         a, b = u.start, max(u.end, h.end)
-    # Lengths are measured with every run of blanks as one character (see segment.Squeeze), so a draft
-    # wrapped at any width gets the excerpt of the same draft on one line.
-    sq = doc.squeeze
-    if sq.at(b) - sq.at(a) <= EXCERPT_MAX:
+    # doc is the reading view (see segment.ReadingDoc), where a wrapped block is the block on one line, so
+    # the window is the same at any width.
+    if b - a <= EXCERPT_MAX:
         return a, b
-    hs, he = sq.at(h.start), sq.at(h.end)
-    pad = max(0, (EXCERPT_MAX - (he - hs)) // 2)
-    s0, e0 = sq.lo(hs - pad), sq.hi(he + pad)
-    s = max(a, s0)
-    e = min(b, max(h.end, sq.hi(sq.at(s) + EXCERPT_MAX)))
+    span = h.end - h.start
+    pad = max(0, (EXCERPT_MAX - span) // 2)
+    s = max(a, h.start - pad)
+    e = min(b, max(h.end, s + EXCERPT_MAX))
     src = doc.source
-    while s > a and not src[s - 1].isspace() and s > s0 - 15:
+    while s > a and not src[s - 1].isspace() and s > h.start - pad - 15:
         s -= 1
-    while e < b and not src[e].isspace() and e < e0 + 15:
+    while e < b and not src[e].isspace() and e < h.end + pad + 15:
         e += 1
-    # A cut never starts or ends inside the markup between two lines of a block, such as a quote's '>'.
-    gaps = doc.gaps
-    i = bisect.bisect_right(gaps, (s, len(src) + 1)) - 1
-    if i >= 0 and gaps[i][0] <= s < gaps[i][1]:
-        s = min(gaps[i][1], e)
-    i = bisect.bisect_left(gaps, (e, -1)) - 1
-    if i >= 0 and gaps[i][0] < e <= gaps[i][1]:
-        e = max(gaps[i][0], s)
     return s, e
 
 
@@ -121,31 +111,30 @@ def display_excerpt(excerpt):
     return visible(ex), cut
 
 
-# The largest draft pv reads, in bytes. piece.MAX_FILE_BYTES holds briefs and artifacts to the same cap.
-MAX_DRAFT_BYTES = 10 * 1024 * 1024
+MAX_DRAFT_BYTES = 64 << 20  # far past any draft; a larger file or an endless device is no draft
 
 
-def read_draft(path):
+def read_draft(path, limit=MAX_DRAFT_BYTES):
     """Read a draft as UTF-8 with its line endings kept and a leading BOM dropped.
 
     Returns (text, sha256 of the file bytes). Keeping CRLF means every excerpt
-    is a literal substring of the file. The hash is the file's own.
+    is a literal substring of the file. The hash is the file's own. At most
+    limit bytes are read, so a named pipe or a device such as /dev/zero
+    costs at most that much memory; a longer input is refused. Opening a
+    named pipe waits for its writer, so a pv command reads a draft under its
+    time limits (see bound.run_read).
     """
+    import os
     import stat
-    from pathlib import Path
     from .voice import PvError
-    p = Path(path)
     try:
-        # A device, a FIFO or a file over the cap is refused before a byte is read, so /dev/zero cannot fill memory.
-        st = p.stat()
+        st = os.stat(path)
         if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(path)
-        if not stat.S_ISREG(st.st_mode):
-            raise PvError("cannot read %s (not a regular file)" % path)
-        if st.st_size > MAX_DRAFT_BYTES:
-            raise PvError("cannot read %s (it holds %d bytes, more than the %d MB pv reads)"
-                          % (path, st.st_size, MAX_DRAFT_BYTES // (1024 * 1024)))
-        raw = p.read_bytes()
+            raise PvError("%s is a directory, not a file" % path)
+        if stat.S_ISREG(st.st_mode) and st.st_size > limit:
+            raise PvError("%s is %d bytes; pv reads a draft of at most %d bytes" % (path, st.st_size, limit))
+        with open(path, "rb") as fh:
+            raw = fh.read(limit + 1)
     except FileNotFoundError:
         raise PvError("no such file %s" % path)
     except IsADirectoryError:
@@ -154,6 +143,8 @@ def read_draft(path):
         raise PvError("cannot read %s (permission denied)" % path)
     except OSError as e:
         raise PvError("cannot read %s (%s)" % (path, e.strerror or e))
+    if len(raw) > limit:
+        raise PvError("%s holds more than %d bytes; pv reads a draft of at most that" % (path, limit))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -324,9 +315,13 @@ def _group_findings(text, doc, ctx, group, lines, habits_for):
         if lines and (end_line < lines[0] or line > lines[1]):
             continue
         xs, xe = excerpt_span(doc, h)
-        # Offsets are into the normalized text; the finding reports the file's own.
+        # Offsets are into the reading view; the finding reports the file's own.
         xs, xe = doc.to_orig(xs), doc.to_orig_end(xe)
-        out.append(((h.start, h.code, h.end), h, {
+        start, end = doc.to_orig(h.start), doc.to_orig_end(h.end)
+        key = (h.start, h.code, h.end)
+        # The hit itself goes back to the segmented draft, which is the doc a CheckResult holds.
+        h.start, h.end = doc.to_src(h.start), max(doc.to_src(h.start), doc.to_src_end(h.end))
+        out.append((key, h, {
             "id": None,
             "instrument": "check",
             "code": h.code,
@@ -337,8 +332,8 @@ def _group_findings(text, doc, ctx, group, lines, habits_for):
             "excerpt": text[xs:xe],
             "message": h.message,
             "fix_hint": h.fix_hint,
-            "start": doc.to_orig(h.start),
-            "end": doc.to_orig_end(h.end),
+            "start": start,
+            "end": end,
         }))
     return out
 
@@ -373,17 +368,18 @@ def check_text(text, dials=None, rules=None, voice_metrics=None, only=None, line
     merged = deep_merge(default_dials(), dials or {})
     rules = default_rules() if rules is None else rules
     ctx = Ctx(doc, merged, lexicon, rules, voice_metrics, habits, include_quotes)
+    view = ctx.full  # the reading view, which every hit's offsets are into
     parts = []
 
     def group_done(group):
-        part = _group_findings(text, doc, ctx, group, lines, habits_for)
+        part = _group_findings(text, view, ctx, group, lines, habits_for)
         parts.extend(part)
         if _on_part is not None and part:
             _on_part(part)
     cap = MAX_FINDINGS if max_findings is None else max_findings
     flood = run_detectors(ctx, only, on_group=group_done, limit=cap)
     if flood.dropped:
-        line = doc.line_of(flood.first_dropped)
+        line = view.line_of(flood.first_dropped)
         a, b = _line_span(text, line)
         msg = ("pv kept %s findings and stopped reading at the next one, at line %d; the draft may hold many "
                "more" % (format(cap, ","), line))
@@ -406,7 +402,8 @@ def command_seconds(dials=None):
 
 
 def _limit(dials, key, fallback, rng):
-    v = (dials or {}).get("limits", {}).get(key) if isinstance(dials, dict) else None
+    lim = dials.get("limits") if isinstance(dials, dict) else None
+    v = lim.get(key) if isinstance(lim, dict) else None
     if v is None:
         v = default_dials().get("limits", {}).get(key, fallback)
     if isinstance(v, bool) or not isinstance(v, (int, float)):

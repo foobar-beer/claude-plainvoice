@@ -9,8 +9,12 @@ command line never does its work in the process the user started. What the limit
    pv launcher began, plus GRACE seconds for the worker to finish its own
    report. pv then prints one line naming what was being read (with the
    file and the line when they are known). It exits 1 for a check-like
-   command (pv check, pv voice validate) and 2 for any other. A command never exits
-   0 after a read in it ran out of time or failed.
+   command (pv check, pv voice validate) once it had read the file it
+   checks. It exits 2 for any other or when it never got that file. A command
+   never exits 0 after the read of its own input (the draft, the file it
+   was given) ran out of time or failed. A corpus file of the voice is
+   different (point 2). It is left out with a warning and the command
+   keeps the exit code of what it did read, so pv check can exit 0.
 2. Each read inside a command (a draft, a corpus file, an eval item) may take
    limits.check_seconds (default 20) or what is left of the command, if that
    is less. At that point the worker interrupts itself and keeps what the
@@ -26,11 +30,18 @@ command line never does its work in the process the user started. What the limit
    limit. The report then comes from the watching process and holds the
    findings the worker had sent.
 3. The worker dies with the process that started it. On Linux the kernel
-   kills it when that process dies (PR_SET_PDEATHSIG). On every platform the
-   worker looks at its parent at least once every TICK seconds, ends when
-   the pipe from its parent closes and stops itself 2 * GRACE seconds after
-   its whole budget no matter what it is doing (faulthandler's watchdog,
-   which needs no interpreter lock).
+   kills it when that process dies (PR_SET_PDEATHSIG). Where there is no
+   such link but there is fork (macOS, the BSDs), the worker forks a small
+   sentinel process that kills it as soon as the pipe from its parent
+   closes, so a worker inside a long C call dies with its parent there too.
+   On every platform the worker looks at its parent at least once every
+   TICK seconds, ends when the pipe from its parent closes and stops itself
+   2 * GRACE seconds after its whole budget no matter what it is doing
+   (faulthandler's watchdog, which needs no interpreter lock). On Windows,
+   which has neither the link nor fork, a worker that holds the interpreter
+   in one C call when its parent is killed outright therefore runs on until
+   limits.command_seconds plus 2 * GRACE seconds. A parent that is told to
+   stop (Ctrl-C, a terminate signal) still ends its worker at once.
 4. Outside the command line, check.check_text_bounded runs a read in a
    worker of its own under the same rules, so a library caller gets the
    bound too.
@@ -41,7 +52,8 @@ process runs no other thread, else a fresh interpreter started as
 and answers in JSON lines. PV_WORKER=subprocess forces the second kind.
 PV_WORKER=subprocess,thread-timer,no-pdeathsig also swaps the signal timer
 for a thread and leaves out the kernel link, so a test can run the paths
-other platforms take on this machine.
+other platforms take on this machine (the sentinel of point 3 included).
+Adding no-sentinel leaves the sentinel out too, as on Windows.
 """
 
 import faulthandler
@@ -440,22 +452,74 @@ def read_mark(path):
             m = json.load(fh)
     except (OSError, ValueError):
         return None
-    if not isinstance(m, dict) or not isinstance(m.get("at"), (int, float)):
+    if not isinstance(m, dict) or not isinstance(m.get("at"), (int, float)) or isinstance(m["at"], bool):
         return None
-    return m if time.time() - m["at"] < MARK_DAYS * 86400 else None
+    # A mark from the future (a clock set back, a copied home directory) is as stale as an old one.
+    return m if 0 <= time.time() - m["at"] < MARK_DAYS * 86400 else None
 
 
 def _die_with_parent(parent, fl):
-    """Ask the kernel to kill this process when its parent dies (Linux), then check the parent is still there."""
+    """Ask the kernel to kill this process when its parent dies (Linux), then check the parent is still there.
+
+    Returns True when the kernel took the request.
+    """
+    linked = False
     if sys.platform.startswith("linux") and "no-pdeathsig" not in fl:
         try:
             import ctypes
             libc = ctypes.CDLL(None, use_errno=True)
-            libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+            linked = libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0  # PR_SET_PDEATHSIG
         except (OSError, AttributeError):
             pass
     if os.name == "posix" and os.getppid() != parent:
         os._exit(EXIT_ORPHAN)
+    return linked
+
+
+_SENTINEL = []  # the write end of the pipe the sentinel watches, held open until this worker ends
+
+
+def _sentinel(life_fd, out_fd):
+    """Fork a process that kills this worker when the pipe from its parent closes, where fork exists.
+
+    It stands in for the kernel link on a system without one (see point 3
+    of this module's docstring). The worker's own lifeline is a thread, which
+    cannot run while a long C call holds the interpreter. The sentinel is a
+    process of its own and never needs that lock. It ends as soon as the
+    worker does, because then the pipe from the worker closes too. Call it
+    while this process runs no other thread.
+    """
+    if not hasattr(os, "fork") or life_fd is None:
+        return
+    r, w = os.pipe()
+    worker = os.getpid()
+    try:
+        pid = os.fork()
+    except OSError:
+        os.close(r)
+        os.close(w)
+        return
+    if pid:
+        os.close(r)
+        _SENTINEL.append(w)
+        return
+    try:
+        import select
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # it lives exactly as long as the worker
+        os.close(w)
+        os.close(out_fd)  # the watching process must see the worker's output end when the worker ends
+        while True:
+            ready = select.select([life_fd, r], [], [])[0]
+            if r in ready:
+                break  # the worker ended
+            if not os.read(life_fd, 4096):
+                if os.getppid() == worker:
+                    os.kill(worker, signal.SIGKILL)
+                break
+    except BaseException:  # noqa: BLE001, the sentinel never runs anything of the worker's
+        pass
+    finally:
+        os._exit(0)
 
 
 def _lifeline(fd):
@@ -528,7 +592,8 @@ def serve(job, out_fd, life_fd, record=None):
     code = EXIT_CRASH
     try:
         fl = set(job.get("flags") or ())
-        _die_with_parent(job["parent"], fl)
+        if not _die_with_parent(job["parent"], fl) and "no-sentinel" not in fl:
+            _sentinel(life_fd, out_fd)
         devnull = open(os.devnull, "w")
         deadline = _deadline(job)
         faulthandler.dump_traceback_later(max(0.0, deadline - time.monotonic()) + 2 * GRACE, exit=True,

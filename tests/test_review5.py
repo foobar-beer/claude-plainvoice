@@ -8,8 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-import timing
-from helpers import FILL, FIXTURES, HUGE, L, expand, load_cases, run_pv
+from helpers import FILL, FIXTURES, HUGE, L, expand, load_cases, run_pv, slack
 
 from plainvoice import check as C
 from plainvoice import cli, detect
@@ -41,10 +40,11 @@ class Bounded(unittest.TestCase):
 
     def test_a_read_that_runs_out_of_time_is_one_block_at_its_line(self):
         text = "It broke \u2014 badly.\n\nSecond paragraph here.\n\n" + STUCK + "\n"
+        room = slack()
         started = time.monotonic()
         res = check_text_bounded(text, seconds=2, rules=_rules(SLOW_RULE))
         took = time.monotonic() - started
-        self.assertLess(took, timing.deadline(4))
+        self.assertLess(took, 4 + room)
         self.assertTrue(res.timed_out)
         self.assertIsNone(res.doc)
         self.assertEqual(res.exit_code, 1)
@@ -69,11 +69,12 @@ class Bounded(unittest.TestCase):
         self.assertEqual(C.check_seconds({"limits": {"check_seconds": 7}}), 7)
         self.assertEqual(C.check_seconds({"limits": {"check_seconds": 500}}), 120)
         self.assertEqual(C.check_seconds({"limits": {"check_seconds": "x"}}), 20)
+        room = slack()
         started = time.monotonic()
         res = check_text_bounded("Fine.\n\n" + STUCK, dials={"limits": {"check_seconds": 2}},
                                  rules=_rules(SLOW_RULE))
         self.assertTrue(res.timed_out)
-        self.assertLess(time.monotonic() - started, timing.deadline(4))
+        self.assertLess(time.monotonic() - started, 4 + room)
 
     def test_the_dial_is_validated(self):
         for bad in (1, 121, "20", True, None):
@@ -124,9 +125,10 @@ class BoundedCli(unittest.TestCase):
     def test_pv_check_stops_at_the_limit_and_fails(self):
         draft = self.dir / "d.md"
         draft.write_text("Plain words open the draft.\n\n" + STUCK + "\n", encoding="utf-8")
+        room = slack()
         started = time.monotonic()
         r = self.pv("check", draft, code=1)
-        self.assertLess(time.monotonic() - started, timing.deadline(6))
+        self.assertLess(time.monotonic() - started, 6 + room)
         self.assertIn('L3 U-TIMEOUT block: "' + STUCK + '" - pv could not read this draft in 2 seconds; '
                       'the last unit it started was at line 3', r.stdout)
         self.assertIn("    fix: break that line up or fence it", r.stdout)

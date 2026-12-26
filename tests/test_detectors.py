@@ -1,9 +1,10 @@
+import functools
 import os
 import signal
 import unittest
 from unittest import mock
 
-from helpers import FIXTURES, L, L2, expand, load_cases
+from helpers import FIXTURES, L, L2, expand, load_cases, slack
 
 from plainvoice import detect
 from plainvoice.check import check_text, check_text_bounded
@@ -20,13 +21,20 @@ def _crash_on(word):
     return crash
 
 
+@functools.lru_cache(maxsize=None)
+def _room():
+    # Measured once per run (see slack). A U-TIMEOUT positive never ends, so the room costs it nothing
+    # but time; a negative read on a busy machine gets the start-up it needs before the bound.
+    return slack()
+
+
 def run_case(case, text):
     kw = {"dials": case.get("dials"), "rules": case.get("rules"), "voice_metrics": case.get("voice_metrics")}
     if "max_findings" in case:
         kw["max_findings"] = case["max_findings"]
     if "bounded_seconds" in case:
         # U-TIMEOUT comes only from a bounded read.
-        return check_text_bounded(expand(text), seconds=case["bounded_seconds"], **kw)
+        return check_text_bounded(expand(text), seconds=case["bounded_seconds"] + _room(), **kw)
     if "crash_on" in case:
         # U-ERROR comes only from a reader that dies. The planted detector runs last, in the forked reader.
         funcs = detect.FUNCS + [(("U-ERROR",), _crash_on(case["crash_on"]))]

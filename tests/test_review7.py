@@ -13,7 +13,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import FIXTURES, HERMETIC_ENV, PV, ROOT, run_pv
+from helpers import FIXTURES, HERMETIC_ENV, PV, ROOT, run_pv, slack
 
 from plainvoice import bound
 from plainvoice import evalx
@@ -60,7 +60,8 @@ def _norm(excerpt):
 def _reading(text, **kw):
     r = check_text(text, **kw)
     return ([(u.kind, u.text) for u in r.doc.units],
-            sorted((f["code"], f["severity"], _norm(f["excerpt"])) for f in r.findings), r)
+            sorted((f["code"], f["severity"], _norm(f["excerpt"]), _norm(r.doc.source[h.start:h.end]))
+                   for f, h in zip(r.findings, r.hits)), r)
 
 
 def _wrap(p, w, first="", rest=""):
@@ -77,15 +78,20 @@ def _variants(p, w):
     quote = "\n".join(_wrap(p, w, "> ", "> "))
     yield "quote", "> " + p, quote, {}
     yield "quote read as prose", "> " + p, quote, {"quotes_as_prose": True}
+    yield "numbered item", "1. " + p, "\n".join(_wrap(p, w, "1. ", "   ")), {}
+    yield "nested item", "- Parent item.\n  - " + p, "- Parent item.\n" + "\n".join(_wrap(p, w, "  - ", "    ")), {}
+    note = "A claim.[^1]\n\n"
+    yield "footnote", note + "[^1]: " + p, note + "\n".join(_wrap(p, w, "[^1]: ", "    ")), {}
 
 
 class WrapProperty(unittest.TestCase):
     """Inside a paragraph a single line break is whitespace, so wrapping changes nothing pv reads.
 
     Each of the 100 paragraphs (60 honest, 40 written to sound like a
-    machine) is wrapped at 20 widths in five forms. The units and the
-    findings (code, severity and excerpt with its whitespace collapsed) must
-    be those of the unwrapped text. The one stated exception is a block that
+    machine) is wrapped at 20 widths in eight forms. The units and the
+    findings (code, severity, excerpt and matched text, each with its
+    whitespace and quote markers collapsed) must be those of the unwrapped
+    text. The one stated exception is a block that
     sentence_per_line accepts, which is counted and checked to differ only
     by splitting at its line ends.
     """
@@ -103,8 +109,9 @@ class WrapProperty(unittest.TestCase):
                 for name, unwrapped, wrapped, kw in _variants(p, w):
                     st = stats.setdefault(name, {"cases": 0, "differ": 0, "sentence per line": 0, "interrupts": 0})
                     st["cases"] += 1
-                    body = [re.sub(r"^(?:- |  |> )", "", line) for line in wrapped.replace("\r", "").split("\n")]
-                    if any(INTERRUPTS.match(line) for line in body[1:]):
+                    body = [re.sub(r"^(?:[ \t]*(?:- |1\. |\[\^1\]: |> ))?[ \t]*", "", line)
+                            for line in wrapped.replace("\r", "").split("\n")]
+                    if any(INTERRUPTS.match(line) for line in body[1:] if line not in ("Parent item.", "A claim.[^1]")):
                         st["interrupts"] += 1
                         continue
                     key = (unwrapped, tuple(sorted(kw.items())))
@@ -123,7 +130,7 @@ class WrapProperty(unittest.TestCase):
                         diffs.append((name, i, w, [u for u in got[0] if u not in want[0]][:2],
                                       [f for f in want[1] if f not in got[1]][:2], [f for f in got[1] if f not in want[1]][:2]))
         print("\nwrap property: %s" % json.dumps(stats), file=sys.stderr)
-        self.assertEqual(sum(s["cases"] for s in stats.values()), 100 * 20 * 5)
+        self.assertEqual(sum(s["cases"] for s in stats.values()), 100 * 20 * 8)
         self.assertEqual(sum(s["interrupts"] for s in stats.values()), 0)
         self.assertEqual(diffs, [])
 
@@ -319,7 +326,10 @@ if plant:
         real = cli.dispatch
 
         def dispatch(args):
-            # A limit that reaches the top of the worker, past every handler of dispatch.
+            # A limit that reaches the top of the worker, past every handler of dispatch, after the draft was
+            # read (a draft that was never read gives exit 2 and no report, see test_review8.DraftReads).
+            if getattr(args, "draft", None):
+                cli._read_draft(args.draft)
             raise bound.CommandTimeout(7, getattr(args, "draft", None), 2)
         cli.dispatch = dispatch
     elif plant == "spin":
@@ -421,6 +431,8 @@ class Command(unittest.TestCase):
                     self.assertIn("pv: pv's reader ran out of memory while reading %s" % self.draft, r.stderr)
                     self.assertIn("U-ERROR block", r.stdout)
                     self.assertNotIn("internal error", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    self.assertEqual(len(r.stderr.splitlines()), 1, r.stderr)
 
     def test_the_metrics_name_the_corpus_file_they_cannot_read(self):
         from plainvoice.voice import Store
@@ -432,12 +444,10 @@ class Command(unittest.TestCase):
             store.corpus_add(self.dir / name, "own-hand", "general")
         for args in (("voice", "metrics"), ("metrics", self.draft, "--against-voice")):
             with self.subTest(command=args[0]):
-                started = time.monotonic()
-                self.pv("voice", "path")
-                start_up = time.monotonic() - started  # starting pv and its reader on this machine now
+                room = slack()  # starting pv and its reader on this machine now
                 started = time.monotonic()
                 r = self.pv(*args, plant="slowseg")
-                self.assertLess(time.monotonic() - started, 2 + 2 + start_up)
+                self.assertLess(time.monotonic() - started, 2 + 2 + room)
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertIn("pv: could not read corpus file stuck.md in 2 seconds (limits.check_seconds)", r.stderr)
 
