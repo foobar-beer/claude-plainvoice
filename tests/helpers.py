@@ -3,6 +3,7 @@
 import atexit
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -59,8 +60,12 @@ def run_pv(*args, env=None, cwd=None, input=None):
             e.pop(k, None)
         else:
             e[k] = v
-    return subprocess.run([sys.executable, str(PV)] + [str(a) for a in args], capture_output=True, text=True,
-                          env=e, cwd=cwd, input=input, timeout=120)
+    argv = [sys.executable, str(PV)] + [str(a) for a in args]
+    if consent_ticket([str(a) for a in args], argv, e, cwd):
+        # The decision runs inside the very command the ticket names, the way a Bash call the author approved does.
+        return subprocess.run(["/bin/sh", "-c", shlex.join(argv) + "\nexit $?"], capture_output=True, text=True,
+                              env=e, cwd=cwd, input=input, timeout=120)
+    return subprocess.run(argv, capture_output=True, text=True, env=e, cwd=cwd, input=input, timeout=120)
 
 
 def slack():
@@ -85,3 +90,23 @@ def slack():
         subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=120)
         took.append(time.monotonic() - started)
     return 3 * max(took)
+
+
+
+def consent_ticket(args, argv, env, cwd):
+    """Write the guard's ticket for a pv waive or pv brief approve call, as if the author approved its prompt.
+
+    pv refuses a decision the author did not see (plainvoice.consent). The
+    tests stand in for the author here. A call pv rejects before it records
+    anything gets no ticket. Returns True when a ticket was written.
+    """
+    from plainvoice import consent
+    try:
+        found = consent.parse_decision(args)
+    except ValueError:
+        return False
+    if found is None:
+        return False
+    kind, fields = found
+    consent.write_ticket(shlex.join(argv), kind, fields, cwd=cwd, env=env)
+    return True

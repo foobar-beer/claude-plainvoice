@@ -15,7 +15,9 @@ the hash of every file they write in log.jsonl. The gate honors only files
 whose bytes match that record. What it cannot defend against is someone with
 write access who forges log.jsonl itself, since the log is an ordinary file.
 The hooks deny direct writes to the paths in PROTECTED_NAMES to close the
-easy route to that.
+easy route to that. pv waive and pv brief approve record a decision only
+when the author saw it, at a terminal of their own or through the guard's
+prompt (see consent).
 """
 
 import errno
@@ -5356,8 +5358,20 @@ def cmd_brief_render(args):
     return 0
 
 
+def _author_saw(args):
+    """Refuse a decision the author did not see (see consent): no terminal of theirs and no ticket for it."""
+    from . import consent
+    kind, fields = consent.fields_of(args)
+    try:
+        return consent.require(kind, fields)
+    except consent.Refused as e:
+        raise PvError(str(e))
+
+
 def cmd_brief_approve(args):
     p = _piece_arg(args)
+    check_quote(args.quote, "approval")
+    _author_saw(args)
     ap = approve_brief(p, args.quote, resolve_store())
     title = (p.brief() or {}).get("working_title")
     _out('AUTHOR DECISION approve the brief of piece %s, "%s", sha %s' % (p.slug, printable(title, 80),
@@ -5685,6 +5699,8 @@ def waiver_summary(w):
 
 
 def cmd_waive(args):
+    check_quote(args.quote, "waiver")
+    _author_saw(args)
     p, w = waive(args.finding, args.quote, args.draft)
     _out("AUTHOR DECISION waive %s in piece %s" % (waiver_summary(w), p.slug))
     _out('waived %s with the author\'s words "%s"' % (printable(w["finding"], 40), printable(w["quote"], QUOTE_LIMIT)))
