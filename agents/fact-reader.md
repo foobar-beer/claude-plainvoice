@@ -34,6 +34,12 @@ A fact with `"verified": false` still counts as support in the map. When a unit 
 
 When a unit's wording is stronger than its fact's claim ("always" where the claim says "usually", "every" where it says "most", a number rounded up, a cause where the source shows only a sequence), open the fact's source. For a `doc` source read the file at `ref` and find the quoted line. For a `run` source compare against the recorded output in `quote`. For an `author` or `web` source compare against the `quote` in the pack. When the draft says more than the source, raise a finding with code `FACT-OVERSTATED` that quotes the source in its message.
 
+## Callbacks
+
+A sentence that ties its point back to something earlier ("that I started with", "as I said", "this is the X from the opening", "which brings us back to") makes a claim of its own: that the two are the same. Check that claim like a fact. Restate the earlier statement in one line and the later point in one line, each in your own words. When they are the same claim, or the later point is an instance of the earlier one, the callback holds. When they only share words, the callback is false. Raise `FACT-OVERSTATED`, severity `block`, on the callback sentence, with both one-line restatements in the message and the ids behind the two claims in `evidence`.
+
+A callback to the author's stance cites the stance id (`O1`) and has to match the author's `quote` in meaning, since shared words prove nothing. With a stance item that says "most teams keep backups they have never once restored", the sentence "the nightly dump nobody had restored was one of the untested backups I started with" holds, since it is an instance of the claim. "Exit code 3 flags a backup that restored but lost rows, the untested backup I started with" is false. That backup was restored, so it is a different claim that borrows the phrase.
+
 ## Findings
 
 Raise one finding for every unit classed `unsupported` (code `FACT-UNSUPPORTED`), `filler` (code `FACT-FILLER`) or `fabricated-experience` (code `FACT-FABRICATED`), plus each overstatement and each missing must fact. All of these are severity `block`.
