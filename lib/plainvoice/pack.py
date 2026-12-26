@@ -205,6 +205,48 @@ def paragraph_list(draft, brief=None):
     return out
 
 
+def authors_own_words(brief):
+    """The brief's stance quotes, verbatim, for a voice reader of a piece draft: the author's own words, which
+    the draft may reproduce. Nothing else of the brief enters a voice pack."""
+    out = ["## The author's own words in this piece", "",
+           "The brief quotes the author on the piece's stance. These are the author's own words. Where the draft "
+           "reproduces one, it is evidence of the voice and never a finding against it.", ""]
+    quotes = PC.stance_quotes(brief)
+    for sid, quote in quotes:
+        out += ["%s:" % _p(sid), "", fence(quote), ""]
+    if not quotes:
+        out += ["The brief quotes no stance.", ""]
+    return out[:-1]
+
+
+def corpus_reuse_section(ctx):
+    """What pv finds each prose paragraph shares with the corpus. It says which paragraphs may carry reused_from."""
+    reuse = PC.corpus_reuse(ctx)
+    out = ["## What the paragraphs share with the corpus", "",
+           "pv compared every prose paragraph with the corpus and lists each run of %d or more words in a row that "
+           "a corpus file holds too. The words of a stance quote of the brief are left out, whether the paragraph "
+           "reproduces the quote whole or shares %d or more words in a row with it, since they come from the "
+           "brief. A paragraph follows the corpus when at least half its words are in such runs, or when it "
+           "has 2 or more sentences and at least half of them follow the sentences of one corpus passage in "
+           "order. Only a paragraph marked \"follows the corpus\" may carry `reused_from`, naming one of the "
+           "files listed under it." % (PC.REUSED_RUN_WORDS, PC.REUSED_RUN_WORDS), ""]
+    if not reuse:
+        return out + ["- No prose paragraph shares %d words in a row with the corpus or follows a corpus passage."
+                      % PC.REUSED_RUN_WORDS]
+    for para in sorted(reuse):
+        r = reuse[para]
+        a, b = r["lines"]
+        out.append("- para %d, line %s: %s. %d of its %d words are in shared runs" % (
+            para, a if a == b else "%d to %d" % (a, b), "follows the corpus" if r["marked"]
+            else "does not follow the corpus", r["in_runs"], r["words"]))
+        for f, words in r["runs"]:
+            out.append('  - %s, a run of %d words: "%s"' % (_p(f), len(words), _p(" ".join(words), 400)))
+        for f, first, n in r["follows"]:
+            out.append('  - %s, the passage that starts "%s": %d of the paragraph\'s %d sentences follow its '
+                       'sentences in order' % (_p(f), _p(first), n, r["sentences"]))
+    return out
+
+
 def unit_table(draft):
     rows = ["| unit | kind | line | text_sha | text |", "| --- | --- | --- | --- | --- |"]
     for u in draft.map_units():
@@ -468,6 +510,8 @@ def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
     if notes:
         out += ["Left out of this pack: %s." % "; ".join(notes), ""]
     out.append(material)
+    if ctx.piece is not None:
+        out += [""] + authors_own_words(ctx.brief)
     vm = voice_metrics(store)
     dm = M.compute_text(ctx.draft.text, store.dials()["rhythm"]["short_words"])
     out += ["", "## Metrics of the draft against the voice", "",
@@ -477,6 +521,8 @@ def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
     out += ["", "## How to answer", "", ANSWER_LINES[0], "", ANSWER_LINES[1], "", ANSWER_LINES[2]]
     out += ["", "## Prose paragraphs of the draft", "", PC.LEFT_OUT_LINES["voice"], ""]
     out += paragraph_list(ctx.draft, ctx.brief) or ["- (none)"]
+    if ctx.piece is not None and include:
+        out += [""] + corpus_reuse_section(ctx)
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     closing = ("Reply with this JSON object and nothing after it." if for_ == "external"
                else "Write this JSON object to the output path you were given.")

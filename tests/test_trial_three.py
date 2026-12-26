@@ -274,12 +274,15 @@ class Reused(_Base):
     def test_the_voice_pack_says_how_to_answer_a_reused_paragraph(self):
         from plainvoice import pack as PK
         text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
-        self.assertIn("A paragraph that is the author's own corpus, reused, is answered `cannot tell` with a `why` "
-                      "that starts \"Reused from corpus\". It may name the corpus file in `reused_from`", text)
+        para = sorted(self.k.d().voice_paragraphs())[0]
+        self.assertIn("A paragraph the pack marks \"follows the corpus\" (para %d) is the author's own text, reused. "
+                      "Answer it `cannot tell`, since the author's words cannot be judged against themselves. Give "
+                      "it a `why` of at least 3 words that says where the author wrote it. Name one of the files "
+                      "the pack lists for it in `reused_from`." % para, text)
 
     def test_reused_from_names_a_file_of_the_corpus_index(self):
         k = self.k
-        for value, needle in (("no-such.md", "reused_from no-such.md is not a file of the corpus index"),
+        for value, needle in (("no-such.md", "reused_from no-such.md is not a file the pack lists for paragraph"),
                               ("", "reused_from must name the corpus file"), (7, "reused_from must name the corpus")):
             a = k.artifact("voice")
             self.reused(a, a["paragraphs"][0]["para"], reused_from=value)

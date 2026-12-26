@@ -1027,7 +1027,7 @@ class Gate(unittest.TestCase):
         k.ingest_external(k.artifact("external"))
         conds = self.conds()
         self.assertTrue(all(c.ok for c in conds.values()), [c.line() for c in conds.values() if not c.ok])
-        self.assertIn("not bound to the brief, since its pack carries no brief content",
+        self.assertIn("bound to the brief's stance only (stance sha %s)" % PC.stance_sha(k.piece.brief())[:12],
                       conds["external reader ok"].detail)
 
     def test_stale_audits_after_edit(self):
@@ -1142,7 +1142,8 @@ class GateBindings(unittest.TestCase):
             self.assertIn("read against brief sha %s, but the approved brief is %s" % (old[:12], new[:12]), c.detail)
         v = conds["voice artifact for the current draft"]
         self.assertTrue(v.ok, v.line())
-        self.assertIn("not bound to the brief, since its pack carries no brief content", v.detail)
+        self.assertIn("bound to the brief's stance only (stance sha %s)" % PC.stance_sha(k.piece.brief())[:12],
+                      v.detail)
         k.ingest_all()
         conds = self.conds()
         self.assertTrue(all(c.ok for c in conds.values()), [c.line() for c in conds.values() if not c.ok])

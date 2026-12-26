@@ -288,11 +288,37 @@ class ReusedFrom(_Base):
             PC.ingest("voice", a, str(self.k.draft))
         return cm.exception.render()
 
-    def test_a_shared_run_of_eight_words_is_required(self):
+    def test_reused_from_names_a_file_the_pack_lists(self):
         PC.ingest("voice", self.art(reused_from="x-note.md"), str(self.k.draft))
         out = self.rejected(self.art(reused_from=self.other))
-        self.assertIn("is said to be reused from %s, but pv finds no 8 words in a row it shares with that file; "
-                      "answer it as a paragraph of the draft" % self.other, out)
+        self.assertIn("reused_from %s is not a file the pack lists for paragraph %d, which are x-note.md"
+                      % (self.other, self.para), out)
+
+    def test_only_a_marked_paragraph_is_reused(self):
+        a = self.k.artifact("voice")
+        other = sorted(PC.Draft(self.k.draft).voice_paragraphs())[1]
+        p = next(x for x in a["paragraphs"] if x["para"] == other)
+        p.update(would_author_write_it="cannot tell", why="Reused from corpus, an old note of mine.",
+                 reused_from="x-note.md")
+        a["overall"].update(answer="cannot tell", corpus_gap="Nothing about grit numbers.")
+        out = self.rejected(a)
+        self.assertIn("paragraphs[1] (para %d) is said to be reused from the corpus, but the pack does not mark "
+                      "paragraph %d as following the corpus (it shares no run of 8 words with the corpus); answer "
+                      "it as a paragraph of the draft" % (other, other), out)
+        p.pop("reused_from")
+        self.assertIn("does not mark paragraph %d as following the corpus" % other, self.rejected(a))
+
+    def test_an_external_pack_without_the_corpus_marks_none(self):
+        self.k.store.dial_set("external.enabled", True)
+        a = self.k.artifact("external")
+        p = next(x for x in a["paragraphs"] if x["para"] == self.para)
+        p.update(would_author_write_it="cannot tell", why="Reused from corpus, the note word for word.",
+                 reused_from="x-note.md")
+        a["overall"].update(answer="cannot tell", corpus_gap="Nothing about grit numbers.")
+        problems, _ = PC.validate_artifact("external", a, PC.Ctx(self.k.piece, PC.Draft(self.k.draft),
+                                                                  self.k.store, include_corpus=False))
+        self.assertIn("the pack does not mark paragraph %d as following the corpus (this pack holds no corpus)"
+                      % self.para, " ".join(problems))
 
     def test_the_why_is_three_words_at_least(self):
         a = self.art(reused_from="x-note.md")
@@ -446,7 +472,7 @@ class Fingerprint(_Base):
         self.assertTrue(self.conds()["voice artifact for the current draft"].ok)
         self.k.store.dial_set("rhythm.short_words", 7)
         self.assertNotEqual(PC.voice_fingerprint(self.k.store), before)
-        self.assertEqual(PC.FINGERPRINT_VERSION, 2)
+        self.assertEqual(PC.FINGERPRINT_VERSION, 3)
 
 
 class Dials(_Base):
@@ -533,6 +559,184 @@ class AuthorsWords(_Base):
         d = self.put(K.DRAFT.replace("Ten minutes is plenty.", "Ten minutes is plenty. As I said, " + q))
         res = PC.piece_check(d, self.k.store, self.k.piece.brief())
         self.assertTrue([f for f in res.findings if f["code"] == "F-DASH" and f["severity"] == "block"])
+
+
+# 81. The author's own words in the voice pack --------------------------------------------------------
+
+STANCE_Q = "I would rather sharpen one knife well than ten knives badly.\nThe stone forgives a slow hand."
+
+
+class StanceInVoicePack(_Base):
+    def setUp(self):
+        super().setUp()
+        self.rebrief(lambda b: b.update(stance=[{"id": "O1", "claim": "Patience beats speed at the stone.",
+                                                "quote": STANCE_Q}]))
+        PC.approve_brief(self.k.piece, "Yes, that is my stance.")
+
+    def test_the_voice_pack_lists_each_stance_quote_verbatim_and_nothing_else_of_the_brief(self):
+        text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertIn("## The author's own words in this piece\n\nThe brief quotes the author on the piece's "
+                      "stance. These are the author's own words. Where the draft reproduces one, it is evidence of "
+                      "the voice and never a finding against it.\n\nO1:\n\n```text\n%s\n```\n" % STANCE_Q, text)
+        self.assertNotIn("Patience beats speed", text)
+
+    def test_the_external_pack_shows_them_too(self):
+        text = PK.reader_pack("external", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertIn("O1:\n\n```text\n%s\n```" % STANCE_Q, text)
+
+    def test_an_eval_document_gets_no_stance_section(self):
+        doc = self.k.tmp / "reader-doc.md"
+        doc.write_text("The stone forgives a slow hand.\n", encoding="utf-8")
+        text = PK.reader_pack("voice", str(doc), None, self.k.store)
+        self.assertNotIn("## The author's own words", text)
+        self.assertNotIn("## What the paragraphs share with the corpus", text)
+        self.assertNotIn("reused_from", text)
+
+    def test_the_voice_artifact_is_bound_to_the_stance_only(self):
+        k = self.k
+        k.ingest_all()
+        sha = PC.stance_sha(k.piece.brief())
+        self.assertEqual(sha, PC.text_sha(json.dumps([["O1", STANCE_Q]], ensure_ascii=False,
+                                                     separators=(",", ":"), sort_keys=True)))
+        c = self.conds()["voice artifact for the current draft"]
+        self.assertTrue(c.ok, c.line())
+        self.assertTrue(c.detail.endswith("bound to the brief's stance only (stance sha %s)" % sha[:12]), c.detail)
+        # Another part of the brief changes: the voice read stays valid, the brief-bound reads go stale.
+        b = k.piece.brief()
+        b["audience"] = dict(b["audience"], who=b["audience"]["who"] + " who cooks every day")
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Yes, the audience is right now.")
+        conds = self.conds()
+        self.assertTrue(conds["voice artifact for the current draft"].ok, conds["voice artifact for the current "
+                                                                                "draft"].line())
+        self.assertFalse(conds["facts artifact for the current draft"].ok)
+        # The stance changes: the voice read is stale.
+        b = k.piece.brief()
+        b["stance"][0]["quote"] = "The stone forgives a slow hand."
+        k.write_brief(b)
+        PC.approve_brief(k.piece, "Yes, shorter is better.")
+        c = self.conds()["voice artifact for the current draft"]
+        self.assertFalse(c.ok)
+        self.assertEqual(c.detail, "read against stance sha %s, but the brief's stance is now %s; the pack showed "
+                                   "the author's own words of the old stance, so run the reader again"
+                         % (sha[:12], PC.stance_sha(k.piece.brief())[:12]))
+
+    def test_an_artifact_with_no_stance_sha_is_from_an_older_pv(self):
+        k = self.k
+        k.ingest_all()
+        path = k.piece.audit_dir(PC.Draft(k.draft).sha) / "voice.json"
+        art = json.loads(path.read_text())
+        self.assertEqual(art["pv"]["stance_sha"], PC.stance_sha(k.piece.brief()))
+        self.assertEqual(art["pv"]["fingerprint_version"], 3)
+
+
+# 82. Reuse of the corpus is a pack fact pv computes ------------------------------------------------------
+
+PASSAGE = ("The stone wants water before it wants steel. I leave it under the tap for ten full minutes every "
+           "time. A dry stone glazes over and stops cutting.")
+FOLLOWING = ("The stone wants plenty of water before it wants any steel. I leave it under the cold tap for ten "
+             "full minutes each time. A dry stone glazes quickly and then stops cutting.")
+REVERSED = ("A dry stone glazes quickly and then stops cutting. I leave it under the cold tap for ten full minutes "
+            "each time. The stone wants plenty of water before it wants any steel.")
+OLD_PARA = ("I soak the stone in water for ten minutes before the first stroke, because a dry stone glazes over "
+            "and\nstops cutting the steel. Ten minutes is plenty.")
+
+
+class CorpusReuse(_Base):
+    def add(self, name, text):
+        self.k.store.corpus_add(("# Note\n\n" + text + "\n").encode("utf-8"), "own-hand", "workshop", name=name)
+
+    def reuse(self, draft=None):
+        d = self.put(draft) if draft is not None else PC.Draft(self.k.draft)
+        return PC.corpus_reuse(PC.Ctx(self.k.piece, d, self.k.store))
+
+    def section(self, text):
+        return text[text.index("## What the paragraphs share with the corpus"):text.index("## Draft with line")]
+
+    def first_para(self):
+        return sorted(PC.Draft(self.k.draft).voice_paragraphs())[0]
+
+    def test_a_copied_paragraph_follows_the_corpus_and_the_pack_says_so(self):
+        d = PC.Draft(self.k.draft)
+        para = self.first_para()
+        self.add("soak-note.md", " ".join(u.text for u in d.doc.units if u.para == para))
+        text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertEqual(self.section(text), (
+            "## What the paragraphs share with the corpus\n\npv compared every prose paragraph with the corpus "
+            "and lists each run of 8 or more words in a row that a corpus file holds too. The words of a stance "
+            "quote of the brief are left out, whether the paragraph reproduces the quote whole or shares 8 or "
+            "more words in a row with it, since they come from the brief. A paragraph follows the corpus when "
+            "at least half its words are in such runs, or when it has 2 or more sentences and at least half of "
+            "them follow the sentences of one corpus passage in order. Only a paragraph marked \"follows the "
+            "corpus\" may carry `reused_from`, naming one of the files listed under it.\n\n"
+            "- para %d, line 3 to 4: follows the corpus. 31 of its 31 words are in shared runs\n"
+            "  - soak-note.md, a run of 31 words: \"A 1000 grit whetstone takes a dull kitchen knife back to a "
+            "clean edge in about ten minutes which is why it suits a home cook who sharpens once a month\"\n\n"
+            % para))
+        self.assertIn("A paragraph the pack marks \"follows the corpus\" (para %d) is the author's own text, "
+                      "reused." % para, text)
+
+    def test_a_draft_that_shares_nothing_says_so(self):
+        text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertIn("- No prose paragraph shares 8 words in a row with the corpus or follows a corpus passage.",
+                      self.section(text))
+        self.assertIn("pv marks no paragraph of this draft as following the corpus, so no paragraph carries "
+                      "`reused_from`", text)
+
+    def test_a_run_short_of_half_the_words_is_listed_and_not_marked(self):
+        self.add("stroke-note.md", "I soak the stone in water for ten minutes before the first stroke.")
+        (para, got), = self.reuse().items()
+        self.assertEqual((got["in_runs"], got["words"], got["marked"]), (13, 28, False))
+        text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertEqual(got["lines"], (12, 13))
+        self.assertIn("- para %d, line 12 to 13: does not follow the corpus. 13 of its 28 words are in shared "
+                      "runs\n  - stroke-note.md, a run of 13 words: \"I soak the stone in water for ten minutes "
+                      "before the first stroke\"" % para, text)
+        # Half the words or more: the paragraph follows the corpus.
+        self.add("glaze-note.md", "I soak the stone in water for ten minutes before the first stroke, because a "
+                                  "dry stone glazes over.")
+        got = self.reuse()[para]
+        self.assertEqual((got["in_runs"], got["words"], got["marked"]), (19, 28, True))
+        self.assertEqual(got["files"], ["glaze-note.md", "stroke-note.md"])
+
+    def test_the_stance_quote_is_no_reuse(self):
+        q = "I soak the stone in water for ten minutes before the first stroke"
+        self.add("stroke-note.md", q + ".")
+        self.assertTrue(self.reuse())
+        self.rebrief(lambda b: b.update(stance=[{"id": "O1", "claim": "Soak first.", "quote": q}]))
+        self.assertEqual(self.reuse(), {})
+        # A draft that reworks a longer quote still carries 13 of its words in a row: those are left out too.
+        self.rebrief(lambda b: b.update(stance=[{"id": "O1", "claim": "Soak first.", "quote": "Every time, " + q +
+                                                 " and I never skip it."}]))
+        self.assertEqual(self.reuse(), {})
+        self.assertEqual(PC.words_outside_stance("I said it: " + q + ", every time.", self.k.piece.brief()),
+                         [["I", "said", "it"], ["every", "time"]])
+        # A quote shorter than a run, reproduced whole, splits the run it sits in.
+        self.rebrief(lambda b: b.update(stance=[{"id": "O1", "claim": "Soak first.", "quote": "for ten minutes before"}]))
+        self.assertEqual(self.reuse(), {})
+
+    def test_sentences_that_follow_a_passage_in_order_follow_the_corpus(self):
+        self.add("water-note.md", PASSAGE)
+        r = self.reuse(K.DRAFT.replace(OLD_PARA, FOLLOWING))
+        (para, got), = r.items()
+        self.assertEqual(got["runs"], [])
+        self.assertEqual(got["follows"], [("water-note.md", "the stone wants water before it wants steel", 3)])
+        self.assertTrue(got["marked"])
+        text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
+        self.assertIn("  - water-note.md, the passage that starts \"the stone wants water before it wants steel\": "
+                      "3 of the paragraph's 3 sentences follow its sentences in order", text)
+
+    def test_the_same_sentences_out_of_order_do_not(self):
+        self.add("water-note.md", PASSAGE)
+        self.assertEqual(self.reuse(K.DRAFT.replace(OLD_PARA, REVERSED)), {})
+
+    def test_the_external_pack_without_the_corpus_has_no_reuse_section(self):
+        self.add("soak-note.md", "A 1000 grit whetstone takes a dull kitchen knife back to a clean edge.")
+        self.assertNotIn("## What the paragraphs share", PK.reader_pack("external", str(self.k.draft),
+                                                                         self.k.piece, self.k.store))
+        self.k.store.dial_set("external.include_corpus", True)
+        self.assertIn("## What the paragraphs share", PK.reader_pack("external", str(self.k.draft),
+                                                                      self.k.piece, self.k.store))
 
 
 # 77. Special paths go through the one file helper ------------------------------------------------------

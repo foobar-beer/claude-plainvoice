@@ -152,8 +152,9 @@ LEFT_OUT_LINES = {
 LENGTH_BOUNDS = (1, 100000)
 # The version of what an artifact's voice fingerprint covers. An artifact stored under another version was read
 # by an older pv, so nothing in it can say whether the voice changed since.
-# Version 2 leaves the time limits out (limits.*): how long pv may read changes no reader's judgment.
-FINGERPRINT_VERSION = 2
+# Version 2 leaves the time limits out (limits.*): how long pv may read changes no reader's judgment. Version 3
+# binds a voice or external artifact to the brief's stance quotes, which its pack shows.
+FINGERPRINT_VERSION = 3
 BAD_CLASS_CODE = {"unsupported": "FACT-UNSUPPORTED", "filler": "FACT-FILLER",
                   "fabricated-experience": "FACT-FABRICATED"}
 EXTERNAL_STATUSES = ("ok", "inconclusive", "unavailable")
@@ -2237,6 +2238,8 @@ class Ctx:
         self.include_corpus = include_corpus
         self._check = None
         self._vindex = {}
+        self._reuse = None
+        self._corpus_index = None
 
     @property
     def check(self):
@@ -2636,7 +2639,7 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
         if not _nonempty(p.get("why")):
             P(w + " why must say what the compared passages do that the paragraph does or does not do")
         if "reused_from" in p or is_reused(p):
-            _validate_reused(w, p, para, verdict, ctx, P)
+            _validate_reused(w, p, para, verdict, ctx, P, include_corpus)
         elif verdict == "cannot tell" and quote_words(p["why"]) < MIN_QUOTE_WORDS:
             P("%s is cannot tell, so why must say in at least %d different words what the corpus lacks to tell"
               % (w, MIN_QUOTE_WORDS))
@@ -2682,18 +2685,183 @@ def _weak_no(f):
 REUSED_PREFIX = "reused from corpus"
 
 
-# A paragraph reused from the corpus shares at least this many words in a row with the corpus file.
+# A run of at least this many words in a row that a corpus file holds too is a shared run.
 REUSED_RUN_WORDS = 8
+# A sentence follows a corpus sentence when it shares at least this share of its words with it in order. It also
+# shares FOLLOW_MIN_WORDS words at least.
+FOLLOW_SHARE = 0.6
+FOLLOW_MIN_WORDS = 5
 
 
 def word_runs(words, n):
     return {tuple(words[k:k + n]) for k in range(len(words) - n + 1)}
 
 
-def _validate_reused(w, p, para, verdict, ctx, P):
-    """A paragraph said to be reused from the corpus: answered cannot tell, with a why of at least 3 words and a
-    run of REUSED_RUN_WORDS words in a row that pv finds in the named corpus file, or in some corpus file when
-    the reader names none."""
+def stance_quotes(brief):
+    """[id, quote] of each stance entry of the brief, in order: all a voice pack shows of the brief."""
+    st = brief.get("stance") if isinstance(brief, dict) else None
+    return [[o["id"], o["quote"]] for o in (st if isinstance(st, list) else [])
+            if isinstance(o, dict) and isinstance(o.get("id"), str) and isinstance(o.get("quote"), str)]
+
+
+def stance_sha(brief):
+    """sha256 over the stance quotes of the brief, the part of it a voice or external artifact is bound to."""
+    return text_sha(_canon(stance_quotes(brief)))
+
+
+def words_outside_stance(text, brief):
+    """The words of text outside the stance quotes of the brief, as lists split wherever a quote's words were, so
+    a run of shared words never reaches across the author's own words of the brief. A word is inside when it is
+    part of a quote the text reproduces whole, or of a run of REUSED_RUN_WORDS or more words in a row the text
+    shares with a quote, which is how a draft that reworks a quote still carries pieces of it."""
+    quotes = stance_quotes(brief)
+    spans = []
+    for _, q in quotes:
+        if quote_words(q) >= MIN_QUOTE_WORDS:
+            rx = re.compile(r"\s+".join(re.escape(t) for t in q.split()))
+            spans += [(m.start(), m.end()) for m in rx.finditer(text)]
+    words = [(m.group(0), any(a <= m.start() < b for a, b in spans)) for m in RE_WORD.finditer(text)]
+    grams = set().union(*[word_runs(word_list(q), REUSED_RUN_WORDS) for _, q in quotes] or [set()])
+    low = [w.lower() for w, _ in words]
+    inside = [s for _, s in words]
+    n = REUSED_RUN_WORDS
+    for i in range(len(low) - n + 1):
+        if tuple(low[i:i + n]) in grams:
+            inside[i:i + n] = [True] * n
+    segs, cur = [], []
+    for (w, _), out in zip(words, inside):
+        if out:
+            if cur:
+                segs.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    return segs + ([cur] if cur else [])
+
+
+class CorpusIndex:
+    """The corpus a voice pack holds, indexed for what a draft paragraph shares with it: the words of each file in
+    one line, its runs of REUSED_RUN_WORDS words and the sentences of each passage."""
+
+    def __init__(self, vindex):
+        self.files, self.grams, self.sentences, self.passages, self.postings = {}, {}, [], {}, {}
+        for f in sorted(vindex.corpus):
+            words = word_list(vindex.corpus[f])
+            self.files[f] = " %s " % " ".join(words)
+            for g in word_runs(words, REUSED_RUN_WORDS):
+                self.grams.setdefault(g, set()).add(f)
+            doc, paras = vindex.passages[f]
+            by_para = {}
+            for u in doc.units:
+                by_para.setdefault(u.para, []).append(u)
+            for para in paras:
+                for u in by_para.get(para, []):
+                    ws = word_list(u.text)
+                    if u.kind == "heading" or not ws:
+                        continue
+                    sid = len(self.sentences)
+                    self.sentences.append((f, para, ws))
+                    self.passages.setdefault((f, para), []).append(sid)
+                    counts = {}
+                    for x in ws:
+                        counts[x] = counts.get(x, 0) + 1
+                    for x, c in counts.items():
+                        self.postings.setdefault(x, []).append((sid, c))
+
+    def runs(self, segs):
+        """(file, words) of each longest run of REUSED_RUN_WORDS or more words in a row that a corpus file holds
+        too. Also the set of word positions they cover."""
+        n, found, covered, base = REUSED_RUN_WORDS, [], set(), 0
+        for seg in segs:
+            low = [x.lower() for x in seg]
+            files = sorted(set().union(*[self.grams.get(tuple(low[i:i + n]), set())
+                                         for i in range(len(low) - n + 1)] or [set()]))
+            for f in files:
+                i = 0
+                while i + n <= len(low):
+                    if f not in self.grams.get(tuple(low[i:i + n]), ()):
+                        i += 1
+                        continue
+                    j = i + n
+                    while j < len(low) and " %s " % " ".join(low[i:j + 1]) in self.files[f]:
+                        j += 1
+                    found.append((f, seg[i:j]))
+                    covered.update(range(base + i, base + j))
+                    i = j
+            base += len(seg)
+        return found, covered
+
+    def follows(self, sentences):
+        """(file, passage first words, sentences followed) of each corpus passage whose sentences the given ones
+        follow, at least one of them, in order."""
+        matches = []
+        for s in sentences:
+            got = set()
+            need = max(FOLLOW_MIN_WORDS, -(-len(s) * 6 // 10))
+            if len(s) >= FOLLOW_MIN_WORDS:
+                counts = {}
+                for x in s:
+                    counts[x] = counts.get(x, 0) + 1
+                acc = {}
+                for x, c in counts.items():
+                    for sid, k in self.postings.get(x, ()):
+                        acc[sid] = acc.get(sid, 0) + min(c, k)
+                got = {sid for sid, a in acc.items() if a >= need and
+                       shared_in_order(s, self.sentences[sid][2]) >= need}
+            matches.append(got)
+        out = []
+        for key in sorted({self.sentences[sid][:2] for got in matches for sid in got}):
+            sids = self.passages[key]
+            prev = [0] * (len(sids) + 1)
+            for got in matches:
+                cur = [0]
+                for j, sid in enumerate(sids):
+                    cur.append(prev[j] + 1 if sid in got else max(prev[j + 1], cur[j]))
+                prev = cur
+            out.append((key[0], " ".join(self.sentences[sids[0]][2][:8]), prev[-1]))
+        return out
+
+
+def corpus_reuse(ctx):
+    """What each prose paragraph of a piece draft shares with the corpus of its voice pack, the stance quotes of
+    the brief left out: {para: {"lines", "words", "in_runs", "runs", "sentences", "follows", "marked", "files"}}
+    for each paragraph with a shared run or a followed passage. A paragraph follows the corpus when at least half
+    its words are in shared runs or, with 2 or more sentences, when at least half of them follow the sentences of
+    one corpus passage in order. Empty for a draft of no piece and with no voice. A pack without the corpus shows
+    none of it. Its artifact may mark no paragraph reused."""
+    if ctx._reuse is not None:
+        return ctx._reuse
+    out = {}
+    if ctx.piece is not None and ctx.store is not None:
+        vi = ctx.vindex(True)
+        if vi.corpus:
+            if ctx._corpus_index is None:
+                ctx._corpus_index = CorpusIndex(vi)
+            ci = ctx._corpus_index
+            units = {}
+            for u in ctx.draft.doc.units:
+                units.setdefault(u.para, []).append(u)
+            for para, lines in ctx.draft.voice_paragraphs(ctx.brief).items():
+                us = units.get(para, [])
+                segs = words_outside_stance(" ".join(u.text for u in us), ctx.brief)
+                words = sum(len(s) for s in segs)
+                runs, covered = ci.runs(segs)
+                sents = [[x.lower() for seg in words_outside_stance(u.text, ctx.brief) for x in seg] for u in us]
+                sents = [s for s in sents if s]
+                follows = [f for f in ci.follows(sents) if f[2] * 2 >= len(sents)] if len(sents) >= 2 else []
+                if not runs and not follows:
+                    continue
+                marked = bool(words and len(covered) * 2 >= words) or bool(follows)
+                out[para] = {"lines": lines, "words": words, "in_runs": len(covered), "runs": runs,
+                             "sentences": len(sents), "follows": follows, "marked": marked,
+                             "files": sorted({f for f, _ in runs} | {f for f, _, _ in follows})}
+    ctx._reuse = out
+    return out
+
+
+def _validate_reused(w, p, para, verdict, ctx, P, include_corpus):
+    """A paragraph said to be reused from the corpus: answered cannot tell, with a why of at least 3 words, on a
+    paragraph the pack marks as following the corpus and naming one of the files the pack lists for it."""
     rf = p.get("reused_from")
     if verdict != "cannot tell":
         P("%s names reused_from, so it is answered cannot tell, since the author's own words cannot be judged "
@@ -2701,29 +2869,21 @@ def _validate_reused(w, p, para, verdict, ctx, P):
     if isinstance(p.get("why"), str) and len(word_list(p["why"])) < RESTATEMENT_MIN_WORDS:
         P("%s is reused from the corpus, so why must say in at least %d words where the author wrote it"
           % (w, RESTATEMENT_MIN_WORDS))
-    index = [e for e in ctx.store.index() if isinstance(e, dict)] if ctx.store is not None else []
-    if "reused_from" in p:
-        if not _nonempty(rf):
-            P(w + " reused_from must name the corpus file the paragraph is reused from, or be left out")
-            return
-        if rf not in {e.get("file") for e in index}:
-            P("%s reused_from %s is not a file of the corpus index (pv corpus list shows them)" % (w, printable(rf)))
-            return
-        names = [rf]
-    else:
-        names = [e.get("file") for e in index if isinstance(e.get("file"), str)]
-    text = " ".join(u.text for u in ctx.draft.doc.units if u.para == para)
-    runs = word_runs(word_list(text), REUSED_RUN_WORDS)
-    for name in names:
-        try:
-            body = read_text_capped(ctx.store.corpus_dir / name, "a corpus file")
-        except (PvError, OSError):
-            continue
-        if runs & word_runs(word_list(body), REUSED_RUN_WORDS):
-            return
-    P("%s is said to be reused from %s, but pv finds no %d words in a row it shares with %s; answer it as a "
-      "paragraph of the draft" % (w, printable(rf) if "reused_from" in p else "the corpus", REUSED_RUN_WORDS,
-                                 "that file" if "reused_from" in p else "any corpus file"))
+    if "reused_from" in p and not _nonempty(rf):
+        P(w + " reused_from must name the corpus file the paragraph is reused from, or be left out")
+        return
+    reuse = corpus_reuse(ctx) if include_corpus else {}
+    got = reuse.get(para)
+    if not got or not got["marked"]:
+        P("%s is said to be reused from the corpus, but the pack does not mark paragraph %d as following the "
+          "corpus (%s); answer it as a paragraph of the draft"
+          % (w, para, "this pack holds no corpus" if not include_corpus else
+             "%d of its %d words are in shared runs" % (got["in_runs"], got["words"]) if got else
+             "it shares no run of %d words with the corpus" % REUSED_RUN_WORDS))
+        return
+    if "reused_from" in p and rf not in got["files"]:
+        P("%s reused_from %s is not a file the pack lists for paragraph %d, which are %s"
+          % (w, printable(rf), para, ", ".join(got["files"])))
 
 
 def is_reused(p):
@@ -3519,7 +3679,7 @@ def pv_block(piece, ctx, source):
     return {"ingested_at": now(), "source": str(source), "draft": piece.draft_rel,
             "fingerprint_version": FINGERPRINT_VERSION, "voice_fingerprint": voice_fingerprint(ctx.store),
             "corpus_fingerprint": corpus_fingerprint(ctx.store),
-            "brief_sha": brief_sha(ctx.brief) if ctx.brief else None}
+            "brief_sha": brief_sha(ctx.brief) if ctx.brief else None, "stance_sha": stance_sha(ctx.brief)}
 
 
 def is_recorded(piece, path, hashes=None):
@@ -4067,7 +4227,14 @@ def _trust(inst, art, ctx, piece, tampered, entries, fp, target):
                 str(got)[:12], str(target)[:12]), {}
         bound = "brief sha %s" % str(target)[:12]
     else:
-        bound = "not bound to the brief, since its pack carries no brief content"
+        # A voice pack shows the brief's stance quotes and nothing else of it, so a changed stance makes the read
+        # stale and any other change of the brief leaves it valid.
+        got, now_sha = pv.get("stance_sha"), stance_sha(ctx.brief)
+        if got != now_sha:
+            return False, "read against stance sha %s, but the brief's stance is now %s; the pack showed the " \
+                          "author's own words of the old stance, so run the reader again" % (
+                              str(got)[:12], now_sha[:12]), {}
+        bound = "bound to the brief's stance only (stance sha %s)" % now_sha[:12]
     body = {k: v for k, v in art.items() if k != "pv"}
     problems, computed = validate_artifact(inst, body, ctx)
     if problems:
@@ -4905,9 +5072,19 @@ def artifact_rules(inst, ctx):
                  "tell`), your `confidence` (`high`, `medium` or `low`), one to three `reasons` and `corpus_gap`, "
                  "which says what the corpus lacks to tell and is empty when it was enough. The gate fails on `no` "
                  "and on `cannot tell`." % "required")
-        r.append("A paragraph that is the author's own corpus, reused, is answered `cannot tell` with a `why` that "
-                 "starts \"Reused from corpus\". It may name the corpus file in `reused_from`, a file of the corpus "
-                 "index. The gate counts it on its own; for an overall `yes` it counts as `cannot tell`.")
+        if ctx.piece is not None:
+            marked = [p for p, r_ in sorted(corpus_reuse(ctx).items()) if r_["marked"]] if (
+                inst == "voice" or ctx.include_corpus) else []
+            if marked:
+                r.append("A paragraph the pack marks \"follows the corpus\" (%s) is the author's own text, reused. "
+                         "Answer it `cannot tell`, since the author's words cannot be judged against themselves. "
+                         "Give it a `why` of at least 3 words that says where the author wrote it. Name one of the "
+                         "files the pack lists for it in `reused_from`. No other paragraph carries `reused_from` or a `why` "
+                         "that starts \"Reused from corpus\". The gate counts these on their own; for an overall "
+                         "`yes` they count as `cannot tell`." % ", ".join("para %d" % p for p in marked))
+            else:
+                r.append("pv marks no paragraph of this draft as following the corpus, so no paragraph carries "
+                         "`reused_from` or a `why` that starts \"Reused from corpus\".")
         r.append("`overall.answer` agrees with the paragraphs. It cannot be `yes` while any paragraph is `no`, "
                  "while more than a third of the paragraphs are `cannot tell` or with confidence `low`; each of "
                  "those is a `cannot tell` or a `no`.")
