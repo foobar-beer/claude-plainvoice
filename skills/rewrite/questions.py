@@ -32,6 +32,8 @@ the same finding and dropped only once that finding is closed.
 
   questions.py same LEDGER OLD_ID NEW_ID FINDINGS.json SEGMENT.json
       Links an unmatched entry to the new finding that asks the same thing.
+      An unmatched entry still holding NEW_ID from an earlier audit does
+      not block the link, since its id belongs to that audit's numbering.
 
   questions.py prune LEDGER ROUND
       Closes every entry still unmatched, moving it to the "closed" list
@@ -79,6 +81,15 @@ def rows(findings_path):
     return d.get("findings", []) if isinstance(d, dict) else d
 
 
+def live(led, fid, but=None):
+    """The open entry that holds fid for the current audit, if any.
+
+    An unmatched entry keeps the id an earlier audit gave its finding. Every
+    audit numbers its findings from 1 again, so that old id can be the id of
+    a new finding that asks something else. It never blocks one."""
+    return next((x for x in led["open"] if x["id"] == fid and "unmatched" not in x and x is not but), None)
+
+
 def same(entry, row, segment):
     if row.get("instrument") != entry["instrument"] or row.get("code") != entry.get("code"):
         return False
@@ -93,7 +104,7 @@ def cmd_add(a):
     if src not in ("sort", "writer") or group not in dict(GROUPS):
         sys.exit("questions.py: FROM is sort or writer, GROUP is fact, decision or source")
     led = load(ledger_path, {"open": [], "closed": []})
-    if any(e["id"] == fid for e in led["open"]):
+    if live(led, fid):
         print("already asked: %s" % fid)
         return 0
     row = next((r for r in rows(findings) if r.get("id") == fid), None)
@@ -154,11 +165,12 @@ def relink(e, row, seg):
 def cmd_same(a):
     ledger_path, old, new, findings, segment = a
     led = load(ledger_path, {"open": [], "closed": []})
-    e = next((x for x in led["open"] if x["id"] == old), None)
+    held = [x for x in led["open"] if x["id"] == old]
+    e = next((x for x in held if "unmatched" in x), held[0] if held else None)
     row = next((r for r in rows(findings) if r.get("id") == new), None)
     if e is None or row is None:
         sys.exit("questions.py: no open entry %s or no finding %s" % (old, new))
-    if any(x["id"] == new and x is not e for x in led["open"]):
+    if live(led, new, but=e):
         sys.exit("questions.py: %s already has an entry" % new)
     relink(e, row, load(segment))
     save(ledger_path, led)
@@ -169,7 +181,7 @@ def cmd_same(a):
 def cmd_unlink(a):
     ledger_path, fid = a
     led = load(ledger_path, {"open": [], "closed": []})
-    e = next((x for x in led["open"] if x["id"] == fid), None)
+    e = live(led, fid)
     if e is None:
         sys.exit("questions.py: no open entry %s" % fid)
     prev = e.get("before") or []
