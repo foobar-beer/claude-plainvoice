@@ -196,7 +196,7 @@ Then close the entries no new finding asks for.
 python3 TOOLS/questions.py prune LOOP/questions.json N
 ```
 
-Before the author sees the questions, merge every pair that asks the same thing, so the author answers it once. Read the open questions in `LOOP/questions.json`. Two questions ask the same thing when one answer in one line answers both, as "What does `tare` do?" and "What does taring do to the scale?" do. Two questions about one term that ask different things, such as what it means and what to type for it, stay apart. Merge each pair into the one asked first.
+Before the author sees the questions, merge every pair that asks the same thing, so the author answers it once. Read the open questions in `LOOP/questions.json`. Two questions ask the same thing when one answer in one line answers both, as "What does `tare` do?" and "What does taring do to the scale?" do. Two questions about one term that ask different things, such as what it means and what to type for it, stay apart. A question that only joins two others already open, as "How is the switch wired and where do I get the program?" joins one about the wiring and one about the program, is merged into the first of them. Merge each pair into the one asked first. Then read the list again from the top as the author will. Merge any pair still left that one line answers.
 
 ```
 python3 TOOLS/questions.py merge LOOP/questions.json <id> <id it asks the same as>
