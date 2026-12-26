@@ -480,6 +480,16 @@ class Files(_Base):
         self.assertIn("error: asset A2 path img/loop.png cannot be resolved (a symlink loop)", out)
         self.no_internal_error(["gate", "--draft", self.k.draft])
 
+    def test_a_symlink_loop_as_an_image_target_and_a_ready_asset(self):
+        # The brief is approved while the image is a file. It turns into a loop afterwards, under the draft too.
+        img = self.k.root / "img" / "angle.png"
+        img.unlink()
+        os.symlink(img, img)
+        out = self.no_internal_error(["gate", "--draft", self.k.draft], 1)
+        self.assertIn("FAIL  every asset file exists", out)
+        self.assertIn("a symlink loop", out)
+        self.assertNotIn("does not exist", out.split("FAIL  every asset file exists")[1].splitlines()[0])
+
     def test_a_symlink_loop_as_the_draft(self):
         loop = self.k.root / "drafts" / "loop.md"
         os.symlink(loop, loop)

@@ -109,7 +109,8 @@ WORD_COUNT_NOTE = ("every unit of the body, a quoted block included unless it is
 # neither: pv cannot read it, so the gate fails while one holds words a reader would see.
 RE_HTML_HIDDEN = re.compile(r"<!--.*?(?:-->|\Z)|<(script|style)\b.*?(?:</\1\s*>|\Z)", re.S | re.I)
 RE_ANY_TAG = re.compile(r"</?[A-Za-z!][^>]*>")
-RE_ALT_ATTR = re.compile(r"""\b(?:alt|title|aria-label|placeholder|value|label)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
+RE_ALT_ATTR = re.compile(r"""\b(?:alt|title|aria-label|placeholder|value|label)\s*=\s*"""
+                         r"""(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
 HTML_LINE = ("pv cannot read text inside an HTML block, so the gate fails while one holds words a reader would see; "
              "write that text as markdown.")
 LEFT_OUT_LINES = {
@@ -1338,12 +1339,20 @@ def asset_path_problem(root, path):
     if root is None:
         return None
     try:
-        (Path(root) / path).resolve().relative_to(Path(root).resolve())
+        fs_resolve(Path(root) / path, "the asset path").relative_to(fs_resolve(root, "the project"))
     except ValueError:
         return "leaves the project"
-    except (OSError, RuntimeError) as e:
-        return "cannot be resolved (%s)" % fs_why(e)
+    except FsError as e:
+        return "cannot be resolved (%s)" % e.why
     return None
+
+
+def _stat_or_none(path):
+    """os.stat of path, or None when nothing is there. Every other failure is raised for fs to name."""
+    try:
+        return os.stat(path)
+    except FileNotFoundError:
+        return None
 
 
 def asset_file_ok(root, path):
@@ -1352,15 +1361,16 @@ def asset_file_ok(root, path):
     if why:
         return False, why
     try:
-        p = (Path(root) / path).resolve()
-        if not p.exists():
+        p = fs_resolve(Path(root) / path, "the asset file")
+        st = fs("the asset file", p, _stat_or_none, p)
+        if st is None:
             return False, "does not exist"
-        if not p.is_file():
+        if not stat.S_ISREG(st.st_mode):
             return False, "is not a regular file"
-        if p.stat().st_size == 0:
+        if st.st_size == 0:
             return False, "is empty"
-    except (OSError, RuntimeError) as e:
-        return False, "cannot be read (%s)" % fs_why(e)
+    except FsError as e:
+        return False, "cannot be read (%s)" % e.why
     return True, None
 
 
@@ -2728,8 +2738,11 @@ def _image_target(piece, draft, n, target):
     if "\x00" in target:
         return False, "the image on line %d names a target holding a NUL character" % n
     try:
-        rel = os.path.relpath((draft.path.parent / target).resolve(), Path(piece.root).resolve())
-    except (OSError, ValueError, RuntimeError) as e:
+        rel = os.path.relpath(fs_resolve(draft.path.parent / target, "the image"),
+                              fs_resolve(piece.root, "the project"))
+    except FsError as e:
+        return False, "the image on line %d points at %s, which cannot be resolved (%s)" % (n, target, e.why)
+    except ValueError as e:
         return False, "the image on line %d points at %s, which cannot be resolved (%s)" % (n, target, fs_why(e))
     if rel == ".." or rel.startswith(".." + os.sep):
         return False, "the image on line %d points at %s, which leaves the project" % (n, target)
