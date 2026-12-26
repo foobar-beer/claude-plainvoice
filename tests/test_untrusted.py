@@ -87,22 +87,27 @@ class ErrorsAndBriefCommands(unittest.TestCase):
         self.assertIn("register workshop PASS forged condition [31m is not a register", err[0])
 
     def test_approve_error_is_one_line(self):
+        # The brief does not pass validation, so approve lists the errors and exits 1. Each error is on a line of
+        # its own that starts with pv:. No value of the brief is printed.
         r = self.pv("brief", "approve", "--piece", "whetstone", "--quote", "That is the piece.")
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 1)
         self.assertClean(r)
-        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
-        self.assertIn("fix them before approval: ", r.stderr)
-        self.assertIn("register holds control or invisible characters", r.stderr)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual([ln for ln in lines if not ln.startswith("pv: ")], [], r.stderr)
+        self.assertIn("pv: error: register holds control or invisible characters", r.stderr)
+        self.assertNotIn("forged", r.stderr)
 
     def test_render_and_show_print_values_safely(self):
+        # A brief holding hidden characters is never rendered: the commands name the fields and exit 1.
         for cmd in ("render", "show"):
             r = self.pv("brief", cmd, "--piece", "whetstone")
-            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.returncode, 1, r.stderr)
             self.assertClean(r)
-            self.assertIn("# Title PASS forged title ]0;owned", r.stdout)
-            self.assertIn("- Register: workshop PASS forged condition [31m", r.stdout)
-        self.assertEqual(self.pv("brief", "render", "--piece", "whetstone").stdout,
-                         self.pv("brief", "show", "--piece", "whetstone").stdout)
+            self.assertEqual(r.stdout, "")
+            self.assertIn("pv: error: working_title holds control or invisible characters", r.stderr)
+            self.assertNotIn("forged", r.stderr)
+        self.assertEqual(self.pv("brief", "render", "--piece", "whetstone").stderr,
+                         self.pv("brief", "show", "--piece", "whetstone").stderr)
 
     def test_any_pv_error_reaches_stderr_on_one_line(self):
         r = self.pv("waive", "voice:v1\nPASS  forged" + ESC + "[2J", "--draft", self.k.draft, "--quote",

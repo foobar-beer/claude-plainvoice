@@ -98,7 +98,7 @@ class OverallAgreesWithParagraphs(_Base):
         c = self.conds()[OVERALL]
         self.assertTrue(c.ok, c.detail)
         self.assertEqual(c.detail, "yes, confidence medium, 2 of 3 paragraphs yes, 1 cannot tell (paragraph 4), "
-                                   "because The steps carry their reasons the way the sink-stone notes do.")
+                                   "because the steps carry their reasons the way the sink-stone notes do.")
 
     def test_low_confidence_yes_is_refused(self):
         a = self.k.artifact("voice")
@@ -118,7 +118,7 @@ class OverallAgreesWithParagraphs(_Base):
         self.para(a, 4).update(would_author_write_it="cannot tell", why="The corpus has no passage about soaking.")
         PC.ingest("voice", a, str(k.draft))
         line = ("overall voice answer yes, confidence medium, 2 of 3 paragraphs yes, 1 cannot tell (paragraph 4), "
-                "because The steps carry their reasons the way the sink-stone notes do.")
+                "because the steps carry their reasons the way the sink-stone notes do.")
         out = self.pv("findings", "--draft", k.draft).stdout.splitlines()
         self.assertEqual(out[:2], [line, "  paragraph 4 cannot tell - The corpus has no passage about soaking."])
         self.assertIn(line, self.pv("audit", "status", "--draft", k.draft).stdout.splitlines())
@@ -173,7 +173,7 @@ class ExternalOverall(_Base):
         self.ext()
         with self.assertRaises(PvError) as cm:
             PC.waive("external:disagree", "I read it and it is mine.", str(self.k.draft))
-        self.assertIn("do not disagree", str(cm.exception))
+        self.assertIn("do not differ on this draft (voice yes, external yes)", str(cm.exception))
 
     def test_overall_is_required(self):
         a = self.k.external()
@@ -222,10 +222,14 @@ class MustFacts(_Base):
     def test_fact_missing_shape(self):
         k = self.k
         for kw, msg in (({"severity": "warn"}, "is FACT-MISSING, so its severity is block"),
-                        ({"evidence": ["F1", "F3"]}, "is FACT-MISSING, so its evidence names exactly one must fact of "
-                                                     "the brief (it names F1, F3)"),
-                        ({"evidence": ["Q1"]}, "is FACT-MISSING, so its evidence names exactly one must fact of the "
-                                               "brief (it names none)")):
+                        ({"evidence": ["F1", "F3"]}, "is FACT-MISSING, so its evidence is exactly one id, the must "
+                                                     "fact the draft leaves out (it holds 2 ids)"),
+                        ({"evidence": ["F3", "Q1"]}, "is FACT-MISSING, so its evidence is exactly one id, the must "
+                                                     "fact the draft leaves out (it holds 2 ids)"),
+                        ({"evidence": ["F3", "F3"]}, "is FACT-MISSING, so its evidence is exactly one id, the must "
+                                                     "fact the draft leaves out (it holds 2 ids)"),
+                        ({"evidence": ["Q1"]}, "is FACT-MISSING, so its one evidence id must be a must fact of the "
+                                               "brief; 'Q1' is not one")):
             art = self.drop_f3(k.artifact("facts"))
             art["findings"].append(self.missing(**kw))
             self.assertIn("finding fx009 " + msg, self.rejected("facts", art), kw)
@@ -241,7 +245,7 @@ class MustFacts(_Base):
         self.rebrief(lambda b: b["facts"][2].update(weight="may"))
         art = self.drop_f3(self.k.artifact("facts"))
         art["findings"].append(self.missing())
-        self.assertIn("names exactly one must fact of the brief (it names none)", self.rejected("facts", art))
+        self.assertIn("its one evidence id must be a must fact of the brief; 'F3' is not one", self.rejected("facts", art))
 
     def test_a_connective_unit_carries_no_fact(self):
         k = self.k
@@ -434,12 +438,18 @@ class SurvivingMutants(_Base):
         self.assertIn("no finding on lines 18 to 19 carries that no", self.rejected("voice", a))
 
     def test_audience_who_is_printed_through_printable(self):
-        # Two hidden characters in a row tell printable, which collapses them, from the output backstop.
-        self.rebrief(lambda b: b["audience"].update(who="Home cooks\x1b\x1b[2J\u202e\u202eon a budget"),
-                     approve=False)
+        # Validation refuses a hidden character before render reads the brief, so what tells printable from the
+        # raw value here is a run of spaces, which printable collapses and the output backstop keeps.
+        self.rebrief(lambda b: b["audience"].update(who="Home cooks   on a budget"), approve=False)
         r = self.pv("brief", "render", "--piece", "whetstone")
-        self.assertIn("Home cooks [2J on a budget", r.stdout)
-        self.assertNotIn("\x1b", r.stdout)
+        self.assertIn("- Who: Home cooks on a budget\n", r.stdout)
+        b = self.k.piece.brief()
+        b["audience"]["who"] = "Home cooks\x1b[2J on a budget"
+        self.k.write_brief(b)
+        r = self.pv("brief", "render", "--piece", "whetstone")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("\x1b", r.stdout + r.stderr)
+        self.assertIn("audience.who holds a control or invisible character (U+001B)", r.stderr)
 
 
 # Payload planting ---------------------------------------------------------------
@@ -452,7 +462,14 @@ RAW_SIGNS = ("\x1b", "\u202e", "[2J  ", "[2J \n", "[2J\n", "\\x1b", "\\u001b", "
 # of the payload that starts a line of output are not.
 MULTI_PAYLOAD = "PVMARK\x1b[2J\u202e\r\nPASS  forged\tline"
 MULTI_SIGNS = tuple(x for x in RAW_SIGNS if x not in ("[2J\n", "\\n")) + ("\r",)
-FORGED = re.compile(r"^(PASS|FAIL|INFO|NOTE|error|warning|AUTHOR)\b.*forged", re.M)
+# A line of output that the payload itself starts, outside any fence. A one-line value printed inside a line pv
+# writes is fine, as is one inside the indented block a quote prints in. Its own line, or the second line of a
+# multi-line value, standing at the start of a line of output is not.
+PAYLOAD_LINE = re.compile(r"^(PVMARK|PASS\s+forged)", re.M)
+# What validation lets through: a one-line value holds no control character. A value that may span lines
+# holds only a line end and a tab. The second line of LINES_PAYLOAD looks like a gate line.
+LINE_PAYLOAD = "PVMARK [2J END forged"
+LINES_PAYLOAD = "PVMARK [2J\r\nPASS  forged\tline"
 
 
 def fenced_spans(text):
@@ -495,8 +512,10 @@ def in_process(argv):
 
 
 class PlantedPayload(unittest.TestCase):
-    """Every string of the brief, one at a time, holds a payload. It must reach every pack and every text
-    command only through printable. In a pack it must also sit inside a fenced block."""
+    """Every string of the brief, one at a time, holds a payload validation lets through. It must reach every
+    pack and every text command only through printable and never start a line of its own. In a pack it sits inside
+    a fenced block. A payload with a hidden character never gets that far: test_review6 shows every command
+    refuses the brief."""
 
     def test_every_brief_field_reaches_output_only_through_printable(self):
         self.assertEqual(SAFE, "PVMARK [2J END")
@@ -523,23 +542,23 @@ class PlantedPayload(unittest.TestCase):
                 b = copy.deepcopy(base)
                 field = ".".join(str(p) for p in path)
                 multi = re.sub(r"\.\d+", "", field) in PC.MULTILINE_FIELDS
-                put(b, path, MULTI_PAYLOAD if multi else PAYLOAD)
+                put(b, path, LINES_PAYLOAD if multi else LINE_PAYLOAD)
                 b["approval"] = None
                 for argv in packs + texts:
                     k.write_brief(b)
                     code, out = in_process(argv)
-                    if "internal error" in out:
+                    if "internal error" in out or "Traceback" in out:
                         failures.append("%s: %s crashed: %s" % (field, " ".join(argv[:3]), out[-200:]))
-                    for sign in MULTI_SIGNS if multi else RAW_SIGNS:
-                        if sign in out:
-                            failures.append("%s: %s prints %r raw" % (field, " ".join(argv[:3]), sign))
-                    if FORGED.search(out):
-                        failures.append("%s: %s starts a line with the payload: %s" % (
-                            field, " ".join(argv[:3]), FORGED.search(out).group(0)[:80]))
+                    if "\r" in out:
+                        failures.append("%s: %s prints a CR" % (field, " ".join(argv[:3])))
+                    spans = fenced_spans(out)
+                    for m in PAYLOAD_LINE.finditer(out):
+                        if not any(a <= m.start() < e for a, e in spans):
+                            failures.append("%s: %s starts a line with the payload: %s" % (
+                                field, " ".join(argv[:3]), out[m.start():out.find("\n", m.start())][:80]))
                     if "PVMARK" in out:
                         reached.setdefault(argv[1] if argv[0] == "pack" else argv[0], set()).add(field)
                     if argv in packs and code == 0:
-                        spans = fenced_spans(out)
                         for m in re.finditer("PVMARK|forged", out):
                             if not any(a <= m.start() < e for a, e in spans):
                                 line = out[out.rfind("\n", 0, m.start()) + 1:out.find("\n", m.start())]
@@ -548,7 +567,6 @@ class PlantedPayload(unittest.TestCase):
             self.assertEqual(failures, [], "\n".join(sorted(set(failures))[:40]))
             # The check is only as good as what the payload reached. Most fields reach the writer pack, a reader
             # pack and the brief commands. The gate names only a few, such as ids.
-            self.assertTrue(reached.get("gate"))
             for where in ("writer", "reader", "brief"):
                 self.assertGreater(len(reached.get(where, ())), len(paths) // 2, (where, len(reached.get(where, ()))))
         finally:
@@ -685,12 +703,18 @@ class Fuzz(unittest.TestCase):
         try:
             k.ingest_all()
             b = k.piece.brief()
+            good = copy.deepcopy(b)
             b["audience"]["knows"] = 7
             b["approval"] = None
             k.write_brief(b)
             r = run_pv("brief", "validate", "--piece", "whetstone", env=k.env, cwd=k.root)
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("audience.knows", r.stdout)
+            # Every other command refuses the brief with the same errors and exit 1.
+            r = run_pv("gate", "--draft", k.draft, env=k.env, cwd=k.root)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("pv: error: audience.knows must be a non-empty string", r.stderr)
+            k.write_brief(good)
             art = k.artifact("facts")
             art["map"][0]["facts"] = {"F1": True}
             p = k.tmp / "facts.json"

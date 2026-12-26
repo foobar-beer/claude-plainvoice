@@ -150,13 +150,9 @@ def voice_material(store, exclude_heldout=False, include_corpus=True):
 
 
 def corpus_for_packs(store):
-    """(entry, text) for the corpus a pack shows. The own side of a teach pair is stored as corpus too, so it
-    counts for metrics. Its index entry carries from_pair and the pack shows it once, as the pair. A store
-    without Store.corpus_for_packs (a core older than that method) gets the same filter here."""
-    if hasattr(store, "corpus_for_packs"):
-        keep = {e.get("file") for e in store.corpus_for_packs()}
-    else:
-        keep = {e.get("file") for e in store.eligible_corpus() if not e.get("from_pair")}
+    """(entry, text) for the corpus a pack shows, as Store.corpus_for_packs filters it. The own side of a teach
+    pair is stored as corpus too, so it counts for metrics, but a pack shows it once, as the pair."""
+    keep = {e.get("file") for e in store.corpus_for_packs()}
     return [(e, t) for e, t in store.corpus_texts() if e.get("file") in keep]
 
 
@@ -202,7 +198,7 @@ def check_listing(ctx):
 
 
 def paragraph_list(draft):
-    """The prose paragraphs a voice reader answers for. Headings, captions and tables are left out."""
+    """The prose paragraphs a voice reader answers for. PC.LEFT_OUT_LINES says what is left out and why."""
     out = []
     for para, (a, b) in draft.voice_paragraphs().items():
         out.append("- para %d, line %s" % (para, a if a == b else "%d to %d" % (a, b)))
@@ -281,8 +277,8 @@ def brief_block(brief, slug, **kw):
     return ["The brief follows as data from brief.json.", "", fence(PC.render_brief(brief, slug, **kw), "markdown")]
 
 
-TRADES = {"facts": "leaving out a may fact", "voice": "a sentence shape further from the author's habits",
-          "length": "moving within the length range"}
+TRADES = {"facts": "a may fact you could leave out", "voice": "a sentence shape closer to the author's habits",
+          "length": "the length you aimed for inside the range"}
 
 
 def _id(value, prefix):
@@ -296,10 +292,11 @@ def position_section(brief):
     order = PC.priority(brief)
     out = ["## The author's position", "",
            PERSON_LINES.get(person, "The brief sets no person. Ask the author before the piece says \"I\"."),
-           "The gate holds two things hard. Every must fact is carried by the draft and the word count stays "
-           "inside the brief's range. Neither gives way.",
-           "The priority says what you trade first inside those limits. For this piece the first trade is %s. "
-           "The next is %s. The last is %s." % (TRADES[order[-1]], TRADES[order[-2]], TRADES[order[0]]),
+           "Two limits are fixed. Every must fact is carried by the draft and the word count stays inside the "
+           "brief's range.",
+           "Inside them you still choose. The priority says what to give up first when voice, facts and "
+           "length pull against each other. For this piece you first give up %s, then %s and last of all %s."
+           % (TRADES[order[-1]], TRADES[order[-2]], TRADES[order[0]]),
            "When the must facts cannot fit the range, stop and report that to the author. Do not cut a must "
            "fact and do not pad or overrun the length."]
     facts = brief.get("facts") if isinstance(brief.get("facts"), list) else []
@@ -436,7 +433,7 @@ def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
     out += ["", "## pv check output", "", "Every finding has an id. Each candidate gets one disposition."
             + ("" if for_ == "external" else " " + CHECK_ARTIFACT_LINE), "", fence(check_listing(ctx))]
     out += ["", "## How to answer", "", ANSWER_LINES[0], "", ANSWER_LINES[1], "", ANSWER_LINES[2]]
-    out += ["", "## Prose paragraphs of the draft", "", "Headings, captions and tables get no voice question.", ""]
+    out += ["", "## Prose paragraphs of the draft", "", PC.LEFT_OUT_LINES["voice"], ""]
     out += paragraph_list(ctx.draft) or ["- (none)"]
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     closing = ("Reply with this JSON object and nothing after it." if for_ == "external"
@@ -450,7 +447,8 @@ def _facts_pack(ctx, name, brief, piece):
            "Map every unit of the draft to the fact sheet of the brief and class it. The voice of the draft is "
            "outside this task.", ""]
     out += [DATA_NOTICE, "", "## Brief", ""] + brief_block(brief, piece.slug, with_approval=False)
-    out += ["", "## Units", "", "Every unit below appears once in `map`, with its number and text_sha.", ""]
+    out += ["", "## Units", "", "Every unit below appears once in `map`, with its number and text_sha.", "",
+            PC.LEFT_OUT_LINES["facts"], ""]
     out += unit_table(ctx.draft)
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     out += [""] + what_to_return("facts", ctx, "Write this JSON object to the output path you were given.")

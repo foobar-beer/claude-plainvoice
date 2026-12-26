@@ -119,21 +119,22 @@ class StructureClass(_Base):
         self.assertFalse([x for x in info if "structure" in x])
 
     def test_structure_leaves_the_total_it_divides_by(self):
-        # Two connectives are 2 of 11 units (18%) with the label cells counted and 2 of 7 (29%) without them.
+        # Three connectives are 3 of 12 units (25%) with the label cells counted and 3 of 8 (38%) without them.
         # Only the smaller total takes the share past the 25% maximum.
         k = self.k
         k.store.dial_set("facts.connective_max_share", 0.25)
         art = self.structure(k.artifact("facts"), "Grit", "Use", "1000", "6000")
         units = k.d().map_units()
-        conn = [u for u in units if u.kind == "sentence"][:1] + [u for u in units if u.kind == "sentence"][2:3]
+        sentences = [u for u in units if u.kind == "sentence"]
+        conn = [sentences[0], sentences[2], sentences[3]]
         for u in conn:
             next(e for e in art["map"] if e["unit"] == u.n).update(
                 {"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(k.draft))
         conds, _ = self.gate()
         counted = len(units) - 4
-        self.assertIn("2 of %d units carry no fact, at most 25%% may" % counted, conds[SHARE].detail)
-        self.assertEqual(counted, 7)
+        self.assertIn("3 of %d units carry no fact, at most 25%% may" % counted, conds[SHARE].detail)
+        self.assertEqual(counted, 8)
         self.assertFalse(conds[SHARE].ok)
 
     def test_structure_runs_do_not_join_connectives(self):
@@ -181,13 +182,19 @@ class StructureClass(_Base):
         self.assertEqual(self.unit("Dry the stone on a rack.").kind, "list-item")
         self.assertIn("is a list-item, so it cannot be structure", self.rejected(art))
 
-    def test_heading_stays_out_of_the_map(self):
+    def test_a_heading_is_mapped_and_is_a_label_only_when_short(self):
         k = self.k
         h = next(u for u in k.d().doc.units if u.kind == "heading")
+        self.assertIn(h.n, [u.n for u in k.d().map_units()])
         art = k.artifact("facts")
-        art["map"].append({"unit": h.n, "text_sha": PC.text_sha(h.text), "facts": [], "class": "structure",
-                           "why": "The title."})
-        self.assertIn("unit %d is a heading, which the map leaves out" % h.n, self.rejected(art))
+        self.assertIn("map is missing unit %d" % h.n,
+                      self.rejected(dict(art, map=[e for e in art["map"] if e["unit"] != h.n])))
+        # The kit's heading has seven words, one more than a label holds.
+        self.assertEqual(h.words, PC.LABEL_MAX_WORDS + 1)
+        e = next(e for e in art["map"] if e["unit"] == h.n)
+        e.update({"class": "structure", "facts": [], "why": "The title."})
+        self.assertIn("is structure, but a label of more than 6 words states something, map it as a unit",
+                      self.rejected(art))
 
     def test_needs_a_short_why_and_no_facts(self):
         k = self.k

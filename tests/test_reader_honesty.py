@@ -61,8 +61,8 @@ class Paragraphs(_Base):
         self.assertEqual(list(d.paragraphs()), [1, 2, 3, 4, 5, 6])
         a = self.voice()
         a["paragraphs"].append(dict(a["paragraphs"][0], para=1))
-        self.assertIn("para 1 holds no prose (a heading, caption or table), so it gets no voice question; leave it "
-                      "out", self.rejected("voice", a))
+        self.assertIn("para 1 holds no prose (a heading, caption, table or quoted block), so it gets no voice "
+                      "question; leave it out", self.rejected("voice", a))
         text = PK.reader_pack("voice", str(self.k.draft), self.k.piece, self.k.store)
         section = text[text.index("## Prose paragraphs of the draft"):text.index("## Draft with line numbers")]
         self.assertEqual([ln for ln in section.splitlines() if ln.startswith("- para")],
@@ -146,7 +146,7 @@ class Overall(_Base):
     def test_yes_passes(self):
         c = self.cond(OVERALL)
         self.assertTrue(c.ok, c.detail)
-        self.assertEqual(c.detail, "yes, confidence medium, 3 of 3 paragraphs yes, because The steps carry their "
+        self.assertEqual(c.detail, "yes, confidence medium, 3 of 3 paragraphs yes, because the steps carry their "
                                    "reasons the way the sink-stone notes do.")
 
     def test_no_fails_with_the_reasons_and_cannot_be_waived(self):
@@ -156,9 +156,9 @@ class Overall(_Base):
             "The author tells one story and this draft tells none."]), str(k.draft))
         c = self.cond(OVERALL)
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "no, confidence high, 3 of 3 paragraphs yes, because Every paragraph passes a "
+        self.assertEqual(c.detail, "no, confidence high, 3 of 3 paragraphs yes, because every paragraph passes a "
                                    "rule, but the author never "
-                                   "explains a step this evenly.; The author tells one story and this draft tells "
+                                   "explains a step this evenly; the author tells one story and this draft tells "
                                    "none.")
         with self.assertRaises(PvError) as cm:
             PC.waive("voice:overall", "It sounds like me to me.", str(k.draft))
@@ -190,7 +190,7 @@ class Overall(_Base):
 
     def test_findings_and_audit_status_print_the_overall_line(self):
         k = self.k
-        line = ("overall voice answer yes, confidence medium, 3 of 3 paragraphs yes, because The steps carry "
+        line = ("overall voice answer yes, confidence medium, 3 of 3 paragraphs yes, because the steps carry "
                 "their reasons the way the "
                 "sink-stone notes do.")
         self.assertEqual(self.pv("findings", "--draft", k.draft).stdout.splitlines()[0], line)

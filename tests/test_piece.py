@@ -229,19 +229,22 @@ REJECTIONS = [
     ("map_not_list", "facts", lambda k, a: dict(a, map={}), "map must be a list"),
     ("map_not_object", "facts", lambda k, a: dict(a, map=[1] + a["map"][1:]), "map[0] must be an object"),
     ("map_unit_unknown", "facts", lambda k, a: _map(a, 0, unit=500), "unit 500 is not a unit number of this draft"),
-    ("map_unit_heading", "facts", lambda k, a: _map(a, 0, unit=1), "unit 1 is a heading, which the map leaves out"),
+    # Unit 1 is the seven-word heading of the kit draft: a heading is mapped and this one is too long to be a label.
+    ("map_heading_too_long_for_structure", "facts",
+     lambda k, a: _map(a, 0, **{"class": "structure", "facts": [], "why": "page title"}),
+     "is structure, but a label of more than 6 words states something, map it as a unit"),
     ("map_unit_twice", "facts", lambda k, a: dict(a, map=a["map"] + [a["map"][0]]), "is mapped twice"),
     ("map_text_sha", "facts", lambda k, a: _map(a, 0, text_sha="ab" * 32), "text_sha abababababab does not match"),
     ("map_class", "facts", lambda k, a: _map(a, 0, **{"class": "true"}), "class 'true' must be one of supported"),
     ("map_facts_type", "facts", lambda k, a: _map(a, 0, facts="F1"), "facts must be a list of fact or stance ids"),
-    ("map_fact_unknown", "facts", lambda k, a: _map(a, 0, facts=["F8"]), "names F8, which is neither a fact nor a stance item of the brief"),
+    ("map_fact_unknown", "facts", lambda k, a: _map(a, 0, facts=["F8"]), "names 'F8', which is neither a fact nor a stance item of the brief"),
     ("map_supported_empty", "facts", lambda k, a: _map(a, 0, facts=[]),
      "is supported, so facts must name the fact or stance ids"),
     ("map_connective_why", "facts", lambda k, a: _map(a, 0, **{"class": "connective"}),
      "is connective, so why must say why"),
     ("map_bad_class_without_finding", "facts", lambda k, a: _fact_finding(k, a, "filler", "FACT-FILLER"),
      "is classed filler, but no FACT-FILLER finding sits on line"),
-    ("map_missing_unit", "facts", lambda k, a: dict(a, map=a["map"][1:]), "map is missing unit 2"),
+    ("map_missing_unit", "facts", lambda k, a: dict(a, map=a["map"][1:]), "map is missing unit 1"),
     # Requirements.
     ("requirements_not_list", "requirements", lambda k, a: dict(a, requirements=None), "requirements must be a list"),
     ("requirement_not_object", "requirements", lambda k, a: dict(a, requirements=["Q1"]),
@@ -1157,7 +1160,7 @@ class GateBindings(unittest.TestCase):
         k.write_brief(b)
         c = self.conds()["brief approved and unchanged"]
         self.assertFalse(c.ok)
-        self.assertEqual(c.detail, "the brief has 1 error; run pv brief validate")
+        self.assertEqual(c.detail, "the brief has 1 error, so pv reads nothing from it; run pv brief validate")
 
     # Files written by hand.
 
@@ -1185,7 +1188,8 @@ class GateBindings(unittest.TestCase):
         _forge(self.k, "coldread", self.k.artifact("coldread"))
         c = self.conds()["coldread artifact for the current draft"]
         self.assertFalse(c.ok)
-        self.assertIn("records no voice fingerprint", c.detail)
+        # With no pv block there is no fingerprint_version either, so it reads as stored by an older pv.
+        self.assertEqual(c.detail, PC.OLDER_PV)
 
     def test_forged_waiver_with_a_hash_line_only(self):
         import hashlib
@@ -1253,7 +1257,8 @@ class GateBindings(unittest.TestCase):
         k.store.dials_file.write_text(json.dumps(raw), encoding="utf-8")
         k.ingest_all()
         art = k.artifact("facts")
-        for n in (1, 2, 3):
+        # Four of the twelve units, the heading among them, so the share is above the cap of a quarter.
+        for n in (0, 1, 2, 3):
             art["map"][n].update({"class": "connective", "facts": [], "why": "A bridge."})
         PC.ingest("facts", art, str(k.draft))
         conds = self.conds()
@@ -1262,7 +1267,7 @@ class GateBindings(unittest.TestCase):
         self.assertIn("at most 25% may", share.detail)
         self.assertIn("(the dial says 1.0 but pv caps it at 0.25)", share.detail)
         self.assertFalse(run.ok)
-        self.assertIn("3 units in a row carry no fact, at most 2 may", run.detail)
+        self.assertIn("4 units in a row carry no fact, at most 2 may", run.detail)
         self.assertIn("(the dial says 100 but pv caps it at 2)", run.detail)
         voice = conds["a voice resolves"]
         self.assertFalse(voice.ok)
@@ -1549,7 +1554,7 @@ class GateHonesty(unittest.TestCase):
 
     def test_unchecked_fact_sources_are_listed(self):
         k = self.k
-        self.assertIn("1 fact rests on a source pv could not check: F2 author", self.res().info)
+        self.assertIn("1 fact rests on the author's word (F2)", self.res().info)
         b = k.piece.brief()
         b["facts"].append({"id": "F5", "claim": "Whetstones come in many grits.",
                            "source": {"type": "web", "ref": "https://example.com/grits", "quote": "many grits"},
@@ -1560,8 +1565,9 @@ class GateHonesty(unittest.TestCase):
         k.ingest_all()
         res = self.res()
         self.assertEqual(res.failed, 0, [c.line() for c in res.conds if not c.ok])
-        self.assertIn("2 facts rest on a source pv could not check: F2 author, F5 web", res.info)
-        self.assertIn("INFO  2 facts rest on a source pv could not check: F2 author, F5 web",
+        self.assertIn("1 fact rests on the author's word (F2); 1 fact rests on a web page pv does not fetch (F5)",
+                      res.info)
+        self.assertIn("INFO  1 fact rests on the author's word (F2); 1 fact rests on a web page pv does not fetch (F5)",
                       self.gate_cli().stdout.splitlines())
 
     # 9. Warn findings and deletions that would drop a fact.
@@ -1731,7 +1737,7 @@ class FindingsAndWaive(unittest.TestCase):
         self.assertEqual(sorted(lines), sorted(PC.INSTRUMENTS))
         self.assertEqual(r.stdout.splitlines()[-1], "author waivers 0")
         self.assertIn("present  block 0 open, 0 waived  warn 1 open, 0 waived", lines["voice"])
-        self.assertIn("missing", lines["external"])
+        self.assertIn("not required, external.enabled is false", lines["external"])
 
 
 class Pieces(unittest.TestCase):

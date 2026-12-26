@@ -140,7 +140,7 @@ class Packs(unittest.TestCase):
         text = self.reader("facts")
         self.assertNoVoiceMaterial(text)
         self.assertNoPrivate(text)
-        self.assertIn("The brief follows as data from brief.json.\n\n```markdown\n# Sharpening", text)
+        self.assertRegex(text, r"The brief follows as data from brief.json.\n\n````+markdown\n# Sharpening")
         for header in ("## Brief", "\n## Audience\n", "\n## Requirements\n", "\n## Facts\n", "\n## Assets\n",
                        "\n## Outline\n", "## Units", "## Draft with line numbers", "## What to return"):
             self.assertIn(header, text)
@@ -204,9 +204,10 @@ class Packs(unittest.TestCase):
         self.assertEqual([e["class"] for e in shape["map"]][1:], ["connective", "structure"])
         self.assertIn("The example below maps unit %d and unit %d of this draft, then unit %d as a cell that "
                       "labels a table." % (plain[0], plain[1], min(labels)), text)
-        self.assertNotEqual(units[0].kind, "heading")
+        # The heading is a unit of the map like any other, so the example may start on it.
+        self.assertEqual(units[0].kind, "heading")
         kinds = {u.n: u.kind for u in self.k.d().doc.units}
-        self.assertEqual(kinds[shape["map"][0]["unit"]], "sentence")
+        self.assertIn(kinds[shape["map"][0]["unit"]], PC.MAP_UNIT_KINDS)
 
     def test_writer_pack_states_the_asset_convention(self):
         text = self.pack("writer", "--piece", "whetstone")

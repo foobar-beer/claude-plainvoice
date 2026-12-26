@@ -722,8 +722,10 @@ def main(argv=None):
     try:
         return args.func(args) or 0
     except PvError as e:
-        err("pv: %s" % e)
-        return 2
+        # One line of stderr, or one per error when a brief does not pass validation, which exits 1.
+        for line in getattr(e, "lines", None) or [str(e)]:
+            err("pv: %s" % line)
+        return getattr(e, "exit_code", 2)
     except BrokenPipeError:
         try:
             sys.stdout.close()

@@ -5,6 +5,8 @@ messages all pass through printable() before they reach a terminal. JSON
 output keeps the stored values and escapes these characters instead.
 """
 
+import re
+
 # C0 controls, DEL and C1 controls (ESC opens a terminal escape sequence).
 _CONTROLS = list(range(0x00, 0x20)) + [0x7F] + list(range(0x80, 0xA0))
 # The Unicode line and paragraph separators, which some terminals and editors break a line on.
@@ -23,6 +25,23 @@ _BLANK = ([0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0xFFF9, 0xFFFA, 0xFFFB, 0x034
            0xFFA0] + list(range(0xFE00, 0xFE10)) + list(range(0xE0100, 0xE01F0)))
 
 UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE + _BLANK)
+
+
+def char_class(points):
+    """A regex character class matching exactly the code points given, written as ranges."""
+    ranges, pts = [], sorted(points)
+    for p in pts:
+        if ranges and ranges[-1][1] == p - 1:
+            ranges[-1][1] = p
+        else:
+            ranges.append([p, p])
+    return "[" + "".join("\\U%08X" % a if a == b else "\\U%08X-\\U%08X" % (a, b) for a, b in ranges) + "]"
+
+
+# The same set as a compiled class, so a long value is scanned at the speed of the regex engine.
+RE_UNPRINTABLE = re.compile(char_class(UNPRINTABLE))
+RE_UNPRINTABLE_BUT_TAB = re.compile(char_class(UNPRINTABLE - {0x09}))
+RE_UNPRINTABLE_BUT_NL = re.compile(char_class(UNPRINTABLE - {0x0A}))
 # An error that echoes a path shows at most this much of it.
 PATH_SHOWN = 120
 
@@ -37,8 +56,7 @@ def printable(text, limit=None):
     """
     if text is None:
         return ""
-    t = "".join(" " if ord(ch) in UNPRINTABLE else ch for ch in str(text))
-    t = " ".join(t.split())
+    t = " ".join(RE_UNPRINTABLE.sub(" ", str(text)).split())
     if limit and len(t) > limit:
         t = t[:max(1, limit - 4)].rstrip() + " ..."
     return t
@@ -46,7 +64,7 @@ def printable(text, limit=None):
 
 def control_chars(text, allow=""):
     """The unprintable characters in text other than those in allow, as U+XXXX names."""
-    return sorted({"U+%04X" % ord(ch) for ch in text if ord(ch) in UNPRINTABLE and ch not in allow})
+    return sorted({"U+%04X" % ord(ch) for ch in set(RE_UNPRINTABLE.findall(text)) if ch not in allow})
 
 
 def printable_block(text, limit=20000):
@@ -60,8 +78,7 @@ def printable_block(text, limit=20000):
     if text is None:
         return ""
     t = str(text).replace("\r\n", "\n").replace("\r", "\n")
-    lines = ["".join(" " if ord(ch) in UNPRINTABLE and ch != "\t" else ch for ch in ln).rstrip()
-             for ln in t.split("\n")]
+    lines = [RE_UNPRINTABLE_BUT_TAB.sub(" ", ln).rstrip() for ln in t.split("\n")]
     while lines and not lines[-1]:
         lines.pop()
     t = "\n".join(lines)

@@ -19,6 +19,7 @@ easy route to that.
 """
 
 import hashlib
+import html as _html
 import json
 import os
 import re
@@ -28,8 +29,8 @@ from pathlib import Path
 
 from . import check as C
 from . import detect
-from .safetext import UNPRINTABLE, control_chars, printable, printable_block, shown_path
-from .segment import RE_TABLE_SEP, find_span, normalize_ws, segment
+from .safetext import RE_UNPRINTABLE, RE_UNPRINTABLE_BUT_NL, UNPRINTABLE, control_chars, printable, printable_block, shown_path
+from .segment import RE_LINKDEF, RE_TABLE_SEP, count_words, find_span, normalize_ws, segment
 from .voice import DIAL_CAPS, PvError, Store, atomic_write, now, project_root, read_utf8, resolve_path
 
 SCHEMA_PIECE = "plainvoice.piece.v1"
@@ -52,8 +53,9 @@ READER_CODES = {
 # wrote it, never only that no rule rejects it.
 VOICE_ANSWERS = ("yes", "no", "cannot tell")
 CONFIDENCES = ("high", "medium", "low")
-# Paragraphs that get the voice question: those holding prose. Headings, captions and tables get none.
-VOICE_PARA_KINDS = ("sentence", "list-item")
+# Paragraphs that get the voice question: those holding the author's prose. A code-lead-in is the sentence
+# before a code block, so it is prose like any other. LEFT_OUT says what gets no question and why.
+VOICE_PARA_KINDS = ("sentence", "code-lead-in", "list-item")
 FINDING_KINDS = ("register",)
 # Brief fields that quote a source or describe multi-line material, by their path with list positions left
 # out. A newline and a tab are part of such a value: a fact may quote nine lines of a pipeline step and an
@@ -68,18 +70,28 @@ MAX_UNIT_IDS = 3
 MAX_OVERALL_REASONS = 3
 EVIDENCE_REQUIRED = ("voice", "external", "facts")
 FINDING_SEVERITIES = ("block", "warn")
-MAP_UNIT_KINDS = ("sentence", "list-item", "table-cell", "caption")
+# Every unit pv segment finds holds words a reader reads, so every kind is in the fact map. A quoted block is
+# someone else's words, but quoting them is a claim that they were said. A heading is often the piece's
+# boldest claim.
+MAP_UNIT_KINDS = ("sentence", "code-lead-in", "list-item", "table-cell", "caption", "heading", "blockquote")
 FACT_CLASSES = ("supported", "connective", "structure", "unsupported", "filler", "fabricated-experience")
-# structure is for a cell that labels a table, so it is accepted only on these unit kinds.
+# structure is for a label: a heading or a table cell that names what follows and states nothing. It is accepted
+# only on these unit kinds and only on a unit short enough to be a label.
 STRUCTURE_KINDS = ("table-cell", "heading")
+LABEL_MAX_WORDS = 6
+# Sentence punctuation with more words after it ends one statement and starts another, so a label holds none.
+RE_LABEL_SENTENCE = re.compile(r"[.!?;:]+[\"'”’)\]*_]*\s+\S*[^\W_]")
 STRUCTURE_WHY_MAX = 200
 FACT_CLASS_DEFS = (
     ("supported", "the unit states a fact from the sheet, in wording no stronger than the fact's claim"),
     ("connective", "a clause-length bridge that could not be joined to a neighbor, with the reason in `why`; a "
                    "full sentence that only links two others is filler"),
-    ("structure", "a table cell that labels the table and states no fact, such as the header cell \"Grit\" or a "
-                  "row label, with a short `why` (\"column header\"); it never fits a sentence, list item or caption. "
-                  "pv reports it on any cell outside the header row and the first column"),
+    ("structure", "a heading or a table cell that labels what follows and states no fact, such as the header cell "
+                  "\"Grit\", a row label or the heading \"Choosing a stone\", with a short `why` (\"column "
+                  "header\"). A label holds at most %d words and no sentence punctuation followed by more words; a "
+                  "longer one states something and is mapped like a sentence. It never fits a sentence, list item, "
+                  "caption or quoted block. pv reports it on any cell outside the header row and the first column"
+                  % LABEL_MAX_WORDS),
     ("unsupported", "the unit makes a claim no fact on the sheet supports"),
     ("filler", "the unit restates the one before it, announces what comes next, summarizes or decorates "
                "without a claim"),
@@ -87,6 +99,28 @@ FACT_CLASS_DEFS = (
                               "`author` and no stance item behind it"),
 )
 WORD_COUNT_NOTE = "every unit pv segment finds, quoted blocks and code left out"
+# What the fact map and the voice paragraphs leave out of a draft and why. The facts and voice packs print the
+# line for their reader and the gate counts what this draft holds of each. Text inside an HTML block is in
+# neither: pv cannot read it, so the gate fails while one holds words a reader would see.
+RE_HTML_HIDDEN = re.compile(r"<!--.*?(?:-->|\Z)|<(script|style)\b.*?(?:</\1\s*>|\Z)", re.S | re.I)
+RE_ANY_TAG = re.compile(r"</?[A-Za-z!][^>]*>")
+RE_ALT_ATTR = re.compile(r"""\b(?:alt|title|aria-label)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
+HTML_LINE = ("pv cannot read text inside an HTML block, so the gate fails while one holds words a reader would see; "
+             "write that text as markdown.")
+LEFT_OUT_LINES = {
+    "facts": "What the map leaves out and why: code blocks (commands and output; the sentence that introduces one is "
+             "a unit), front matter (site metadata, not the piece) and link definitions (addresses no reader "
+             "sees). " + HTML_LINE,
+    "voice": "What the paragraph question leaves out and why: headings, captions and tables (labels and data, too "
+             "short to compare with the corpus passage by passage; raise a finding on the line when one is off), "
+             "quoted blocks (someone else's words, which pv check leaves out too), code blocks and front matter "
+             "(not prose). " + HTML_LINE,
+}
+# The brief's length, in words, as validation accepts it. A number outside it is refused before any use.
+LENGTH_BOUNDS = (1, 100000)
+# The version of what an artifact's voice fingerprint covers. An artifact stored under another version was read
+# by an older pv, so nothing in it can say whether the voice changed since.
+FINGERPRINT_VERSION = 1
 BAD_CLASS_CODE = {"unsupported": "FACT-UNSUPPORTED", "filler": "FACT-FILLER",
                   "fabricated-experience": "FACT-FABRICATED"}
 EXTERNAL_STATUSES = ("ok", "inconclusive", "unavailable")
@@ -179,6 +213,11 @@ def text_sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _kinds(kinds):
+    """sentence, list-item and caption: unit kinds for a message, joined the way a sentence lists them."""
+    return ", ".join(kinds[:-1]) + " and " + kinds[-1] if len(kinds) > 1 else "".join(kinds)
+
+
 def _plural(n, word, many=None):
     return "%d %s" % (n, word if n == 1 else (many or word + "s"))
 
@@ -245,7 +284,7 @@ class Piece:
                 m = json.load(fh)
         except FileNotFoundError:
             raise PvError("no piece %s at %s" % (self.slug, self.dir))
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise PvError("%s is not valid JSON: %s" % (shown_path(self.piece_file), e))
         except OSError as e:
             raise PvError("cannot read %s (%s)" % (shown_path(self.piece_file), e.strerror or e))
@@ -262,16 +301,31 @@ class Piece:
         return (self.root / self.draft_rel).resolve()
 
     def brief(self):
-        """The brief as a dict, or None when there is none yet."""
+        """The brief as a dict, or None when there is none yet. Every command reads the brief here, so none
+        touches a brief whose structure does not pass validation; BriefInvalid lists the errors instead."""
+        brief = self.brief_raw()
+        if brief is not None:
+            errors = structure_errors(brief)
+            if errors:
+                raise BriefInvalid(self, errors)
+        return brief
+
+    def brief_raw(self):
+        """The brief as the file holds it, unvalidated. Only pv brief validate reads it this way."""
         if not self.brief_file.is_file():
             return None
         try:
             with open(self.brief_file, encoding="utf-8") as fh:
-                return json.load(fh)
-        except ValueError as e:
-            raise PvError("%s is not valid JSON: %s" % (shown_path(self.brief_file), e))
+                brief = json.load(fh)
+        except (ValueError, RecursionError) as e:
+            raise BriefInvalid(self, ["brief.json is not valid JSON (%s)" % (
+                str(e) if isinstance(e, ValueError) else "it nests too deep to read")])
         except OSError as e:
             raise PvError("cannot read %s (%s)" % (shown_path(self.brief_file), e.strerror or e))
+        if too_deep(brief):
+            raise BriefInvalid(self, ["brief.json nests deeper than %d levels; a brief is a few levels deep"
+                                      % MAX_JSON_DEPTH])
+        return brief
 
     def audit_dir(self, sha):
         return self.audits_dir / sha[:12]
@@ -300,7 +354,7 @@ class Piece:
         for line in lines:
             try:
                 e = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(e, dict):
                 out.append(e)
@@ -519,9 +573,49 @@ class Draft:
         return dict(sorted(out.items()))
 
     def voice_paragraphs(self):
-        """The paragraphs a voice reader answers for: those holding a sentence or a list item."""
+        """The paragraphs a voice reader answers for: those holding a sentence, a code-lead-in or a list item."""
         prose = {u.para for u in self.doc.units if u.kind in VOICE_PARA_KINDS}
         return {k: v for k, v in self.paragraphs().items() if k in prose}
+
+    def left_out(self):
+        """What this draft holds that the fact map or the voice paragraphs leave out, as {reader: [phrase]}."""
+        doc = self.doc
+        blocks = [b for b in doc.blocks if b.kind in ("heading", "caption", "table", "blockquote") and b.units]
+        count = lambda kind: sum(1 for b in blocks if b.kind == kind)
+        code = sum(1 for b in doc.blocks if b.kind == "code")
+        linkdefs = sum(1 for b in doc.blocks if b.kind == "html" and b.lines
+                       and RE_LINKDEF.match(self.lines[b.lines[0][0] - 1]))
+        front = ["front matter"] if doc.front_matter else []
+        facts = ([_plural(code, "code block")] if code else []) + front + (
+            [_plural(linkdefs, "link definition")] if linkdefs else [])
+        voice = ["%s" % _plural(n, word) for n, word in (
+            (count("heading"), "heading"), (count("caption"), "caption"), (count("table"), "table"),
+            (count("blockquote"), "quoted block"), (code, "code block")) if n] + front
+        return {"facts": facts, "voice": voice}
+
+    def html_text(self):
+        """(first line, words) for each HTML block that holds text a reader would see.
+
+        An HTML block runs from the line pv segment marks html to the next line of any other block. Comments,
+        scripts and styles are hidden from a reader. Tags are not text, but an alt attribute is."""
+        doc = self.doc
+        owned = {ln for b in doc.blocks for ln, _, _ in b.lines}
+        out = []
+        for b in doc.blocks:
+            if b.kind != "html" or not b.lines:
+                continue
+            first = last = b.lines[0][0]
+            if first > len(self.lines) or RE_LINKDEF.match(self.lines[first - 1]):
+                continue
+            while last < len(self.lines) and last + 1 not in owned:
+                last += 1
+            text = RE_HTML_HIDDEN.sub(" ", "\n".join(self.lines[first - 1:last]))
+            alts = [next(g for g in m.groups() if g is not None) for m in RE_ALT_ATTR.finditer(text)]
+            seen = _html.unescape(RE_ANY_TAG.sub(" ", text))
+            words = count_words(seen) + sum(count_words(_html.unescape(a)) for a in alts)
+            if words:
+                out.append((first, words))
+        return out
 
     def numbered(self):
         width = len(str(max(1, self.n_lines)))
@@ -568,13 +662,35 @@ def _shown(v, limit=60):
     return "'%s'" % printable(v, limit) if isinstance(v, str) else printable(repr(v), limit)
 
 
+MAX_JSON_DEPTH = 32
+
+
+def too_deep(obj, limit=MAX_JSON_DEPTH):
+    """Whether a JSON value nests deeper than limit, found without recursion."""
+    stack = [(obj, 1)]
+    while stack:
+        v, d = stack.pop()
+        if isinstance(v, (dict, list)):
+            if d > limit:
+                return True
+            stack.extend((x, d + 1) for x in (v.values() if isinstance(v, dict) else v))
+    return False
+
+
+def _num(n):
+    """A whole number for a message. One too long to read is named by its size, never written out."""
+    return str(n) if -10 ** 12 < n < 10 ** 12 else "a number of more than 12 digits"
+
+
 def _h(v):
     """v when it can be looked up in a set or a dict, else None. A reader may put a list where an id belongs."""
     return v if isinstance(v, (str, int, float, bool)) else None
 
 
 def _resolve_ref(root, ref):
-    p = Path(ref).expanduser()
+    """Where a doc ref points: an absolute path as given, a relative one under the project. A ref is never
+    home-expanded; validation refuses one that starts with ~."""
+    p = Path(ref)
     return p if p.is_absolute() else Path(root) / p
 
 
@@ -586,6 +702,8 @@ def asset_path_problem(root, path):
         return "holds a NUL character"
     if path.startswith("~") or Path(path).is_absolute():
         return "must be relative to the project, not absolute"
+    if root is None:
+        return None
     try:
         (Path(root) / path).resolve().relative_to(Path(root).resolve())
     except ValueError:
@@ -613,8 +731,32 @@ def asset_file_ok(root, path):
     return True, None
 
 
+class BriefInvalid(PvError):
+    """A brief whose structure does not pass validation. No command reads it; the CLI prints the errors and
+    exits 1."""
+    exit_code = 1
+
+    def __init__(self, piece, errors):
+        self.errors = list(errors)
+        shown = ["error: %s" % printable(e) for e in self.errors[:20]]
+        if len(self.errors) > 20:
+            shown.append("and %d more" % (len(self.errors) - 20))
+        # Each line is printable, so the CLI prints one line of stderr for each.
+        self.lines = (["the brief of piece %s does not pass validation, so pv reads nothing from it (%s):"
+                       % (piece.slug, _plural(len(self.errors), "error"))] + shown
+                      + ["fix it and run pv brief validate --piece %s" % piece.slug])
+        super().__init__("\n".join(self.lines))
+
+
+def structure_errors(brief):
+    """The errors of a brief in itself, before any file or voice is consulted. A brief with none is safe for
+    every command to read."""
+    return validate_brief(brief, None, None)[0]
+
+
 def validate_brief(brief, root, store=None):
-    """Return (errors, warnings) for a brief dict."""
+    """Return (errors, warnings) for a brief dict. With root None the checks that read a file are skipped,
+    which is what structure_errors runs."""
     errors, warnings = [], []
     E, W = errors.append, warnings.append
     if not isinstance(brief, dict):
@@ -645,8 +787,11 @@ def validate_brief(brief, root, store=None):
     if not isinstance(ln, dict) or not all(isinstance(ln.get(k), int) and not isinstance(ln.get(k), bool)
                                            for k in ("min", "max")):
         E("length must be {\"min\": <words>, \"max\": <words>} with whole numbers")
-    elif not 0 < ln["min"] <= ln["max"]:
-        E("length min must be above 0 and not above max (it is %d to %d)" % (ln["min"], ln["max"]))
+    elif not all(LENGTH_BOUNDS[0] <= ln[k] <= LENGTH_BOUNDS[1] for k in ("min", "max")):
+        E("length min and max must each be between %d and %d words (they are %s and %s)" % (
+            LENGTH_BOUNDS + (_num(ln["min"]), _num(ln["max"]))))
+    elif not ln["min"] <= ln["max"]:
+        E("length min must not be above max (it is %d to %d)" % (ln["min"], ln["max"]))
 
     aud = brief.get("audience")
     if not isinstance(aud, dict):
@@ -743,6 +888,10 @@ def validate_brief(brief, root, store=None):
             E("%s source.type must be one of %s" % (w, ", ".join(SOURCE_TYPES)))
         if not _nonempty(src.get("ref")):
             E(w + " source.ref must name the file, command, URL or 'conversation'")
+        elif src["ref"].lstrip().startswith("~"):
+            E(w + " source.ref starts with ~, which pv never expands; give the path from the project root or "
+                  "an absolute path")
+            continue
         elif len(src["ref"]) > MAX_PATH_CHARS:
             E("%s source.ref is %d characters long, more than the %d a ref may have"
               % (w, len(src["ref"]), MAX_PATH_CHARS))
@@ -758,7 +907,7 @@ def validate_brief(brief, root, store=None):
                 E(w + " is verified, so source.quote must hold the quoted line or output")
             if not _nonempty(f.get("how")):
                 E(w + " is verified, so how must say how it was checked")
-            if st == "doc" and _nonempty(src.get("ref")) and _nonempty(src.get("quote")):
+            if st == "doc" and root is not None and _nonempty(src.get("ref")) and _nonempty(src.get("quote")):
                 path = _resolve_ref(root, src["ref"])
                 try:
                     found = path.is_file()
@@ -803,7 +952,8 @@ def validate_brief(brief, root, store=None):
                 E("%s path %s %s" % (w, shown_path(a["path"]), why))
         if a.get("status") not in ASSET_STATUSES:
             E("%s status must be one of %s" % (w, ", ".join(ASSET_STATUSES)))
-        if a.get("status") == "ready" and _nonempty(a.get("path")) and not asset_path_problem(root, a["path"]):
+        if a.get("status") == "ready" and root is not None and _nonempty(a.get("path")) \
+                and not asset_path_problem(root, a["path"]):
             ok, why = asset_file_ok(root, a["path"])
             if not ok:
                 W("%s is marked ready but %s %s" % (w, shown_path(a["path"]), why))
@@ -861,8 +1011,6 @@ def validate_brief(brief, root, store=None):
 
     for line in brief_callouts(brief):
         W(line)
-    if facts and not [f for f in facts if f.get("weight", "must") == "must"]:
-        W("no fact is required, so the gate checks none; make the facts the piece cannot do without must")
     return errors, warnings
 
 
@@ -877,10 +1025,13 @@ def brief_callouts(brief):
         out.append("nothing of the author's own to say, the draft will read as a paraphrase of its sources "
                    "(person is first, with no fact of source type author and no stance item)")
     must = [f for f in facts if f.get("weight", "must") == "must"]
+    if facts and not must:
+        out.append("no fact is required, so the gate checks none; make the facts the piece cannot do without must")
     ln = b.get("length")
     mx = ln.get("max") if isinstance(ln, dict) else None
-    if must and isinstance(mx, int) and not isinstance(mx, bool) and mx > 0 \
-            and mx / len(must) < MIN_WORDS_PER_MUST_FACT:
+    # Integer arithmetic only, on a number validation accepts, so no length can overflow it.
+    if must and isinstance(mx, int) and not isinstance(mx, bool) and LENGTH_BOUNDS[0] <= mx <= LENGTH_BOUNDS[1] \
+            and mx < MIN_WORDS_PER_MUST_FACT * len(must):
         out.append("%d must facts in at most %d words leaves %d words per fact; mark some may or raise the length"
                    % (len(must), mx, mx // len(must)))
     return out
@@ -908,6 +1059,12 @@ def _priority_ok(pr):
 def priority(brief):
     pr = brief.get("priority") if isinstance(brief, dict) else None
     return list(pr) if _priority_ok(pr) else list(DEFAULT_PRIORITY)
+
+
+def priority_sentence(brief):
+    """The priority as a plain sentence: what gives way first when voice, facts and length conflict."""
+    order = priority(brief)
+    return "when they conflict, %s gives way first, %s next and %s last." % (order[-1], order[-2], order[0])
 
 
 def _field_kind(field):
@@ -983,10 +1140,26 @@ def unchecked_facts(brief, root):
             try:
                 if path.is_file() and normalize_ws(src["quote"]) in normalize_ws(read_utf8(path)):
                     continue
-            except (OSError, UnicodeDecodeError):
+            except (OSError, UnicodeDecodeError, ValueError):
                 pass
-        out.append("%s %s" % (f.get("id"), st))
+        out.append((printable(f.get("id"), 20), st))
     return out
+
+
+# What a fact pv could not confirm rests on, by its source type.
+RESTS_ON = (("author", "the author's word"), ("run", "a command run pv did not repeat"),
+            ("web", "a web page pv does not fetch"), ("doc", "a document quote pv could not find"))
+
+
+def unchecked_line(unchecked):
+    """2 facts rest on the author's word (F1, F2); 1 fact rests on a web page pv does not fetch (F5)."""
+    parts = []
+    for st, what in RESTS_ON + ((None, "a source pv could not check"),):
+        ids = [fid for fid, t in unchecked if t == st or (st is None and t not in dict(RESTS_ON))]
+        if ids:
+            parts.append("%s on %s (%s)" % ("1 fact rests" if len(ids) == 1 else "%d facts rest" % len(ids), what,
+                                           ", ".join(ids)))
+    return "; ".join(parts)
 
 
 def clear_stale_approval(piece, brief):
@@ -1033,10 +1206,29 @@ def _multi(value):
 
 
 def _fenced(value, indent="    "):
-    """A multi-line brief value as an indented fenced block, so no line of it starts a line of pv's own."""
-    text = printable_block(value)
+    """A brief value as a fenced block, so no line of it starts a line of pv's own or opens markdown structure.
+
+    The fence is longer than the longest run of backticks in the text it holds, so no line of the value can
+    close it. A value that is not a string is shown as it would be on one line."""
+    text = printable_block(value) if isinstance(value, str) else _p(value)
     ticks = "`" * max(3, max([len(m) for m in re.findall(r"`+", text)] + [0]) + 1)
     return [indent + ticks + "text"] + [indent + ln if ln else "" for ln in text.split("\n")] + [indent + ticks]
+
+
+# What opens a block when it starts a line or a list item: a heading, a quote, a list, a fence, a table, HTML or
+# a setext underline.
+RE_BLOCK_START = re.compile(r"\s*(?:[#>|<=+*_~`-]|\d+[.)])")
+
+
+def _lead(value):
+    """A value that starts a list item, printable, with a backslash before a character that would open a block
+    there, so the item shows the value as text."""
+    text = _p(value)
+    m = RE_BLOCK_START.match(text)
+    if not m:
+        return text
+    i = len(m.group(0)) - 1 if not m.group(0).strip()[:1].isdigit() else m.end() - 1
+    return text[:i] + "\\" + text[i:]
 
 
 def _p(value):
@@ -1083,10 +1275,9 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
                 "- Register: %s" % _p(b.get("register")),
                 "- Length: %s to %s words" % (_p(ln.get("min", "?")), _p(ln.get("max", "?"))),
                 "- Person: %s" % (_p(b.get("person")) or "not set"),
-                "- Priority when they conflict (gives way last to first): %s" % ", ".join(
-                    _p(x) for x in priority(b))]
+                "- Priority: %s" % priority_sentence(b)]
     if "publication" in parts:
-        out += ["", "## Publication", "", _p(b.get("publication"))]
+        out += ["", "## Publication", ""] + _fenced(b.get("publication"), "")
     aud = b.get("audience") or {}
     if not isinstance(aud, dict):
         aud = {}
@@ -1098,17 +1289,19 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
                 "- Wants: %s" % _p(aud.get("wants")),
                 "- Acts when: %s" % _p(aud.get("acts_when"))]
         out.append("- Insulted by:")
-        out += ["  - %s" % _p(x) for x in (aud.get("insulted_by") or ["(none)"])]
+        out += ["  - %s" % _lead(x) for x in (aud.get("insulted_by") or ["(none)"])]
         out.append("- Not for:")
-        out += ["  - %s" % _p(x) for x in (aud.get("not_for") or ["(none)"])]
+        out += ["  - %s" % _lead(x) for x in (aud.get("not_for") or ["(none)"])]
     if "insulted_by" in parts:
         out += ["", "## What insults the audience (audience.insulted_by)", "",
-                _md_list([_p(x) for x in aud.get("insulted_by") or []])]
+                _md_list([_lead(x) for x in aud.get("insulted_by") or []])]
+    # A value that stands on a line of its own is fenced, so a value of backticks, a heading or a comment opens
+    # nothing in the markdown around it.
     if "purpose" in parts:
-        out += ["", "## Goal", "", _p(b.get("goal")), "", "## Call to action", "",
-                _p(b.get("call_to_action")), "", "## Angle", "", _p(b.get("angle"))]
+        for head, key in (("Goal", "goal"), ("Call to action", "call_to_action"), ("Angle", "angle")):
+            out += ["", "## %s" % head, ""] + _fenced(b.get(key), "")
     if "call_to_action" in parts:
-        out += ["", "## Call to action", "", _p(b.get("call_to_action"))]
+        out += ["", "## Call to action", ""] + _fenced(b.get("call_to_action"), "")
     if "requirements" in parts:
         out += ["", "## Requirements", ""]
         reqs = [r for r in b.get("requirements") or [] if isinstance(r, dict)]
@@ -1170,7 +1363,7 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
                 out.append("  - stance: %s" % ", ".join("%s %s" % (_p(i), _p(stance_text.get(i, ""))) for i in mine))
             out.append("  - assets: %s" % (", ".join(_p(i) for i in x.get("assets") or []) or "(none)"))
     if "avoid" in parts:
-        out += ["", "## Avoid", "", _md_list([_p(x) for x in b.get("avoid") or []])]
+        out += ["", "## Avoid", "", _md_list([_lead(x) for x in b.get("avoid") or []])]
     return "\n".join(out)
 
 
@@ -1245,12 +1438,16 @@ class VoiceIndex:
 class Ctx:
     """Everything pv computes itself to judge an artifact."""
 
-    def __init__(self, piece, draft, store=None, include_corpus=None):
+    _READ = object()
+
+    def __init__(self, piece, draft, store=None, include_corpus=None, brief=_READ):
         self.piece = piece
         self.draft = draft
         self.store = resolve_store(store)
         self.dials = voice_dials(self.store)
-        self.brief = piece.brief() if piece is not None else None
+        # The gate passes the brief it read, None when that brief did not pass validation. Everyone else reads
+        # it here, through the validating loader.
+        self.brief = (piece.brief() if piece is not None else None) if brief is Ctx._READ else brief
         if include_corpus is None:
             # Only the external instrument reads this. Its pack holds the corpus only when the dials allow it.
             include_corpus = bool(self.dials.get("external", {}).get("include_corpus"))
@@ -1261,7 +1458,9 @@ class Ctx:
     @property
     def check(self):
         if self._check is None:
-            self._check = C.check_with_voice(self.draft.text, self.store, path=str(self.draft.path),
+            # Always under the time limit of limits.check_seconds: a draft that cannot be read in time gets a
+            # U-TIMEOUT block finding and fails, never a gate that hangs.
+            self._check = C.check_with_voice(self.draft.text, self.store, bounded=True, path=str(self.draft.path),
                                              source_sha=self.draft.sha)
         return self._check
 
@@ -1291,6 +1490,16 @@ class Problems:
 def _fwhere(n, f):
     fid = f.get("id") if isinstance(f, dict) and isinstance(f.get("id"), str) else None
     return "findings[%d]%s" % (n, " (%s)" % fid if fid else "")
+
+
+def label_problem(u):
+    """Why a unit is too much to be a label, or None. A label names what follows and states nothing."""
+    if u.words > LABEL_MAX_WORDS:
+        return "a label of more than %d words states something, map it as a unit" % LABEL_MAX_WORDS
+    if RE_LABEL_SENTENCE.search(u.text):
+        return ("a label holds no sentence punctuation followed by more words. This one does, so it states "
+                "something; map it as a unit")
+    return None
 
 
 def _brief_problem(eid, ids):
@@ -1554,8 +1763,8 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
         para = p.get("para")
         if not isinstance(para, int) or isinstance(para, bool) or para not in want:
             if _h(para) in every:
-                P("%s para %d holds no prose (a heading, caption or table), so it gets no voice question; "
-                  "leave it out" % (w, para))
+                P("%s para %d holds no prose (a heading, caption, table or quoted block), so it gets no voice "
+                  "question; leave it out" % (w, para))
             else:
                 P("%s para %r is not a prose paragraph of this draft (they are %s)"
                   % (w, para, _ids([str(x) for x in want]) or "none"))
@@ -1572,6 +1781,9 @@ def _validate_paragraphs(art, ctx, P, located, include_corpus):
             P("%s would_author_write_it %r must be yes, no or cannot tell" % (w, verdict))
         if not _nonempty(p.get("why")):
             P(w + " why must say what the compared passages do that the paragraph does or does not do")
+        elif verdict == "cannot tell" and quote_words(p["why"]) < MIN_QUOTE_WORDS:
+            P("%s is cannot tell, so why must say in at least %d different words what the corpus lacks to tell"
+              % (w, MIN_QUOTE_WORDS))
         cw = p.get("compared_with", [])
         if not isinstance(cw, list) or not all(isinstance(x, str) for x in cw):
             P(w + " compared_with must be a list of corpus:<file>#<first words of the passage>")
@@ -1658,8 +1870,8 @@ def _validate_overall(art, P, required):
             P("overall.answer is yes, but %s %s no; a draft holding a paragraph the author would not write is "
               "not a yes" % (_para_names(nos), "says" if len(nos) == 1 else "say"))
         elif ans and len(unsure) * 3 > len(ans):
-            P("overall.answer is yes, but %d of %d prose paragraphs are cannot tell, more than a third, so the "
-              "honest overall is cannot tell" % (len(unsure), len(ans)))
+            P("overall.answer is yes, but %d of %s %s cannot tell, more than a third, so the honest overall is "
+              "cannot tell" % (len(unsure), _plural(len(ans), "prose paragraph"), "is" if len(unsure) == 1 else "are"))
     if ov.get("answer") not in VOICE_ANSWERS:
         P("overall.answer %r must be yes, no or cannot tell" % ov.get("answer"))
     if ov.get("confidence") not in CONFIDENCES:
@@ -1687,7 +1899,7 @@ def _validate_facts(art, ctx, P):
     located = _validate_findings("facts", art, ctx, P)
     m = art.get("map")
     if not isinstance(m, list):
-        P("map must be a list with one entry per sentence, list-item, table-cell and caption unit")
+        P("map must be a list with one entry per %s unit" % _kinds(MAP_UNIT_KINDS))
         return {}
     units = {u.n: u for u in ctx.draft.map_units()}
     all_units = {u.n: u for u in ctx.draft.doc.units}
@@ -1724,7 +1936,10 @@ def _validate_facts(art, ctx, P):
             fl = []
         for fid in fl:
             if fid not in facts:
-                P("%s names %s, which is neither a fact nor a stance item of the brief" % (w, fid))
+                P("%s names %s, which is neither a fact nor a stance item of the brief" % (w, _shown(fid, 40)))
+        twice = sorted({x for x in fl if fl.count(x) > 1})
+        if twice:
+            P("%s names %s more than once; a unit names each id once" % (w, ", ".join(_shown(x, 40) for x in twice)))
         if cls == "supported" and not fl:
             P(w + " is supported, so facts must name the fact or stance ids that support it")
         if cls == "supported" and len(fl) > MAX_UNIT_IDS:
@@ -1734,8 +1949,12 @@ def _validate_facts(art, ctx, P):
             P(w + " is connective, so why must say why the bridge cannot be joined to a neighbor")
         if cls == "structure":
             if u.kind not in STRUCTURE_KINDS:
-                P("%s is a %s, so it cannot be structure; structure is only for a table cell that labels the table"
-                  % (w, u.kind))
+                P("%s is a %s, so it cannot be structure; structure is only for a heading or a table cell that "
+                  "labels what follows" % (w, u.kind))
+            else:
+                why_not = label_problem(u)
+                if why_not:
+                    P("%s is structure, but %s" % (w, why_not))
             if not _nonempty(e.get("why")) or len(e.get("why")) > STRUCTURE_WHY_MAX:
                 P("%s is structure, so why must say in a few words what the cell labels (at most %d characters)"
                   % (w, STRUCTURE_WHY_MAX))
@@ -1748,8 +1967,7 @@ def _validate_facts(art, ctx, P):
                     w, cls, code, u.line if u.line == u.end_line else "%d to %d" % (u.line, u.end_line)))
     missing = [str(x) for x in units if x not in seen]
     if missing:
-        P("map is missing unit %s. Every sentence, list-item, table-cell and caption unit is mapped"
-          % _ids(missing))
+        P("map is missing unit %s. Every %s unit is mapped" % (_ids(missing), _kinds(MAP_UNIT_KINDS)))
     # A must fact the reader could not find stated is reported once. It is never reported while a unit states it.
     blist = (ctx.brief or {}).get("facts")
     must = {f["id"] for f in blist if isinstance(f, dict) and isinstance(f.get("id"), str)
@@ -1761,13 +1979,20 @@ def _validate_facts(art, ctx, P):
         if f["code"] != "FACT-MISSING":
             continue
         w = "finding %s" % f["id"]
-        ids = [x for x in f.get("evidence") or [] if x in must]
+        ev = f.get("evidence") if isinstance(f.get("evidence"), list) else []
         if f["severity"] != "block":
             P(w + " is FACT-MISSING, so its severity is block")
-        if len(ids) != 1:
-            P("%s is FACT-MISSING, so its evidence names exactly one must fact of the brief (it names %s)"
-              % (w, _ids(ids) or "none"))
+        # Exactly one id that is a must fact: a FACT-MISSING that also cites a stance item, a requirement or a may
+        # fact says something else besides, so it is refused rather than read as one claim.
+        if len(ev) != 1:
+            P("%s is FACT-MISSING, so its evidence is exactly one id, the must fact the draft leaves out (it "
+              "holds %s)" % (w, _plural(len(ev), "id")))
             continue
+        if _h(ev[0]) not in must:
+            P("%s is FACT-MISSING, so its one evidence id must be a must fact of the brief; %s is not one" % (
+                w, _shown(ev[0], 40)))
+            continue
+        ids = ev
         if ids[0] in stated:
             P("%s reports %s missing, but a supported unit of the map states it" % (w, ids[0]))
         if ids[0] in reported:
@@ -2100,7 +2325,7 @@ def validate_artifact(inst, art, ctx):
         return P.items, {}
     if not _common(inst, art, ctx, P):
         return P.items, {}
-    draft_chars = "".join({ch for ch in ctx.draft.text if ord(ch) in UNPRINTABLE}) if ctx.draft.exists else ""
+    draft_chars = "".join(set(RE_UNPRINTABLE.findall(ctx.draft.text))) if ctx.draft.exists else ""
     _control_problems({k: v for k, v in art.items() if k != "pv"}, P, draft_chars=draft_chars)
     if inst in ("facts", "requirements") and not ctx.brief:
         P("piece %s has no brief, so %s ids cannot be checked" % (ctx.piece.slug, inst))
@@ -2227,7 +2452,7 @@ def corpus_edited(store):
 def pv_block(piece, ctx, source):
     """The metadata pv stores beside an artifact. The artifact itself is kept exactly as validated."""
     return {"ingested_at": now(), "source": str(source), "draft": piece.draft_rel,
-            "voice_fingerprint": voice_fingerprint(ctx.store),
+            "fingerprint_version": FINGERPRINT_VERSION, "voice_fingerprint": voice_fingerprint(ctx.store),
             "corpus_fingerprint": corpus_fingerprint(ctx.store),
             "brief_sha": brief_sha(ctx.brief) if ctx.brief else None}
 
@@ -2263,7 +2488,7 @@ def ingest_check(piece, draft, art, source, store=None):
     if not draft.exists:
         raise Rejected("check", source, ["the draft %s does not exist" % shown_path(draft.path)])
     store = resolve_store(store)
-    fresh = C.check_with_voice(draft.text, store, path=str(draft.path), source_sha=draft.sha)
+    fresh = C.check_with_voice(draft.text, store, bounded=True, path=str(draft.path), source_sha=draft.sha)
     fj = fresh.to_json()
     if not isinstance(art, dict):
         raise Rejected("check", source, ["the artifact must be the JSON object pv check --json prints"])
@@ -2285,7 +2510,7 @@ def ingest_check(piece, draft, art, source, store=None):
         raise Rejected("check", source, P.items)
     payload = dict(fj, instrument="check",
                    pv={"ingested_at": now(), "source": str(source), "recomputed": True,
-                       "voice_fingerprint": voice_fingerprint(store)})
+                       "fingerprint_version": FINGERPRINT_VERSION, "voice_fingerprint": voice_fingerprint(store)})
     return _store_artifact(piece, draft, "check", payload, source)
 
 
@@ -2306,10 +2531,14 @@ def ingest(inst, path_or_obj, draft_path, store=None, source=None):
             raise PvError("no such file %s" % shown_path(path_or_obj))
         except (ValueError, UnicodeDecodeError) as e:
             raise Rejected(inst, source, ["the file is not valid JSON (%s)" % e])
+        except RecursionError:
+            raise Rejected(inst, source, ["the file nests too deep to read as JSON"])
         except OSError as e:
             raise PvError("cannot read %s (%s)" % (shown_path(path_or_obj), e.strerror or e))
     else:
         art, source = path_or_obj, source or "(in memory)"
+    if too_deep(art):
+        raise Rejected(inst, source, ["the artifact nests deeper than %d levels" % MAX_JSON_DEPTH])
     if inst == "check":
         return ingest_check(piece, draft, art, source, store)
     ctx = Ctx(piece, draft, store)
@@ -2343,7 +2572,7 @@ def load_artifacts(piece, sha):
         try:
             with open(p, encoding="utf-8") as fh:
                 a = json.load(fh)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             continue
         if not isinstance(a, dict):
             continue
@@ -2366,7 +2595,7 @@ def load_waivers(piece, sha):
     try:
         with open(p, encoding="utf-8") as fh:
             ws = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     if not isinstance(ws, list):
         return []
@@ -2415,6 +2644,25 @@ def waiver_for(waivers, inst, f, art=None):
     return None
 
 
+def wellformed(f):
+    """Whether a stored finding has the shape every command reads. Ingest refuses any other, so one that is not
+    comes from a file pv did not write; it is left out of every list and its artifact fails the gate."""
+    return (isinstance(f, dict) and isinstance(f.get("id"), str) and isinstance(f.get("code"), str)
+            and f.get("severity") in FINDING_SEVERITIES and isinstance(f.get("line"), int)
+            and not isinstance(f.get("line"), bool) and isinstance(f.get("excerpt"), str)
+            and isinstance(f.get("message"), str) and isinstance(f.get("evidence", []), list)
+            and all(isinstance(x, str) for x in f.get("evidence", []))
+            and (f.get("fix") is None or isinstance(f.get("fix"), str)))
+
+
+def stored_findings(art):
+    """The well-formed findings of a stored artifact with a count of the others it holds."""
+    fs = art.get("findings") if isinstance(art, dict) else None
+    fs = fs if isinstance(fs, list) else []
+    good = [f for f in fs if wellformed(f)]
+    return good, len(fs) - len(good) + (0 if art is None or isinstance(art.get("findings"), list) else 1)
+
+
 def collect_findings(piece, draft, store=None, ctx=None):
     """Every finding for the current draft: fresh pv check block and warn findings, then the readers'."""
     rows = []
@@ -2432,11 +2680,15 @@ def collect_findings(piece, draft, store=None, ctx=None):
                      "message": f["message"], "evidence": [f["rule_id"]] if f.get("rule_id") else [],
                      "fix": None, "repair": "hint", "fix_hint": f.get("fix_hint"),
                      "status": "waived" if w else "open", "waiver": w})
+    ctx.unreadable = {}
     for inst in FINDING_SOURCES:
         a = arts.get(inst)
         if not a:
             continue
-        for f in a.get("findings") or []:
+        found, odd = stored_findings(a)
+        if odd:
+            ctx.unreadable[inst] = odd
+        for f in found:
             w = waiver_for(waivers, inst, f)
             rows.append({"id": "%s:%s" % (inst, f["id"]), "instrument": inst, "local_id": f["id"],
                          "code": f["code"], "severity": f["severity"], "line": f["line"],
@@ -2480,7 +2732,7 @@ def waive(finding_id, quote, draft_path=None):
                     matches.append((p, d, f, None))
             continue
         a = arts.get(inst)
-        for f in (a or {}).get("findings") or []:
+        for f in stored_findings(a)[0] if a else []:
             if f.get("id") == local:
                 matches.append((p, d, f, a))
     if not matches:
@@ -2504,8 +2756,8 @@ def waive(finding_id, quote, draft_path=None):
     elif inst == "external" and local == "disagree":
         dis = disagreement(*a)
         if dis is None:
-            raise PvError("the voice reader and the external reader do not disagree on this draft; there is "
-                          "nothing to waive")
+            raise PvError("the voice reader and the external reader do not differ on this draft (%s); there is "
+                          "nothing to waive" % agreement(*a)[1])
         if waiver_for(waivers, "external", "disagree", a):
             raise PvError("the disagreement of the two voice readers on this draft is already waived")
         entry = {"finding": finding_id, "instrument": "external", "id": "disagree", "code": None, "line": None,
@@ -2559,8 +2811,16 @@ FINGERPRINT_PARTS = (("rules", "the rules"), ("dials", "the dials"),
                      ("profile", "the summary, registers or smoothing note"))
 
 
-def fingerprint_change(stored, current):
-    """Why an artifact's voice fingerprint does not match the current voice, or None when it does."""
+OLDER_PV = "stored by an older pv, run the audit again"
+
+
+def fingerprint_change(stored, current, version=FINGERPRINT_VERSION):
+    """Why an artifact's voice fingerprint does not match the current voice, or None when it does.
+
+    version is the fingerprint_version the artifact was stored with. Under another version than the running
+    one the fingerprint covers other parts, so a difference says nothing about the rules or the dials."""
+    if version != FINGERPRINT_VERSION:
+        return OLDER_PV
     if current is None:
         return "no plainvoice 2 voice resolves, so nothing confirms the voice it was read against"
     if not isinstance(stored, dict) or not all(stored.get(k) for k in ("voice", "rules", "dials", "profile")):
@@ -2603,7 +2863,7 @@ def _trust(inst, art, ctx, piece, tampered, entries, fp, target):
         entry = entries.get((piece.audit_dir(ctx.draft.sha) / "external.json").relative_to(piece.dir).as_posix())
         if not entry or entry.get("source") != EXTERNAL_SOURCE:
             return False, "the log does not show it came from %s; run %s" % (EXTERNAL_SOURCE, EXTERNAL_SOURCE), {}
-    why = fingerprint_change(pv.get("voice_fingerprint"), fp)
+    why = fingerprint_change(pv.get("voice_fingerprint"), fp, pv.get("fingerprint_version"))
     if why:
         return False, why, {}
     if inst == "external" and pv.get("external_fingerprint") != external_fingerprint(ctx.store):
@@ -2611,7 +2871,7 @@ def _trust(inst, art, ctx, piece, tampered, entries, fp, target):
                       "would; run %s again" % EXTERNAL_SOURCE, {}
     if inst == "voice" or (inst == "external" and ctx.include_corpus):
         seen = pv.get("corpus_fingerprint")
-        if not isinstance(seen, list):
+        if not isinstance(seen, list) or not all(isinstance(x, str) for x in seen):
             return False, "it records no corpus fingerprint, so the corpus it compared against is unknown", {}
         gone = sorted(set(seen) - set(corpus_fingerprint(ctx.store) or []))
         if gone:
@@ -2678,10 +2938,8 @@ class GateResult:
     def waiver_lines(self):
         out = ["Author waivers (%d)%s" % (len(self.waivers), ":" if self.waivers else ", none")]
         for w in self.waivers:
-            out.append('  %s %s %s line %s "%s", waived with the words "%s"' % (
-                printable(w["id"], 40), printable(w.get("severity") or "-", 20), printable(w.get("code") or "-", 40),
-                printable(w.get("line") or "-", 12), printable(w.get("excerpt") or "", 80),
-                printable(w.get("quote"), QUOTE_LIMIT)))
+            out.append('  %s %s, waived with the words "%s"' % (
+                printable(w["id"], 40), waived_what(w), printable(w.get("quote"), QUOTE_LIMIT)))
         return out
 
     def lines(self):
@@ -2693,6 +2951,20 @@ class GateResult:
                 "draft_sha256": self.draft.sha if self.draft else None,
                 "conditions": [{"name": c.name, "ok": c.ok, "detail": c.detail} for c in self.conds],
                 "info": list(self.info), "waivers": list(self.waivers), "final": self.final_line()}
+
+
+def waived_what(w):
+    """What one waiver row of the gate covers, in words. A row about the whole draft has no line or excerpt, so
+    it says what was waived instead of printing empty ones."""
+    if w["id"] == "external:disagree":
+        return printable(w.get("message"), DETAIL_LIMIT)
+    if w["id"] == "voice:overall":
+        return 'the voice reader cannot tell for the whole draft, corpus gap "%s"' % printable(w.get("message"), 120)
+    if w["id"] == "external:status":
+        return 'the external reader status %s, "%s"' % (
+            printable(str(w.get("code") or "")[len("EXTERNAL-"):].lower(), 20), printable(w.get("message"), 120))
+    return '%s %s line %s "%s"' % (printable(w.get("severity") or "-", 20), printable(w.get("code") or "-", 40),
+                                   printable(w.get("line") or "-", 12), printable(w.get("excerpt") or "", 80))
 
 
 def gate(piece, store=None):
@@ -2741,6 +3013,9 @@ def evaluate(piece, store=None):
     brief = None
     try:
         brief = piece.brief()
+    except BriefInvalid as e:
+        add(name, False, "the brief has %s, so pv reads nothing from it; run pv brief validate"
+            % _plural(len(e.errors), "error"))
     except PvError as e:
         add(name, False, str(e))
     else:
@@ -2765,7 +3040,7 @@ def evaluate(piece, store=None):
     draft = Draft(piece.draft_path)
     add("draft exists", draft.exists, piece.draft_rel if draft.exists else "%s is missing" % piece.draft_rel)
     if not draft.exists:
-        for name in ("the draft holds prose", "draft length within the brief",
+        for name in ("the draft holds prose", "no text inside HTML blocks", "draft length within the brief",
                      "pv check has zero block findings") + tuple(
                 "%s artifact for the current draft" % i for i in READERS) + (
                 "zero open block findings across the readers", "every check candidate dispositioned",
@@ -2781,9 +3056,16 @@ def evaluate(piece, store=None):
         return res
     res.draft = draft
 
-    n_sent = len(draft.doc.sentences())
+    # A code-lead-in is the sentence that introduces a code block, so it counts as prose like any sentence.
+    n_sent = sum(1 for u in draft.doc.units if u.kind in ("sentence", "code-lead-in"))
     add("the draft holds prose", n_sent > 0, _plural(n_sent, "sentence") if n_sent else
         "pv segment finds no sentence, so no reader has prose to judge")
+    hidden = draft.html_text()
+    n_hidden = sum(n for _, n in hidden)
+    add("no text inside HTML blocks", not hidden, "none" if not hidden else
+        "%s %s %s inside HTML, which no reader of pv sees; write it as markdown" % (
+            "line %d" % hidden[0][0] if len(hidden) == 1 else "lines %s" % _ids([str(x) for x, _ in hidden], 8),
+            "holds" if len(hidden) == 1 else "hold", _plural(n_hidden, "word")))
     words = draft.doc.word_count()
     rng = _word_range(brief)
     if rng is None:
@@ -2793,7 +3075,7 @@ def evaluate(piece, store=None):
         add("draft length within the brief", rng[0] <= words <= rng[1],
             "%s as pv counts them, the brief asks %d to %d" % (_plural(words, "word"), rng[0], rng[1]))
 
-    ctx = Ctx(piece, draft, store)
+    ctx = Ctx(piece, draft, store, brief=brief)
     counts = ctx.check.counts()
     add("pv check has zero block findings", counts["block"] == 0,
         "%d block, %d warn, %d candidate" % (counts["block"], counts["warn"], counts["candidate"]))
@@ -2830,7 +3112,8 @@ def evaluate(piece, store=None):
 
     if "voice" not in computed:
         raw = raw_arts.get("voice")
-        have = {d.get("candidate") for d in (raw or {}).get("dispositions") or [] if isinstance(d, dict)}
+        disp = (raw or {}).get("dispositions")
+        have = {_h(d.get("candidate")) for d in (disp if isinstance(disp, list) else []) if isinstance(d, dict)}
         open_c = [c["id"] for c in ctx.candidates() if c["id"] not in have]
         add("every check candidate dispositioned", False, "no confirmed voice artifact" + (
             "; %d of %s have no disposition in the stored one: %s" % (
@@ -3011,18 +3294,20 @@ def evaluate(piece, store=None):
             else:
                 add("external reader ok", False, '%s, "%s"; %s' % (st, printable(ext.get("detail"), DETAIL_LIMIT),
                                                                     how))
-        # Two readers of the same voice that split on the whole draft are something the author settles.
-        dis = disagreement(arts.get("voice"), ext)
-        if dis is None:
-            add("the two voice readers agree", True, "voice %s, external %s" % voice_pair(arts.get("voice"), ext))
+        # Two readers of the same voice that answer the whole draft differently are something the author settles.
+        state, text = agreement(arts.get("voice"), ext)
+        if state == "same":
+            add("the two voice readers agree", True, text)
+        elif state == "not compared":
+            res.info.append("the two voice readers agree: %s" % text)
         else:
             dis_w = waiver_for(waivers, "external", "disagree", (arts.get("voice"), ext))
             if dis_w is not None:
-                add("the two voice readers agree", True, 'the two voice readers disagree (%s), waived by the author '
-                    'with the words "%s"' % (dis, printable(dis_w.get("quote"), QUOTE_LIMIT)))
+                add("the two voice readers agree", True, '%s, waived by the author with the words "%s"' % (
+                    text, printable(dis_w.get("quote"), QUOTE_LIMIT)))
             else:
-                add("the two voice readers agree", False, "the two voice readers disagree (%s); the author "
-                    "settles it in the draft or with pv waive external:disagree" % dis)
+                add("the two voice readers agree", False, "%s; the author settles it in the draft or with pv waive "
+                    "external:disagree" % text)
     else:
         old = raw_arts.get("external")
         add("external reader ok", True, "not required, external.enabled is false" if old is None else
@@ -3030,10 +3315,15 @@ def evaluate(piece, store=None):
 
     # Information the author reads before the waivers. None of it fails the gate.
     res.info.extend(brief_callouts(brief))
+    out = draft.left_out()
+    if out["facts"] or out["voice"]:
+        res.info.append("; ".join(
+            "%s %s" % (label, ", ".join(out[k])) for k, label in (
+                ("facts", "not in the fact map:"), ("voice", "not in the voice paragraphs:")) if out[k])
+            + "; the facts and voice packs say why")
     unchecked = unchecked_facts(brief, piece.root)
     if unchecked:
-        res.info.append("%s on a source pv could not check: %s" % (
-            "1 fact rests" if len(unchecked) == 1 else "%d facts rest" % len(unchecked), ", ".join(unchecked)))
+        res.info.append(unchecked_line(unchecked))
     for inst in ("check",) + FINDING_SOURCES:
         n = sum(1 for r in rows if r["instrument"] == inst and r["severity"] == "warn" and r["status"] == "open"
                 and (inst == "check" or inst in arts))
@@ -3075,25 +3365,39 @@ def evaluate(piece, store=None):
     return res
 
 
-def voice_pair(voice_art, ext_art):
-    def answer(a):
-        ov = a.get("overall") if isinstance(a, dict) else None
-        return printable(ov.get("answer"), 20) if isinstance(ov, dict) else "no answer"
-    if not isinstance(ext_art, dict) or ext_art.get("status") != "ok":
-        return answer(voice_art), "has no answer, its status is %s" % (
+def _overall(a):
+    ov = a.get("overall") if isinstance(a, dict) else None
+    return ov if isinstance(ov, dict) else {}
+
+
+def agreement(voice_art, ext_art):
+    """How the two voice readers' answers for the whole draft compare, as (state, text).
+
+    state is same, differ or not compared. They are compared only when the voice reader says yes and the
+    external reader has an answer; a voice reader's no or cannot tell already fails the gate on its own line.
+    Anything but the same answer is a difference. An external no is one. An external cannot tell is one too,
+    since it leaves the yes unconfirmed. The author settles a difference in the draft or waives it."""
+    v, e = _overall(voice_art), _overall(ext_art)
+    if not isinstance(voice_art, dict) or v.get("answer") not in VOICE_ANSWERS:
+        return "not compared", "not compared, there is no confirmed voice answer"
+    if v.get("answer") != "yes":
+        return "not compared", "not compared, the voice reader did not say yes"
+    if not isinstance(ext_art, dict) or ext_art.get("status") != "ok" or e.get("answer") not in VOICE_ANSWERS:
+        return "not compared", "not compared, the external reader has no answer (its status is %s)" % (
             printable(ext_art.get("status"), 20) if isinstance(ext_art, dict) else "missing")
-    return answer(voice_art), answer(ext_art)
+    pair = "voice yes with confidence %s, external %s with confidence %s" % (
+        printable(v.get("confidence"), 20), e.get("answer"), printable(e.get("confidence"), 20))
+    if e.get("answer") == "yes":
+        return "same", "voice yes, external yes"
+    if e.get("answer") == "cannot tell":
+        return "differ", "the external reader cannot tell (%s)" % pair
+    return "differ", "the two voice readers disagree (%s)" % pair
 
 
 def disagreement(voice_art, ext_art):
-    """What the two readers split on, when the voice reader says yes and the external reader says no, else None."""
-    if not isinstance(ext_art, dict) or ext_art.get("status") != "ok" or not isinstance(voice_art, dict):
-        return None
-    v, e = voice_art.get("overall"), ext_art.get("overall")
-    if not (isinstance(v, dict) and isinstance(e, dict)) or v.get("answer") != "yes" or e.get("answer") != "no":
-        return None
-    return "voice yes with confidence %s, external no with confidence %s" % (
-        printable(v.get("confidence"), 20), printable(e.get("confidence"), 20))
+    """What the two readers differ on, when agreement finds a difference, else None."""
+    state, text = agreement(voice_art, ext_art)
+    return text if state == "differ" else None
 
 
 def ran_line(ext):
@@ -3322,9 +3626,10 @@ def artifact_rules(inst, ctx):
         else:
             r.append("`dispositions` is optional. When present each entry names a check candidate once.")
         paras = d.voice_paragraphs()
-        r.append("`paragraphs` holds exactly one entry for each prose paragraph: %s. Headings, captions and tables "
-                 "get no voice question. Each entry has `\"read\": true`, `would_author_write_it` `yes`, `no` or "
-                 "`cannot tell` and a `why`." % (_ids([str(x) for x in paras], 400) or "(none)"))
+        r.append("`paragraphs` holds exactly one entry for each prose paragraph: %s. Each entry has `\"read\": "
+                 "true`, `would_author_write_it` `yes`, `no` or `cannot tell` and a `why`. A `cannot tell` says "
+                 "in at least %d words what the corpus lacks to tell." % (
+                     _ids([str(x) for x in paras], 400) or "(none)", MIN_QUOTE_WORDS))
         r.append("`yes` means this reads like the author wrote it. It never means only that no rule rejects it. "
                  "When you cannot tell, answer `cannot tell` and say why; that answer needs no finding.")
         vi = ctx.vindex(ctx.include_corpus if inst == "external" else True)
@@ -3349,8 +3654,8 @@ def artifact_rules(inst, ctx):
     if inst == "facts":
         units = d.map_units()
         r += ["Every finding cites at least one fact, stance, requirement or asset id of the brief in `evidence`.",
-              "`map` holds exactly one entry for each unit of kind sentence, list-item, table-cell and caption "
-              "(%s), with the `text_sha` copied from the unit list." % _plural(len(units), "unit"),
+              "`map` holds exactly one entry for each unit of kind %s (%s), with the `text_sha` copied from the "
+              "unit list. A unit names each id once." % (_kinds(MAP_UNIT_KINDS), _plural(len(units), "unit")),
               "`class` is one of six. A `supported` unit names its fact ids (F) or stance ids (O), since an "
               "opinion of the author's stance supports a unit the way a fact does.",
               "A fact of weight `may` can be left out of the draft for length. Raise no finding for its absence. "
@@ -3398,14 +3703,28 @@ def _out(text=""):
     """Write text and a newline. Fields are made printable where they are inserted; this is the backstop
     that keeps any control character but the newline pv put there from reaching the terminal."""
     import sys
-    sys.stdout.write("".join(ch if ch == "\n" or ord(ch) not in UNPRINTABLE else " " for ch in text) + "\n")
+    sys.stdout.write(RE_UNPRINTABLE_BUT_NL.sub(" ", text) + "\n")
+
+
+def _err(text):
+    import sys
+    sys.stderr.write(printable(text, 2000) + "\n")
 
 
 def safe_json(obj):
     """JSON with every stored value exact and every unprintable character escaped, so the text stays one
     terminal-safe document. json.dumps escapes C0 controls itself, but not C1, separators or bidi controls."""
     text = json.dumps(obj, indent=2, ensure_ascii=False)
-    return "".join("\\u%04x" % ord(ch) if ord(ch) in UNPRINTABLE and ch != "\n" else ch for ch in text)
+    return RE_UNPRINTABLE_BUT_NL.sub(lambda m: _json_escape(m.group()), text)
+
+
+def _json_escape(ch):
+    """A character as JSON writes it escaped. One beyond U+FFFF, such as a tag character, is a surrogate pair."""
+    cp = ord(ch)
+    if cp <= 0xFFFF:
+        return "\\u%04x" % cp
+    cp -= 0x10000
+    return "\\u%04x\\u%04x" % (0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF))
 
 
 def _piece_arg(args):
@@ -3424,10 +3743,7 @@ def cmd_piece_new(args):
 def length_report(piece):
     """The gate's word count for the draft of a piece, the brief's range and the margin, with one line for it."""
     draft = Draft(piece.draft_path)
-    try:
-        brief = piece.brief()
-    except PvError:
-        brief = None
+    brief = piece.brief()
     rng = _word_range(brief)
     rep = {"piece": piece.slug, "draft": piece.draft_rel, "words": None, "min": rng[0] if rng else None,
            "max": rng[1] if rng else None, "within": None, "counts": WORD_COUNT_NOTE}
@@ -3465,8 +3781,18 @@ def cmd_piece_length(args):
 def cmd_piece_list(args):
     pieces = all_pieces(project_dir())
     store = resolve_store()
-    rows = []
+    rows, invalid = [], []
     for p in pieces:
+        # A piece whose brief does not pass validation is listed, but nothing of it is read.
+        try:
+            p.brief()
+        except BriefInvalid as e:
+            invalid.append(e)
+            rows.append({"slug": p.slug, "draft": None, "gate": "brief invalid", "waivers": 0, "dir": str(p.dir),
+                         "errors": e.errors})
+            continue
+        except PvError:
+            pass
         try:
             state, nw = gate_summary(p, store)
             rows.append({"slug": p.slug, "draft": p.draft_rel, "gate": state, "waivers": nw, "dir": str(p.dir)})
@@ -3475,7 +3801,7 @@ def cmd_piece_list(args):
                          "error": str(e)})
     if args.json:
         _out(safe_json(rows))
-        return 0
+        return 1 if invalid else 0
     if not rows:
         _out("no pieces in %s" % pieces_root())
         return 0
@@ -3484,7 +3810,10 @@ def cmd_piece_list(args):
     for r in rows:
         _out("%-*s  %-*s  %s%s" % (w1, r["slug"], w2, printable(r["draft"], 200) or "-", r["gate"],
                                  ", %s" % _plural(r["waivers"], "author waiver") if r["waivers"] else ""))
-    return 0
+    for e in invalid:
+        for line in e.lines:
+            _err("pv: " + line)
+    return 1 if invalid else 0
 
 
 def cmd_piece_find(args):
@@ -3510,7 +3839,13 @@ def cmd_brief_path(args):
 
 def cmd_brief_validate(args):
     p = _piece_arg(args)
-    brief = p.brief()
+    try:
+        brief = p.brief_raw()
+    except BriefInvalid as e:
+        for err in e.errors:
+            _out("error: " + printable(err))
+        _out("%s: invalid (%s, 0 warnings)" % (printable(p.brief_file), _plural(len(e.errors), "error")))
+        return 1
     if brief is None:
         _out("error: no brief at %s" % printable(p.brief_file))
         _out("%s: invalid (1 error, 0 warnings)" % printable(p.brief_file))
@@ -3521,7 +3856,7 @@ def cmd_brief_validate(args):
     if not errors:
         cleared = clear_stale_approval(p, brief)
     # The approval line comes first, so whoever reads the output knows at once whether the brief counts.
-    state, ap = approval_state(p.brief(), p)
+    state, ap = approval_state(p.brief_raw(), p)
     if cleared:
         _out("approval cleared, the brief changed after it was approved; the author approves it again")
     elif state == "approved":
@@ -3592,6 +3927,7 @@ STATUS_WORDS = (
     ("changed after pv ingested it", "tampered, the file changed after pv stored it"),
     ("read against brief sha", "stale, read against an older brief"),
     ("changed since it was read", "stale, read against an older voice"),
+    (OLDER_PV, "stale, " + OLDER_PV),
     ("another voice", "stale, read against another voice"),
     ("no plainvoice 2 voice resolves", "unconfirmed, no voice resolves"),
     ("external.command changed", "stale, read by another external command"),
@@ -3617,6 +3953,7 @@ def _counts(rows, inst, sev):
 
 def cmd_audit_status(args):
     p = piece_for_draft(args.draft)
+    p.brief()
     d = Draft(p.draft_path)
     if not d.exists:
         _out("draft %s is missing" % printable(p.draft_rel, 200))
@@ -3639,6 +3976,10 @@ def cmd_audit_status(args):
             tail = "" if inst in arts else "  (not ingested; counts from a fresh pv check)"
             _out("%-13s %-7s  %s%s" % (inst, "present" if inst in arts else "missing", counts, tail))
             continue
+        if inst == "external" and not voice_dials(store)["external"].get("enabled"):
+            _out("%-13s not required, external.enabled is false%s" % (inst, "" if inst not in arts else
+                 "; a stored read with status %s does not count" % printable(arts[inst].get("status"), 40)))
+            continue
         if inst not in arts and inst not in tampered:
             _out("%-13s missing  block -  warn -" % inst)
             continue
@@ -3659,7 +4000,24 @@ def cmd_audit_status(args):
 
 
 def overall_reasons(ov):
-    return "; ".join(printable(x, DETAIL_LIMIT) for x in (ov or {}).get("reasons") or []) or "no reason given"
+    """The reasons for an overall answer, to follow "because": the first letter of each lowered, unless its word
+    is I, an acronym or a name written in capitals."""
+    rs = (ov or {}).get("reasons") if isinstance(ov, dict) else None
+    rs = [after_because(printable(x, DETAIL_LIMIT)) for x in rs if isinstance(x, str)] if isinstance(rs, list) else []
+    # Joined by semicolons, so the period that ends each reason but the last gives way to the semicolon.
+    return "; ".join([x[:-1] if x.endswith(".") and not x.endswith("..") else x for x in rs[:-1]] + rs[-1:]) \
+        or "no reason given"
+
+
+def after_because(text):
+    """text with its first letter lowered, so it reads on after "because". "I", "API" and "GitHub" keep theirs."""
+    word = re.match(r"\S*", text).group(0)
+    letters = [ch for ch in word if ch.isalpha()]
+    if not letters or not letters[0].isupper() or word in ("I", "I'm", "I've", "I'd", "I'll") \
+            or len(letters) > 1 and any(ch.isupper() for ch in letters[1:]):
+        return text
+    i = text.index(letters[0])
+    return text[:i] + letters[0].lower() + text[i + 1:]
 
 
 def paragraph_lines(art):
@@ -3712,16 +4070,21 @@ def render_findings(rows):
 
 def cmd_findings(args):
     p = piece_for_draft(args.draft)
+    p.brief()
     d = Draft(p.draft_path)
     if not d.exists:
         raise PvError("the draft %s does not exist" % shown_path(p.draft_rel))
-    rows, arts, _, _ = collect_findings(p, d)
+    rows, arts, _, ctx = collect_findings(p, d)
     shown = [r for r in rows if r["status"] == "open"] if args.open else rows
     missing = [i for i in READERS if i not in arts]
+    odd = getattr(ctx, "unreadable", {})
     if args.json:
         _out(safe_json({"schema": SCHEMA_FINDINGS, "piece": p.slug, "draft": p.draft_rel, "draft_sha256": d.sha,
-                         "missing": missing, "findings": shown}))
+                         "missing": missing, "findings": shown, "unreadable": odd}))
         return 0
+    for inst, n in sorted(odd.items()):
+        _out("the %s artifact holds %s pv did not store in that shape, so %s not listed; pv audit status says "
+             "whether the artifact counts" % (inst, _plural(n, "finding"), "it is" if n == 1 else "they are"))
     said = False
     for reader in ("voice", "external"):
         ov = overall_line(arts.get(reader), reader)
@@ -3745,6 +4108,8 @@ def cmd_findings(args):
 
 
 def waiver_summary(w):
+    if w["id"] == "disagree":
+        return printable(w.get("message"), DETAIL_LIMIT)
     if w["id"] == "status":
         return "the external reader status %s" % printable(w.get("external_status"), 40)
     if w["id"] == "overall":
@@ -3763,6 +4128,7 @@ def cmd_waive(args):
 
 def cmd_gate(args):
     p = piece_for_draft(args.draft)
+    p.brief()  # a brief that does not pass validation is refused here, with its errors
     res = evaluate(p)
     if args.json:
         _out(safe_json(res.to_json()))
