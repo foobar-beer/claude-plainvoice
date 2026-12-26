@@ -850,14 +850,14 @@ def guard_file(tool, tin, store, cwd):
     deny(render_reason(head, hits, TAIL_PROSE))
 
 
-def guard_bash(tin, store, cwd):
+def guard_bash(tin, store, cwd, msgs=None):
     cmd = tin.get("command")
     if not isinstance(cmd, str):
         return False
     dials = store.dials()
     if not dials.get("floor", {}).get("commit_messages"):
         return False
-    msgs = bash_messages(cmd, cwd)
+    msgs = bash_messages(cmd, cwd) if msgs is None else msgs
     if not msgs:
         return False
     codes = blocking_floor(dials, store.rules())
@@ -1018,8 +1018,11 @@ def guard_bash_command(data, cmd):
         decisions, unreadable = [], named
     if any(k in cmd for k in MESSAGE_KEYS) and len(cmd) <= bashguard.MAX_LEN:
         try:
-            store = pvhook.resolve_voice(pvhook.enter_cwd(data))
-            if store is not None and guard_bash(data.get("tool_input") or {}, store, cwd):
+            # The messages are found first. Only a command that holds one loads the library and the voice,
+            # so a read of piece field-notes does not pay for them.
+            msgs = bash_messages(cmd, cwd)
+            store = pvhook.resolve_voice(pvhook.enter_cwd(data)) if msgs else None
+            if store is not None and guard_bash(data.get("tool_input") or {}, store, cwd, msgs):
                 return
         except Exception as exc:  # noqa: BLE001 (the message floor fails open; the ask below still runs)
             pvhook.log_error("floor_guard", exc)

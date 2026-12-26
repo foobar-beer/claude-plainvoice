@@ -321,6 +321,30 @@ class TestDeadline(unittest.TestCase):
         self.assertLess(float(r.stdout), 30)
 
 
+class TestBashCost(World):
+    """A Bash command loads the library and the voice only when it holds a message the floor reads."""
+
+    def imports(self, cmd):
+        payload = {"session_id": "s", "transcript_path": "/dev/null", "cwd": str(self.proj),
+                   "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": cmd.replace("@P@", P)}, "tool_use_id": "t"}
+        env = dict(helpers.HERMETIC_ENV, PATH=os.environ.get("PATH", "/usr/bin:/bin"), LANG="C.UTF-8")
+        r = subprocess.run([sys.executable, "-X", "importtime", str(HOOKS / "floor_guard.py")],
+                           input=json.dumps(payload).encode(), capture_output=True, env=env, cwd=str(self.proj),
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {line.split("|")[-1].strip() for line in r.stderr.decode().splitlines() if line.startswith("import time")}
+
+    def test_a_read_of_a_piece_named_notes_loads_no_library(self):
+        # field-notes holds "notes", one of the words that let a command through to the message floor.
+        got = self.imports("cat @P@/log.jsonl; git status")
+        self.assertNotIn("plainvoice.voice", got)
+        self.assertNotIn("plainvoice.detect", got)
+
+    def test_a_commit_message_still_loads_it(self):
+        self.assertIn("plainvoice.voice", self.imports("git commit -m 'Fix the notes'"))
+
+
 class TestDraftCheckIsBounded(unittest.TestCase):
     """draft_check reads through the core's bounded check, so a read that never ends fails the draft."""
 
