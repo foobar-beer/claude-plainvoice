@@ -35,15 +35,17 @@ Before you gather a single documented fact, ask for what only the author has. Ta
 
 Record every answer in the author's exact words. Something the author did, saw or measured becomes a fact with source type `author`, ref `conversation`, their words as the quote, `"verified": true` and a `how` that names where the author said it, such as "the author said it in the briefing conversation". An opinion, a judgment or an annoyance becomes a stance item (`O1`, `O2` and on) with the opinion stated plainly in `claim`, the author's exact words in `quote` (at least three different words) and `ref` `conversation`.
 
+A practice, meaning how the author works ("I check the chain before I touch the cassette"), is neither a fact a source can confirm nor an opinion to argue. It goes in stance too, with the author's words as the quote and a `claim` that says it is the author's practice, as in "The author checks the chain before the cassette." The writer may restate it only as the author's own practice, in the first person, never as a rule for every reader.
+
 Ask until you hold at least three such items. When the author has fewer, say plainly why it matters. Without their own material the draft will read as a paraphrase of its sources, since the writer may invent neither an experience nor an opinion. Ask once more in different words. If they still have fewer than three, record what there is and repeat that warning when you show the brief for approval.
 
 ## 3. The reader, the purpose and the frame
 
-Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from, at least three different words.
+Take these topics in turn, one per exchange. After each answer, state it back in a line or two and get a yes before you record it. When the author describes the reader in their own words, the audience carries origin `author` and no `from`. When you write the audience from what they said, it carries origin `derived` and `from` quotes the author's words you wrote it from, at least three different words.
 
 1. The reader. Who reads the piece (`audience.who`), what they already know and what they do not (`knows`) and what they use or do today (`uses_today`). Ask both halves. Ask which terms, tools, modes and settings the piece will name that this reader already knows. Ask which ones they have never met. Record both in `knows`, the known first and then `Does not know:` with the rest, as in "Copies files to a NAS by hand. Does not know: cron, SSH keys or what a snapshot is." pv has no field of its own for the unknowns yet. The writer and cold reader both read `knows`, so a term listed there as unknown is introduced in the draft or left out of it.
 2. What moves the reader. What they want (`wants`), what would make them act (`acts_when`), what would insult them (`insulted_by`, a list) and who the piece is not for (`not_for`, a list).
-3. The purpose. The goal of the piece, the call to action and the angle in one sentence.
+3. The purpose. The goal of the piece, the call to action and the angle in one sentence. Hold the author's stance from step 2 against what the reader wants. When the stance argues why the subject matters and the reader came to learn how to do it, the piece cannot lead with both. Ask the author which the piece is, a case for the subject or a how-to with the case in support. Record the answer as a `structure` requirement in the author's words that names the order, such as "the steps come first and the reasons after them". The outline in step 9 follows that order.
 4. The frame. The publication and the length range in words.
 5. Person and register. Whether the piece speaks as I, addresses the reader as you or stays impersonal (`person` is `first`, `second` or `impersonal`). `pv brief validate` warns when the brief sets no person, since the writer then cannot tell whether "I" is wanted. The register is one of the registers `pv voice show` lists. When it lists none, tell the author that the voice has no register recorded, so any register name is accepted and the writer and the voice reader have only the corpus to go by. Offer `/plainvoice:calibrate` to record one.
 6. Priority. When the voice, the facts and the length pull against each other, which holds longest and which gives way first. `priority` lists `voice`, `facts` and `length` once each, the one that holds longest first, so the default `["voice", "facts", "length"]` lets the length give way first and keeps the voice to the last.
@@ -104,6 +106,12 @@ pv brief approve --piece <slug> --quote "<the author's words>"
 ```
 
 The command records an author decision, so Claude Code asks the author to confirm it. In a session that skips permission prompts, the hook refuses it, so ask the author to run the command themselves with the `!` prefix. Show its output verbatim, which counts how many items of the brief are in the author's own words and how many an agent derived. Tell the author that any later change to the brief clears the approval. When they want to go on, `/plainvoice:write <slug>` is the next step.
+
+## Re-entry: what the draft lacks
+
+The rewrite skill stops when a reader asks for something the brief does not hold. Its report lists what the brief lacks, one question per finding, such as whom the reader asks for access. Take each question to the author in turn. Record each answer in the author's exact words as a fact with source type `author`, ref `conversation`, `"verified": true` and a `how` naming where the author said it. Route it to the section that needs it in the outline. When the answer is that the piece should not cover it, record it as an `avoid` entry or a `ban` requirement in the author's words. Then run step 10 again, from `pv brief validate` to `pv brief approve`, since any change clears the earlier approval. After the author approves, `/plainvoice:rewrite <slug>` runs the repair again.
+
+When the rewrite stopped on the length line, put the same choice to the author here. They either raise `length.max` or name what the piece drops, which you record by marking that fact `may` or taking the item out. Then the author approves again.
 
 ## Without the author present
 

@@ -91,7 +91,12 @@ pv audit ingest requirements WORK/requirements.json --draft <draft>
 pv audit ingest coldread WORK/coldread.json --draft <draft>
 ```
 
-When `pv audit ingest` rejects an artifact, spawn a fresh reader of the same type with the same pack, the same draft and the same output path, adding one line to its prompt: `An earlier artifact for this draft was rejected by pv audit ingest with this text:` followed by the rejection text verbatim. Ingest its artifact once more. Each instrument gets that one retry, so a second rejection means the instrument failed to run and you report it to the author that way with the rejection text.
+When `pv audit ingest` rejects an artifact, the retry is a fresh read of the draft, never a patch of the rejected file. Each instrument gets one retry.
+
+1. Keep the rejection text, meaning the lines pv printed after `rejected`, then delete the rejected file so no reader can open it: `rm WORK/<instrument>.json`.
+2. Confirm it is gone with `test ! -e WORK/<instrument>.json`.
+3. Spawn a fresh reader of the same type with the same pack and draft and a new output path, `WORK/<instrument>-retry.json`. Its prompt is the usual one with that path, followed by the line `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and the rejection lines verbatim. Give it nothing else from the earlier artifact.
+4. Ingest `WORK/<instrument>-retry.json`. When the reader says it read, copied or edited an earlier artifact, the retry does not count. A second rejection, or a retry that does not count, means the instrument failed to run. Report it to the author that way with the rejection text.
 
 ### P6. External reader
 
@@ -105,10 +110,11 @@ pv external run --piece <slug> --draft <draft>
 
 ```
 pv findings --draft <draft> --open
+pv findings --draft <draft> --open --json > WORK/findings.json
 pv gate --draft <draft>
 ```
 
-Show both outputs to the author verbatim, each in its own fenced block, with nothing trimmed.
+Show the first and the last output to the author verbatim, each in its own fenced block, with nothing trimmed. The plain `pv findings` output cuts a long message or excerpt short with ` ...`. Wherever it does, give the whole `message` and `excerpt` of that finding from `WORK/findings.json` on the lines below it, matched by `id`, so the author reads what the reader actually wrote.
 
 `pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. It prints a voice register finding first. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
 
@@ -136,6 +142,6 @@ When you are running this skill directly, report in this order and add no verdic
 
 1. The draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
 2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it.
-3. The voice reader's overall answer with its confidence and corpus gap, then the `pv findings --draft <draft> --open` output verbatim. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
+3. The voice reader's overall answer with its confidence and corpus gap, then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
 5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.

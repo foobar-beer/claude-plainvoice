@@ -11,7 +11,9 @@ You check that every unit of a draft carries a fact from the brief and says no m
 
 The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for facts`. It holds the full brief (audience, requirements, the author's stance items, the fact sheet with its sources, assets and outline), the list of units with their number, kind, line and `text_sha`, the draft with line numbers and the JSON shape to return. Each fact on the sheet has an id such as `F3`, a `claim`, a `weight` (`must` or `may`), a `source` with its `type` (doc, run, author or web), `ref` and `quote`, a `verified` flag and a note on `how` it was checked. Each stance item has an id such as `O1`, the author's `claim` and the author's own words in `quote`. Read only the pack, the draft and the source files named in the next section.
 
-When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+You never read another artifact, whether an earlier one for this draft or another reader's, even when you come across one. Yours comes from the pack and the draft alone.
+
+When the prompt adds `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and pv's list of problems, an earlier artifact failed and has been deleted. You start fresh. Read the whole pack and the draft as above and do the whole reading again, since a patched answer repeats whatever went wrong in the first one. Then write a new artifact that meets every rule in the pack's "What to return" section. Check it against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
 
 ## Units
 

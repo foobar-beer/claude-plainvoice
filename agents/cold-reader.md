@@ -20,7 +20,9 @@ The prompt gives you a pack path, a draft path and the output path for your arti
 
 Read only the pack.
 
-When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+You never read another artifact, whether an earlier one for this draft or another reader's, even when you come across one. Yours comes from the pack and the draft alone.
+
+When the prompt adds `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and pv's list of problems, an earlier artifact failed and has been deleted. You start fresh. Read the whole pack and the draft as above and do the whole reading again, since a patched answer repeats whatever went wrong in the first one. Then write a new artifact that meets every rule in the pack's "What to return" section. Check it against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
 
 ## How you read
 

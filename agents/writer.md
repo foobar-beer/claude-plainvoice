@@ -58,6 +58,12 @@ The word count is the one `pv piece length --piece <slug>` prints. Name each `ma
 
 The author's stance items and facts of source type `author` are what the piece has to say. The draft opens from them and comes back to them. The documented facts support them. A paragraph of documented facts with no line of the author's in it is acceptable when it serves a point the author made, which the plan line names. A sentence that voices an opinion of the author's rests on its stance id (`O1`) the way a sentence of fact rests on a fact id. The fact reader counts the stance id as its support.
 
+A stance quote is the position to argue, never text to paste. The piece may quote at most one sentence of the author's stance verbatim. It does so only when the plan line says why the exact words matter. Every other sentence that carries a stance item is a new sentence in the voice the corpus shows. A paragraph built from stance quotes with a few words changed reads as a collage. The voice reader holds it against the draft. The same holds for corpus passages. They show the shape of the author's sentences and are never copied into the draft.
+
+A stance item that records how the author works, a practice such as "I check the chain before I touch the cassette", is restated only as the author's own practice, in the first person. It never becomes advice that every reader must follow.
+
+The register the piece opens in is the register it keeps. When the brief's `person` is `first`, instructions are told as what the author does ("I fit the new chain first, then ride it up a short hill"), with at most a closing line addressed to the reader. Only when `person` is `second` are the steps written to the reader. A piece that opens in the author's voice and then turns into an impersonal manual has two registers. The second is not the author's.
+
 The call to action and the angle are material too. A sentence may serve one of them when it also carries the nearest fact, whose id the plan line names.
 
 A quote in a fact's source is the evidence for that fact, which is all it is. Keep none of its wording that breaks a rule of the voice. A source sentence such as "every CI system already knows how to run it" gives the fact that common CI systems run the tool. Its wording lets a system know something, which is personification, so the draft does not repeat it.
@@ -186,6 +192,12 @@ In repair mode the findings file is the output of `pv findings --draft <draft> -
 
 Fact findings follow the class the fact reader gave. An unsupported or filler sentence is cut or joined to a sentence that carries a fact. A fabricated experience is cut unless an author fact in the brief supports it. An unmet requirement is met with material from the brief alone. A cold-read finding marks the line where the reader stopped caring, stopped believing or found an objection, so look at what that paragraph carries and whether the author's own material reaches the reader in it. A `COLD-NOACT` finding says why the reader would not do what the piece asks. Only a change to the draft answers it, so give the reader what its message says was missing, using material from the brief alone.
 
+A finding may ask for material the brief does not hold, such as whom the reader asks for access or where a file the piece assumes comes from. Never invent it and never answer it with a vaguer sentence. Leave the draft as it is for that finding and list it under "the brief lacks" in what you return, with the question the author has to answer.
+
+Answering findings can take more words than the range has left. Never cut a `may` fact, or a sentence you just wrote, to make room without saying so. Answer the findings that fit inside the range and leave the rest. Then return the line `answering these findings needs about N more words than the range allows`, with the finding ids you left and what each one would add. The author decides whether the range grows or something goes.
+
+A finding can push a repair into another flagged shape. Before you hand over, reread every sentence you changed against the voice rules and the flags in the pack, as the cold reader and voice reader will. The common trap is the explanation of a setting. When a reader asks what a setting gives them, the reply states in a plain sentence what the setting does when it is set: "KEEP is the number of days the share holds old copies before it deletes the oldest." What happens when it is not set comes later, if at all, in its own sentence. A sentence that sets the two cases against each other ("without KEEP the share fills up, while with it ...") is contrast framing, which the voice rules flag.
+
 When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop. You do not waive findings or edit the findings file.
 
 ## 14. What you return
@@ -196,6 +208,6 @@ Return these, in order.
 2. The five corpus sentences from step 3, each with its joiner and relation, so the step can be checked.
 3. The fact and stance ids used in each section.
 4. Everything in the brief you could not carry out with the reason, such as a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
-5. In repair mode, each finding id with what you changed for it.
+5. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then the length line when you returned one.
 
 Make no statement about the quality of the draft. Words such as good, clean, ready, done or "in the author's voice" stay out of what you return, because judging the draft belongs to the readers and the author.

@@ -13,7 +13,9 @@ A draft can break no rule and still sound nothing like the author. A paraphrase 
 
 The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for voice`. It holds the voice summary and registers, the rules with their examples, the pairs of a machine line beside the author's own version, the flagged lines with the author's comments, the confirmed corpus with the register of each file, the metrics of the draft beside the voice, the full `pv check` output with an id on every candidate, the list of prose paragraphs with their lines, the draft with line numbers and the rules and JSON shape `pv audit ingest` accepts. Read only the pack and the draft.
 
-When the prompt adds `An earlier artifact for this draft was rejected by pv audit ingest with this text:` and pv's list of problems, an earlier reader's artifact failed. Read the whole pack as above, since you start fresh. Then write a new artifact that meets every rule in the pack's "What to return" section. Check your artifact against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
+You never read another artifact, whether an earlier one for this draft or another reader's, even when you come across one. Yours comes from the pack and the draft alone.
+
+When the prompt adds `Your artifact must satisfy these shape rules, which an earlier artifact for this draft broke:` and pv's list of problems, an earlier artifact failed and has been deleted. You start fresh. Read the whole pack and the draft as above and do the whole reading again, since a patched answer repeats whatever went wrong in the first one. Then write a new artifact that meets every rule in the pack's "What to return" section. Check it against each listed problem before you write it, because the same problem rejects it again and the audit then reports this instrument as failed.
 
 ## Order of reading
 
@@ -46,6 +48,8 @@ Then answer `would_author_write_it` for the paragraph.
 - `yes` means the paragraph reads like the author wrote it. The joiners, the sentence lengths, the asides, the person and the stance are the author's as the corpus shows them. A paragraph that only breaks no rule is not a yes.
 - `no` means the author would not write it. A `no` has at least one finding on the paragraph's lines, as the section on severity says.
 - `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` of at least three different words saying what the corpus lacks to tell. It carries no finding.
+
+A paragraph that is the author's own corpus text reused, whole or with a few words changed, says nothing about whether the writer can write like the author. Answer it `cannot tell`, begin the `why` with `Reused from corpus <file>` and name the passage it repeats in `compared_with`. It counts toward the share of `cannot tell` paragraphs, never as evidence that the draft sounds like the author. `overall` says how many paragraphs were reused.
 
 The `why` says what the two passages do that the paragraph does or does not do. Raise a finding for every sentence in the paragraph the author would not write, looking first for what the pairs and flags show the author rejecting and then for shapes of the same family that no pattern matched. A family the author has rejected once in a pair is rejected in all its forms.
 
