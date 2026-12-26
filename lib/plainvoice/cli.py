@@ -599,10 +599,15 @@ def cmd_check(args):
     if bad:
         raise PvError("unknown code %s for --only; pv check --explain lists them" % ", ".join(bad))
     lines = _lines(args.lines) if args.lines else None
-    text, sha = C.read_draft(args.draft)
     store, note = check_store(args)
-    res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
-                             voice_rules=not getattr(args, "no_voice", False))
+    from . import piece as PC
+    # A piece draft is read as the gate reads it, any other file as it is.
+    res = PC.check_for_cli(args.draft, store, only=only, lines=lines,
+                           voice_rules=not getattr(args, "no_voice", False))
+    if res is None:
+        text, sha = C.read_draft(args.draft)
+        res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
+                                 voice_rules=not getattr(args, "no_voice", False))
     for w in res.warnings:
         err("pv: warning: %s" % w)
     if args.json:
@@ -611,7 +616,7 @@ def cmd_check(args):
         out(C.dumps(payload))
     else:
         out(res.render(voice_note=note))
-        if lines:
+        if lines and res.doc is not None:
             inside = [u for u in res.doc.units if u.end_line >= lines[0] and u.line <= lines[1]]
             out("%d units in lines %d to %d" % (len(inside), lines[0], lines[1]))
         length = _piece_length_line(args.draft)

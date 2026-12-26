@@ -197,10 +197,10 @@ def check_listing(ctx):
     return "\n".join(lines)
 
 
-def paragraph_list(draft):
+def paragraph_list(draft, brief=None):
     """The prose paragraphs a voice reader answers for. PC.LEFT_OUT_LINES says what is left out and why."""
     out = []
-    for para, (a, b) in draft.voice_paragraphs().items():
+    for para, (a, b) in draft.voice_paragraphs(brief).items():
         out.append("- para %d, line %s" % (para, a if a == b else "%d to %d" % (a, b)))
     return out
 
@@ -277,8 +277,9 @@ def brief_block(brief, slug, **kw):
     return ["The brief follows as data from brief.json.", "", fence(PC.render_brief(brief, slug, **kw), "markdown")]
 
 
-TRADES = {"facts": "a may fact you could leave out", "voice": "a sentence shape closer to the author's habits",
-          "length": "the length you aimed for inside the range"}
+# What the writer does when a priority gives way, in the order the brief sets.
+TRADES = {"facts": "leave out a may fact", "voice": "accept a sentence shape further from the author's habits",
+          "length": "write longer or shorter, anywhere inside the brief's length range"}
 
 
 def _id(value, prefix):
@@ -294,9 +295,8 @@ def position_section(brief):
            PERSON_LINES.get(person, "The brief sets no person. Ask the author before the piece says \"I\"."),
            "Two limits are fixed. Every must fact is carried by the draft and the word count stays inside the "
            "brief's range.",
-           "Inside them you still choose. The priority says what to give up first when voice, facts and "
-           "length pull against each other. For this piece you first give up %s, then %s and last of all %s."
-           % (TRADES[order[-1]], TRADES[order[-2]], TRADES[order[0]]),
+           "Inside them you still choose. When voice, facts and length pull against each other in this piece, "
+           "first %s, then %s and only then %s." % (TRADES[order[-1]], TRADES[order[-2]], TRADES[order[0]]),
            "When the must facts cannot fit the range, stop and report that to the author. Do not cut a must "
            "fact and do not pad or overrun the length."]
     facts = brief.get("facts") if isinstance(brief.get("facts"), list) else []
@@ -336,7 +336,8 @@ def writer_pack(piece, store, exclude_heldout=False):
     out += ["", "## Dials that bind", ""] + dials_that_bind(store.dials())
     out += [""] + position_section(brief)
     out += ["", "## Brief", ""] + brief_block(brief, piece.slug, piece=piece)
-    out += ["", "## How the gate reads assets", ""] + asset_convention(brief)
+    out += ["", "## How the gate reads assets", ""] + asset_convention(brief) + ["", PC.CODE_ASSET_RULE]
+    out += ["", "## What a draft may hold", ""] + [PC.printable(x) for x in PC.DRAFT_RULES]
     out += ["", "## How the check artifact is made", "", CHECK_ARTIFACT_LINE]
     rng = PC._word_range(brief)
     out += ["", "## Length", "",
@@ -349,8 +350,8 @@ def writer_pack(piece, store, exclude_heldout=False):
 
 
 CHECK_ARTIFACT_LINE = ("The check artifact comes from `pv check <draft> --json > <file>` followed by "
-                       "`pv audit ingest check <file> --draft <draft>`. A caption counts as a unit and as a "
-                       "paragraph of its own.")
+                       "`pv audit ingest check <file> --draft <draft>`. A caption is a unit of the fact map. It "
+                       "gets no voice question, as the paragraph list below says.")
 
 
 def asset_convention(brief):
@@ -389,7 +390,7 @@ def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False)
     draft = PC.Draft(draft_path)
     if not draft.exists:
         raise PvError("the draft %s does not exist" % shown_path(draft_path))
-    if piece is not None and piece.draft_path != Path(draft_path).resolve():
+    if piece is not None and piece.draft_path != PC.fs_resolve(draft_path, "the draft"):
         raise PvError("%s is not the draft of piece %s, which is %s" % (
             shown_path(draft_path), piece.slug, shown_path(piece.draft_rel)))
     store = PC.resolve_store(store)
@@ -412,6 +413,7 @@ def reader_pack(for_, draft_path, piece=None, store=None, exclude_heldout=False)
 
 
 def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
+    PC.require_full_read(ctx.check, "the %s reader pack" % for_)
     material, notes = voice_material(store, exclude_heldout, include)
     inst = "external" if for_ == "external" else "voice"
     out = ["# Reader pack (%s) for %s" % (for_, name), ""]
@@ -434,7 +436,7 @@ def _voice_pack(for_, ctx, name, store, exclude_heldout, include):
             + ("" if for_ == "external" else " " + CHECK_ARTIFACT_LINE), "", fence(check_listing(ctx))]
     out += ["", "## How to answer", "", ANSWER_LINES[0], "", ANSWER_LINES[1], "", ANSWER_LINES[2]]
     out += ["", "## Prose paragraphs of the draft", "", PC.LEFT_OUT_LINES["voice"], ""]
-    out += paragraph_list(ctx.draft) or ["- (none)"]
+    out += paragraph_list(ctx.draft, ctx.brief) or ["- (none)"]
     out += ["", "## Draft with line numbers", "", numbered_draft(ctx.draft)]
     closing = ("Reply with this JSON object and nothing after it." if for_ == "external"
                else "Write this JSON object to the output path you were given.")
@@ -465,7 +467,7 @@ def _requirements_pack(ctx, name, brief, piece):
     out += ["", "## How an asset is referenced", "",
             "`referenced_at` is the line of the reference pv finds by this convention."] + [""] + asset_convention(brief)
     rng = PC._word_range(brief)
-    words = ctx.draft.doc.word_count()
+    words = PC.piece_words(ctx.draft, ctx.brief)
     out += ["", "## Length", "", "The brief asks for %s. pv counts %s in the draft (%s)." % (
         "%d to %d words" % rng if rng else "no length", PC._plural(words, "word"), PC.WORD_COUNT_NOTE),
         "The gate checks this itself."]

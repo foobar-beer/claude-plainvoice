@@ -1202,12 +1202,16 @@ SEVERITY_DIALS = [("floor", "long_dash"), ("floor", "attribution"), ("floor", "c
                   ("floor", "and_negation"), ("floor", "colon_as_dash"), ("rhythm", "short_single"),
                   ("lexicon", "machine_words"), ("lexicon", "signposts")]
 # Upper bounds the fact map gate relies on. The gate applies the same caps on its own.
-DIAL_CAPS = {("facts", "connective_max_share"): 0.25, ("facts", "connective_max_run"): 2}
+DIAL_CAPS = {("facts", "connective_max_share"): 0.25, ("facts", "connective_max_run"): 2,
+             ("piece", "max_quoted_share"): 0.5}
+# Why a capped dial stops where it does, for the error that refuses a value above its cap.
+DIAL_CAP_WHY = {("piece", "max_quoted_share"): "above that the piece is mostly other people's words"}
 NUMBER_DIALS = [("rhythm", k) for k in ("short_words", "short_run_warn", "short_run_block",
                                         "split_candidate_words", "uniform_min_sentences", "uniform_stdev",
                                         "one_line_paragraph_words", "so_chain")] + \
                [("contrast", "rather_than_per_1000"), ("contrast", "instead_of_per_1000"),
-                ("facts", "connective_max_share"), ("facts", "connective_max_run"), ("external", "timeout_s")]
+                ("facts", "connective_max_share"), ("facts", "connective_max_run"), ("external", "timeout_s"),
+                ("piece", "max_quoted_share")]
 
 
 def validate_severity_map(sev):
@@ -1265,8 +1269,9 @@ def validate_dials(merged, raw=None):
         if isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
             errs.append("dial %s.%s must be a number of zero or more" % (sec, key))
         elif (sec, key) in DIAL_CAPS and val > DIAL_CAPS[(sec, key)]:
-            errs.append("dial %s.%s must be at most %s; above that connective units could carry the piece"
-                        % (sec, key, DIAL_CAPS[(sec, key)]))
+            errs.append("dial %s.%s must be at most %s; %s" % (
+                sec, key, DIAL_CAPS[(sec, key)],
+                DIAL_CAP_WHY.get((sec, key), "above that connective units could carry the piece")))
     if not isinstance(merged.get("contrast", {}).get("candidates"), bool):
         errs.append("dial contrast.candidates must be true or false")
     pn = merged.get("personification", {}).get("person_nouns")

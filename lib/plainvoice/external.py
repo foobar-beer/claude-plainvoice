@@ -285,7 +285,7 @@ def run(piece, store=None, timeout=None, env=None, sleep=time.sleep):
 
 def cmd_external_run(args):
     piece = PC.get_piece(args.piece)
-    if Path(args.draft).resolve() != piece.draft_path:
+    if PC.fs_resolve(args.draft, "the draft") != piece.draft_path:
         raise PvError("%s is not the draft of piece %s, which is %s" % (
             shown_path(args.draft), piece.slug, shown_path(piece.draft_rel)))
     status, detail, path = run(piece, timeout=args.timeout)
@@ -294,10 +294,10 @@ def cmd_external_run(args):
     out("%s\n" % PC.printable(detail, PC.DETAIL_LIMIT))
     out("stored %s\n" % path)
     try:
-        raw_name = (json.loads(path.read_text(encoding="utf-8")).get("pv") or {}).get("raw_reply")
-    except (OSError, ValueError):
+        raw_name = (json.loads(PC.read_text_capped(path, "the stored reply")).get("pv") or {}).get("raw_reply")
+    except (PvError, ValueError, AttributeError):
         raw_name = None
-    if raw_name and (path.parent / raw_name).is_file():
+    if isinstance(raw_name, str) and PC.fs_is_file(path.parent / raw_name):
         out("raw reply %s\n" % (path.parent / raw_name))
     out("%s\n" % status)
     return 0

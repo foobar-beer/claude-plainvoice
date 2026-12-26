@@ -24,7 +24,12 @@ _INVISIBLE = ([0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD] + list(range(0x20
 _BLANK = ([0x2061, 0x2062, 0x2063, 0x2064, 0x180E, 0xFFF9, 0xFFFA, 0xFFFB, 0x034F, 0x115F, 0x1160, 0x3164,
            0xFFA0] + list(range(0xFE00, 0xFE10)) + list(range(0xE0100, 0xE01F0)))
 
-UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE + _BLANK)
+# Lone surrogates. JSON can spell one as an escape such as \\ud800, but it is half of a pair and no character,
+# so it cannot be printed or written as UTF-8. pv treats it like a control character: refused where an author or
+# a reader supplies text, a space where a stored value reaches a terminal.
+_SURROGATES = list(range(0xD800, 0xE000))
+
+UNPRINTABLE = frozenset(_CONTROLS + _SEPARATORS + _BIDI + _INVISIBLE + _BLANK + _SURROGATES)
 
 
 def char_class(points):
@@ -65,6 +70,17 @@ def printable(text, limit=None):
 def control_chars(text, allow=""):
     """The unprintable characters in text other than those in allow, as U+XXXX names."""
     return sorted({"U+%04X" % ord(ch) for ch in set(RE_UNPRINTABLE.findall(text)) if ch not in allow})
+
+
+def bad_chars_phrase(bad):
+    """How an error names unprintable characters, as control_chars lists them. A lone surrogate is named as one."""
+    sur = [b for b in bad if 0xD800 <= int(b[2:], 16) <= 0xDFFF]
+    shown = ", ".join(bad[:4]) + (" and more" if len(bad) > 4 else "")
+    if sur and len(sur) == len(bad):
+        return "%s (%s), half of a character pair with no character of its own" % (
+            "a lone surrogate escape" if len(bad) == 1 else "lone surrogate escapes", shown)
+    return "%s (%s)" % ("a control or invisible character" if len(bad) == 1 else "control or invisible characters",
+                        shown)
 
 
 def printable_block(text, limit=20000):

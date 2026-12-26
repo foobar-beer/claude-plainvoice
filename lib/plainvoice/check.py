@@ -114,16 +114,30 @@ def display_excerpt(excerpt):
     return ex, cut
 
 
+# The largest draft pv reads, in bytes. piece.MAX_FILE_BYTES holds briefs and artifacts to the same cap.
+MAX_DRAFT_BYTES = 10 * 1024 * 1024
+
+
 def read_draft(path):
     """Read a draft as UTF-8 with its line endings kept and a leading BOM dropped.
 
     Returns (text, sha256 of the file bytes). Keeping CRLF means every excerpt
     is a literal substring of the file. The hash is the file's own.
     """
+    import stat
     from pathlib import Path
     from .voice import PvError
     p = Path(path)
     try:
+        # A device, a FIFO or a file over the cap is refused before a byte is read, so /dev/zero cannot fill memory.
+        st = p.stat()
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise PvError("cannot read %s (not a regular file)" % path)
+        if st.st_size > MAX_DRAFT_BYTES:
+            raise PvError("cannot read %s (it holds %d bytes, more than the %d MB pv reads)"
+                          % (path, st.st_size, MAX_DRAFT_BYTES // (1024 * 1024)))
         raw = p.read_bytes()
     except FileNotFoundError:
         raise PvError("no such file %s" % path)

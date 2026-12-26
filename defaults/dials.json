@@ -45,6 +45,9 @@
     "connective_max_share": 0.10,
     "connective_max_run": 1
   },
+  "piece": {
+    "max_quoted_share": 0.25
+  },
   "external": {
     "enabled": false,
     "command": ["grok"],
