@@ -277,6 +277,7 @@ class Comments(_Base):
         cases = {
             "beside text": ("<!-- note --> " + CLAIM, "holds a comment beside other text"),
             "text then comment": (CLAIM + " <!-- note -->", "holds a comment beside other text"),
+            "text between two comments": ("<!-- a --> " + CLAIM + " <!-- b -->", "holds a comment beside other text"),
             "multi-line": ("<!--\n" + CLAIM + "\n-->", "opens a comment that does not close on that line"),
             "unclosed": ("<!-- " + CLAIM, "opens a comment that does not close on that line"),
             "in a code span": ("Type `<!--` to open one. " + CLAIM, "holds <!-- or --> outside a comment"),
@@ -385,6 +386,17 @@ class VisibleText(_Base):
         # Inside a sentence the title is part of the unit, so the fact reader maps it.
         text = B + '\nSee [the notes](../docs/whetstone-notes.md "' + CLAIM + '") first.\n'
         self.assertEqual(self.problems(text), [])
+
+    def test_a_title_no_unit_holds_fails(self):
+        # pv segment puts every title it knows into a unit today. Should a later segment leave one out, the gate
+        # still refuses the line rather than pass words the fact reader never saw.
+        import dataclasses
+        text = B + '\nSee [the notes](../docs/whetstone-notes.md "' + CLAIM + '") first.\n'
+        d = self.put(text)
+        d._map_units = [dataclasses.replace(u, text=u.text.replace(CLAIM, "")) for u in d.map_units()]
+        msgs = [m for _, m in PC.draft_problems(d, self.k.piece.brief())[1]]
+        self.assertTrue([m for m in msgs if m.startswith("line %d gives an image or link the title \"Every "
+                                                         % self.k.line_of("See [the notes]"))], msgs)
 
     def test_placeholder_value_and_label_count_as_text(self):
         for tag in ('<input placeholder="%s">', '<button value="%s">', '<option label="%s">'):
