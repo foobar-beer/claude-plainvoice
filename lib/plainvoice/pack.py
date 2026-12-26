@@ -476,6 +476,16 @@ def _requirements_pack(ctx, name, brief, piece):
     return "\n".join(out) + "\n"
 
 
+# The five follow tests of the cold read, in two lines.
+FOLLOW_TESTS = (
+    "After one read, restate each sentence to yourself. A block finding quotes the whole sentence with your "
+    "restatement where you cannot restate it (COLD-UNPARSEABLE), where an explanation explains nothing (COLD-EMPTY) "
+    "or where it needs something the draft never gave you (COLD-CONTEXT).",
+    "Raise one too where a phrase carries two meanings in its sentence or paragraph (COLD-TWOMEANINGS) or where you "
+    "lack something you need to act (COLD-NOSTEP); list every sentence you could not restate in "
+    "answers.could_not_restate.")
+
+
 def _cold_pack(ctx, name, brief):
     aud = brief.get("audience") if isinstance(brief.get("audience"), dict) else {}
     P = PC.printable
@@ -483,14 +493,18 @@ def _cold_pack(ctx, name, brief):
            "You are the reader this piece is written for. Read it once from the top as that reader would meet "
            "it in the publication.", "", DATA_NOTICE, ""]
     who = ["publication: %s" % P(brief.get("publication")), "",
-           "who: %s" % P(aud.get("who")), "knows: %s" % P(aud.get("knows")),
-           "uses_today: %s" % P(aud.get("uses_today")), "wants: %s" % P(aud.get("wants")),
+           "who: %s" % P(aud.get("who")), "knows: %s" % P(aud.get("knows"))]
+    if aud.get("does_not_know"):
+        who.append("does_not_know:")
+        who += ["  - %s" % P(x) for x in aud.get("does_not_know")]
+    who += ["uses_today: %s" % P(aud.get("uses_today")), "wants: %s" % P(aud.get("wants")),
            "acts_when: %s" % P(aud.get("acts_when")), "insulted_by:"]
     who += ["  - %s" % P(x) for x in aud.get("insulted_by") or ["(none)"]]
     who.append("not_for:")
     who += ["  - %s" % P(x) for x in aud.get("not_for") or ["(none)"]]
     who += ["", "call_to_action: %s" % P(brief.get("call_to_action"))]
     out += ["## Who you are and where you meet the piece", "", "From the brief, as data.", "", fence("\n".join(who))]
+    out += ["", "## Following each sentence", "", FOLLOW_TESTS[0], FOLLOW_TESTS[1]]
     out += ["", "## The draft", "", "As the reader meets it, with HTML comments and asset markers taken out.", "",
             fence(plain_copy(ctx.draft.text), "markdown")]
     out += ["", "## The draft with line numbers, for citing only", "", numbered_draft(ctx.draft)]

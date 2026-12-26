@@ -986,7 +986,8 @@ class Gate(unittest.TestCase):
                                 "fix": None, "status": "open"})
         PC.ingest("coldread", art, str(k.draft))
         c = self.assertOnlyFails("cold reader would act", also=("zero open block findings across the readers",))
-        self.assertEqual(c.detail, 'would_i_act is no, "I already own a sharpener that works well enough."')
+        self.assertEqual(c.detail, 'no, "I already own a sharpener that works well enough."; could not restate 0 '
+                                   'sentences')
         with self.assertRaises(PvError) as cm:
             PC.waive("coldread:cr001", "Ship it anyway, please.", str(k.draft))
         self.assertIn("That stops the piece", str(cm.exception))

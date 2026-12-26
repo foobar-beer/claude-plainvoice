@@ -50,8 +50,24 @@ ID_PREFIX = {"check": "c", "voice": "v", "external": "x", "facts": "fx", "requir
 READER_CODES = {
     "facts": ("FACT-UNSUPPORTED", "FACT-FILLER", "FACT-FABRICATED", "FACT-OVERSTATED", "FACT-MISSING"),
     "requirements": ("REQ-UNMET", "REQ-ASSET", "REQ-AVOID", "REQ-INSULT"),
-    "coldread": ("COLD-STOPPED", "COLD-DOUBT", "COLD-NOACT", "COLD-OBJECTION"),
+    "coldread": ("COLD-STOPPED", "COLD-DOUBT", "COLD-NOACT", "COLD-OBJECTION", "COLD-UNPARSEABLE", "COLD-EMPTY",
+                 "COLD-CONTEXT", "COLD-TWOMEANINGS", "COLD-NOSTEP"),
 }
+# The cold reader's tests of whether a reader can follow a sentence. Each is a block the author may waive, quotes
+# the whole sentence it is about and carries the reader's own restatement of it.
+FOLLOW_CODES = {
+    "COLD-UNPARSEABLE": "you cannot restate the sentence after one read",
+    "COLD-EMPTY": "an explanation explains nothing",
+    "COLD-CONTEXT": "the sentence needs something the draft never gave you",
+    "COLD-TWOMEANINGS": "one phrase carries two meanings in its sentence or paragraph",
+    "COLD-NOSTEP": "you lack something you need to act",
+}
+RESTATEMENT_MIN_WORDS = 3
+
+
+def is_follow(code):
+    """True for a code of the follow tests. A code of another type than a string is none."""
+    return isinstance(code, str) and code in FOLLOW_CODES
 # The answers a voice reader gives for a paragraph and for the whole draft. yes means this reads like the author
 # wrote it, never only that no rule rejects it.
 VOICE_ANSWERS = ("yes", "no", "cannot tell")
@@ -141,6 +157,9 @@ ASSET_STATUSES = ("planned", "ready")
 FILE_ASSETS = ("screenshot",)
 AUDIENCE_TEXT = ("who", "knows", "uses_today", "wants", "acts_when")
 AUDIENCE_LISTS = ("insulted_by", "not_for")
+# Optional lists of the audience, each entry a short line of its own.
+AUDIENCE_OPTIONAL_LISTS = ("does_not_know",)
+AUDIENCE_ENTRY_MAX = 200
 BRIEF_KEYS = ("schema", "working_title", "publication", "register", "length", "person", "priority", "audience",
               "goal", "call_to_action", "angle", "requirements", "stance", "facts", "assets", "outline", "avoid",
               "approval")
@@ -1467,6 +1486,18 @@ def validate_brief(brief, root, store=None):
             v = aud.get(k)
             if not isinstance(v, list) or not all(_nonempty(x) for x in v):
                 E("audience.%s must be a list of non-empty strings" % k)
+        for k in AUDIENCE_OPTIONAL_LISTS:
+            if k not in aud:
+                continue
+            v = aud[k]
+            if not isinstance(v, list) or not all(_nonempty(x) for x in v):
+                E("audience.%s must be a list of non-empty strings, or left out" % k)
+                continue
+            # A line break is refused with every other control character of a one-line field, below.
+            for n, x in enumerate(v):
+                if len(x) > AUDIENCE_ENTRY_MAX:
+                    E("audience.%s[%d] holds %d characters; each entry is a short line of at most %d"
+                      % (k, n, len(x), AUDIENCE_ENTRY_MAX))
         if "origin" in aud or "from" in aud:
             _check_origin(aud, "audience", E)
 
@@ -1948,8 +1979,11 @@ def render_brief(brief, slug=None, parts=None, with_approval=True, piece=None):
     if "audience" in parts:
         out += ["", "## Audience%s" % _origin_mark(aud, approved), "",
                 "- Who: %s" % _p(aud.get("who")),
-                "- Knows: %s" % _p(aud.get("knows")),
-                "- Uses today: %s" % _p(aud.get("uses_today")),
+                "- Knows: %s" % _p(aud.get("knows"))]
+        if aud.get("does_not_know"):
+            out.append("- Does not know:")
+            out += ["  - %s" % _lead(x) for x in aud.get("does_not_know")]
+        out += ["- Uses today: %s" % _p(aud.get("uses_today")),
                 "- Wants: %s" % _p(aud.get("wants")),
                 "- Acts when: %s" % _p(aud.get("acts_when"))]
         out.append("- Insulted by:")
@@ -2170,6 +2204,51 @@ def _brief_problem(eid, ids):
                                                                                           "none")
 
 
+def quotes_whole_units(draft, start, excerpt):
+    """True when the excerpt at start runs from the first character of a unit to the last character of a unit,
+    so it quotes one or more whole sentences."""
+    lead = len(excerpt) - len(excerpt.lstrip())
+    first, last = start + lead, start + len(excerpt.rstrip())
+    units = draft.doc.units
+    return any(u.start == first for u in units) and any(u.end == last for u in units)
+
+
+def restatement_problem(code, restatement, excerpt):
+    """Why a follow finding's restatement does not count, or None."""
+    what = ("the sentence in your own words, or what you could not resolve in it" if code == "COLD-UNPARSEABLE"
+            else "the sentence in your own words")
+    if not isinstance(restatement, str) or not restatement.strip():
+        return "is missing; a %s finding carries restatement, %s" % (code, what)
+    if count_words(restatement) < RESTATEMENT_MIN_WORDS:
+        return "holds %s; a restatement is at least %d words, %s" % (
+            _plural(count_words(restatement), "word"), RESTATEMENT_MIN_WORDS, what)
+    if isinstance(excerpt, str) and normalize_ws(restatement).lower() == normalize_ws(excerpt).lower():
+        return "is the excerpt copied, which restates nothing; give %s" % what
+    return None
+
+
+def _follow_finding_ok(w, f, ex, start, draft, P):
+    """The cold reader's follow tests: a restatement on each follow finding, the whole sentence as its excerpt,
+    and no restatement on any other cold finding."""
+    code = f.get("code")
+    if not is_follow(code):
+        if "restatement" in f:
+            P("%s restatement belongs to the follow tests (%s) only; leave it out of a %s finding"
+              % (w, ", ".join(FOLLOW_CODES), printable(code, 40)))
+            return False
+        return True
+    ok = True
+    why = restatement_problem(code, f.get("restatement"), ex)
+    if why:
+        P("%s restatement %s" % (w, why))
+        ok = False
+    if start is not None and not quotes_whole_units(draft, start, ex):
+        P('%s excerpt "%s" is part of a sentence; a %s finding quotes the whole sentence it is about, from its '
+          'first word to its last' % (w, _short(ex), code))
+        ok = False
+    return ok
+
+
 def _validate_findings(inst, art, ctx, P):
     """Check every finding and return [(finding, start offset)] for the good ones."""
     findings = art.get("findings")
@@ -2207,7 +2286,7 @@ def _validate_findings(inst, art, ctx, P):
             ok = False
         sevs = FINDING_SEVERITIES
         if inst == "coldread":
-            sevs = ("block",) if f.get("code") == "COLD-NOACT" else ("warn",)
+            sevs = ("block",) if f.get("code") == "COLD-NOACT" or is_follow(f.get("code")) else ("warn",)
         if f.get("severity") not in sevs:
             P("%s severity %r must be %s%s" % (w, f.get("severity"), " or ".join(sevs),
                                               " for %s" % f.get("code") if inst == "coldread" else ""))
@@ -2298,6 +2377,8 @@ def _validate_findings(inst, art, ctx, P):
             ok = False
         if isinstance(fix, str) and isinstance(ex, str) and fix.strip() and fix.strip() == ex.strip():
             P(w + " fix is the excerpt unchanged, which repairs nothing")
+            ok = False
+        if inst == "coldread" and not _follow_finding_ok(w, f, ex, start, ctx.draft, P):
             ok = False
         if f.get("status") != "open":
             P("%s status %r must be open; only pv waive marks a finding waived" % (w, f.get("status")))
@@ -2892,7 +2973,7 @@ def _validate_coldread(art, ctx, P):
     ans = art.get("answers")
     if not isinstance(ans, dict):
         P("answers must be an object with what_is_it_about, what_i_learned, what_worked, where_i_stopped_caring, "
-          "what_i_did_not_believe, would_i_act, why and objections")
+          "what_i_did_not_believe, could_not_restate, would_i_act, why and objections")
         return {}
     if not _nonempty(ans.get("what_is_it_about")):
         P("answers.what_is_it_about must be a non-empty string")
@@ -2918,6 +2999,7 @@ def _validate_coldread(art, ctx, P):
                 P(w + " why must give the reason")
             if not any(f["code"] == code and f["line"] == line for f, _ in located):
                 P("%s names line %d, so a %s finding must sit on line %d" % (w, line, code, line))
+    _validate_could_not_restate(ans.get("could_not_restate"), art.get("findings"), ctx, P)
     v = ans.get("what_worked")
     if not isinstance(v, list) or not all(_nonempty(x) for x in v):
         P("answers.what_worked must be a list of strings, empty when nothing worked")
@@ -2938,6 +3020,41 @@ def _validate_coldread(art, ctx, P):
         P("answers.objections holds %s, so the artifact holds as many COLD-OBJECTION warn findings (it holds %d)"
           % (_plural(len(objs), "objection"), n_obj))
     return {}
+
+
+def _validate_could_not_restate(v, findings, ctx, P):
+    """answers.could_not_restate against the COLD-UNPARSEABLE findings: an entry for each and a finding for each
+    entry, on the same line. A finding counts here by its code and line even when another field of it is refused,
+    so one mistake is reported once."""
+    findings = findings if isinstance(findings, list) else []
+    located = [(f, None) for f in findings if isinstance(f, dict) and f.get("code") == "COLD-UNPARSEABLE"
+               and isinstance(f.get("line"), int) and not isinstance(f.get("line"), bool)]
+    if not isinstance(v, list):
+        P('answers.could_not_restate must be a list of {"line", "why", "restatement"}, empty when you could restate '
+          'every sentence')
+        return
+    lines = set()
+    for n, e in enumerate(v):
+        w = "answers.could_not_restate[%d]" % n
+        if not isinstance(e, dict):
+            P('%s must be {"line", "why", "restatement"}' % w)
+            continue
+        line = e.get("line")
+        if not isinstance(line, int) or isinstance(line, bool) or not 1 <= line <= ctx.draft.n_lines:
+            P("%s line %r must be a line of the draft (1 to %d)" % (w, line, ctx.draft.n_lines))
+            continue
+        lines.add(line)
+        if not _nonempty(e.get("why")):
+            P(w + " why must say what stopped you restating it")
+        why = restatement_problem("COLD-UNPARSEABLE", e.get("restatement"), None)
+        if why:
+            P("%s restatement %s" % (w, why))
+        if not any(f["code"] == "COLD-UNPARSEABLE" and f["line"] == line for f, _ in located):
+            P("%s names line %d, so a COLD-UNPARSEABLE finding must sit on line %d" % (w, line, line))
+    for n, f in enumerate(findings):
+        if (f, None) in located and f["line"] not in lines:
+            P("%s is a COLD-UNPARSEABLE finding on line %d, so answers.could_not_restate names line %d"
+              % (_fwhere(n, f), f["line"], f["line"]))
 
 
 def _validate_external(art, ctx, P):
@@ -3959,8 +4076,10 @@ def evaluate(piece, store=None):
     else:
         ans_c = cold.get("answers") or {}
         act = ans_c.get("would_i_act")
-        add("cold reader would act", act == "yes", "would_i_act is %s" % act if act == "yes" else
-            'would_i_act is %s, "%s"' % (act, printable(ans_c.get("why"), DETAIL_LIMIT)))
+        unrestated = ans_c.get("could_not_restate") or []
+        restate = "could not restate %s" % _plural(len(unrestated), "sentence")
+        add("cold reader would act", act == "yes", "yes; %s" % restate if act == "yes" else
+            '%s, "%s"; %s' % (printable(act, 20), printable(ans_c.get("why"), DETAIL_LIMIT), restate))
 
     ext_w = dis_w = None
     if ext_trust is not None:
@@ -4221,7 +4340,11 @@ def cold_examples():
     noact = dict(stop, id="cr002", code="COLD-NOACT", severity="block",
                  message="<why you would not do what the call to action asks>")
     obj = dict(stop, id="cr003", code="COLD-OBJECTION", message="<the objection, as you would say it>")
-    return [stop, noact, obj]
+    follow = dict(stop, id="cr004", code="COLD-UNPARSEABLE", severity="block",
+                  excerpt="<the whole sentence, from its first word to its last>",
+                  message="<what you could not follow>",
+                  restatement="<the sentence in your own words, or what you could not resolve in it>")
+    return [stop, noact, obj, follow]
 
 
 def facts_example_units(draft):
@@ -4286,6 +4409,8 @@ def artifact_shape(inst, ctx):
                            "what_worked": ["<what made you keep reading, may be empty>"],
                            "where_i_stopped_caring": [{"line": 18, "why": "<reason>"}],
                            "what_i_did_not_believe": [{"line": 22, "why": "<reason>"}],
+                           "could_not_restate": [{"line": 18, "why": "<what stopped you>",
+                                                  "restatement": "<what you could make of it>"}],
                            "would_i_act": "yes|no", "why": "<reason>", "objections": ["<item>"]}
     return json.dumps(base, indent=2, ensure_ascii=False)
 
@@ -4304,8 +4429,9 @@ def artifact_rules(inst, ctx):
     else:
         r.append("Finding `code` is one of %s." % ", ".join("`%s`" % c for c in READER_CODES[inst]))
     r += ["Finding `id` is `%s` followed by digits (`%s001`, `%s002` and on), unique in the artifact." % (p, p, p),
-          "Finding `severity` is %s." % ("`warn`, except `COLD-NOACT`, which is `block`" if inst == "coldread"
-                                          else "`block` or `warn`"),
+          "Finding `severity` is %s." % ("`block` for `COLD-NOACT` and the follow tests (%s), `warn` for the "
+                                          "rest" % ", ".join("`%s`" % c for c in FOLLOW_CODES)
+                                          if inst == "coldread" else "`block` or `warn`"),
           "Finding `line` is the line of the draft where the `excerpt` starts, between 1 and %d. The excerpt is "
           "copied character for character and starts on that line." % d.n_lines,
           "Finding `status` is `open`. Only the author waives a finding, through pv waive."]
@@ -4397,6 +4523,13 @@ def artifact_rules(inst, ctx):
               "When `would_i_act` is `no`, exactly one `COLD-NOACT` block finding gives the reason on the line where "
               "you gave up. A reader who would not act stops the piece.",
               "Each entry in `objections` has one `COLD-OBJECTION` warn finding.",
+              "A follow finding (%s) quotes the whole sentence it is about as its `excerpt` and carries "
+              "`restatement`, the sentence in your own words in at least %d words. For `COLD-UNPARSEABLE` it may "
+              "say what you could not resolve. No other finding carries `restatement`."
+              % (", ".join("`%s`" % c for c in FOLLOW_CODES), RESTATEMENT_MIN_WORDS),
+              "Every entry in `could_not_restate` has a `COLD-UNPARSEABLE` finding on its line and every "
+              "`COLD-UNPARSEABLE` finding has an entry on its line. The list is empty when you could restate every "
+              "sentence.",
               "Every line in `where_i_stopped_caring` has a `COLD-STOPPED` finding on that line and every line "
               "in `what_i_did_not_believe` has a `COLD-DOUBT` finding on that line.",
               "`would_i_act` is `yes` only if this reader would now do what the call to action asks."]

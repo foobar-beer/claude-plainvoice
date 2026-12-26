@@ -79,6 +79,7 @@ def brief():
         "audience": {
             "who": "Home cooks who own one good knife",
             "knows": "How to chop and that a dull knife slips",
+            "does_not_know": ["What a burr is"],
             "uses_today": "A pull-through sharpener from the supermarket",
             "wants": "A sharp knife without paying a shop",
             "acts_when": "They see it takes ten minutes and one stone",
@@ -450,7 +451,7 @@ class Kit:
         a["answers"] = {"what_is_it_about": "Sharpening a knife on a stone in ten minutes.",
                         "what_i_learned": ["Soak the stone first."], "what_worked": ["The ten minutes."],
                         "where_i_stopped_caring": [],
-                        "what_i_did_not_believe": [], "would_i_act": "yes",
+                        "what_i_did_not_believe": [], "could_not_restate": [], "would_i_act": "yes",
                         "why": "Ten minutes and one stone is cheap enough to try.", "objections": []}
         return a
 

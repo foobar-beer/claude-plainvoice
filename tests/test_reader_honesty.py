@@ -277,7 +277,7 @@ class ColdRead(_Base):
                   str(self.k.draft))
         res = PC.evaluate(self.k.piece)
         c = {x.name: x for x in res.conds}["cold reader would act"]
-        self.assertEqual(c.detail, 'would_i_act is no, "Too fiddly for a weeknight."')
+        self.assertEqual(c.detail, 'no, "Too fiddly for a weeknight."; could not restate 0 sentences')
         self.assertIn("coldread:cr001", {x.name: x for x in res.conds}["zero open block findings across the readers"]
                       .detail)
 
@@ -313,7 +313,8 @@ class Packs(_Base):
         numbered = text[text.index("## The draft with line numbers"):]
         self.assertIn("<!-- A1 -->", numbered, "the numbered copy keeps every line for citing")
         shape = json.loads(text[text.rindex("```json\n") + 8:text.rindex("\n```")])
-        self.assertEqual([f["code"] for f in shape["findings"]], ["COLD-STOPPED", "COLD-NOACT", "COLD-OBJECTION"])
+        self.assertEqual([f["code"] for f in shape["findings"]],
+                         ["COLD-STOPPED", "COLD-NOACT", "COLD-OBJECTION", "COLD-UNPARSEABLE"])
         self.assertEqual(shape["findings"][1]["severity"], "block")
         self.assertIn("what_worked", shape["answers"])
 
