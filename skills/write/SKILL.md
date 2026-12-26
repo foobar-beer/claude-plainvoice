@@ -20,12 +20,13 @@ test -s <draft>
 
 A brief that fails validation stops everything. `pv brief validate` then ends with `invalid` and every other pv command for the piece exits 1 with `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it`, followed by the errors. When you see either, stop. Show the author those lines verbatim in a fenced block and send them to `/plainvoice:brief <slug>` to fix the brief. No instrument, pack or gate runs until it passes.
 
-Show the author the first line of `pv brief validate`, the approval state. Unless it reads `approval: approved`, there are two cases.
+Read the first line of `pv brief validate --piece <slug>`, the approval state. When it reads anything but `approval: approved`, the run is a trial. Never ask about it, whoever started the run and whether or not anyone can answer. Go on with the run. The first line of your report is this line, exactly as written here with the slug filled in, with no bold, no prefix and nothing after it on the line:
 
-- The author is in the conversation. Send them to `/plainvoice:brief <slug>` and stop, except when they ask in their own words for a trial run.
-- The author is not in the conversation, because another agent asked for the run or it runs headless and no one will answer. Never stop on a question nobody can answer. Run it as a trial and make this the first line of your report: `The brief of <slug> is not approved, so this ran as a trial and no gate can pass.`
+```
+The brief of <slug> is not approved, so this ran as a trial and no gate can pass.
+```
 
-In a trial every writer prompt below ends with `Trial run, the brief is not approved.` and the report says so.
+Approval is offered at the end of the report as the next step, never before the run. On a trial every writer prompt below ends with `Trial run, the brief is not approved.`
 
 When `test -s` succeeds, the draft file already holds text and this skill will not write over it. Tell the author so and offer two ways on, `/plainvoice:rewrite <slug>` to repair the text that is there or `/plainvoice:brief <new slug>` to start a new piece. Then stop.
 
@@ -57,7 +58,7 @@ When it reports block findings, spawn a fresh writer in repair mode on them, onc
 Repair mode. Writer pack: WORK/writer-pack.md. Draft: <draft>. Slug: <slug>. Findings: WORK/check-write.json.
 ```
 
-After it returns, run `pv check <draft>` again and carry its result forward whatever it shows.
+Before it starts, take `pv segment --json <draft> > WORK/seg-before-0.json` and `cp <draft> WORK/draft-before-0.md`. After it returns, run the scope check of the rewrite Loop's L1 on `WORK/check-write.json`, with the same restore and single retry when it exits 1. Then run `pv check <draft>` again and carry its result forward whatever it shows.
 
 ## 4. Audit
 
@@ -71,10 +72,10 @@ When `pv findings --draft <draft> --open` lists any finding, read `${CLAUDE_PLUG
 
 Report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which parts are worth checking.
 
-1. When the run was a trial with no author present, the trial line from step 1. Then the full path of the draft and the five corpus sentences with their joiners as the writer returned them.
-2. The fact ids per section and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
+1. On a trial, the trial line from step 1, alone on the first line. Then the full path of the draft and the five corpus sentences with their joiners as the writer returned them.
+2. The fact ids per section, the measurements the writer returned (commas before "and", the five habit rates beside the corpus rates, the reuse shares and the corpus ending it followed) and everything the writer said it could not carry out, with its reasons, such as a `may` fact dropped for the priority or a register the corpus does not cover.
 3. The assets from `pv brief render --piece <slug>` with their status plus the capture instructions for every asset still `planned`, so the author can make them.
 4. When the repair loop ran, its items 3 and 4 as the rewrite report gives them: the questions for the author with the full path of `ASK/questions.md`, the length line, the findings that conflict and the voice reader's overall answer read whole from the stored voice artifact, corpus gap first when the rewrite report says so. When the loop did not run, the voice overall the same way.
-5. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any, with the whole message under every line cut short with ` ...`, as the audit Procedure's P7 says.
+5. Any instrument that failed to run, then the open findings from `pv findings --draft <draft> --open` verbatim when there are any, in one fenced block with nothing else inside it. Below the block, for every line it cut short with ` ...`, the finding's id with its whole message and excerpt, as the audit Procedure's P7 says.
 6. The `pv gate --draft <draft>` output verbatim, in a fenced block, with each FAIL line named as the rewrite Loop's report names it.
-7. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.
+7. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On a trial, offer approval as the next step: `/plainvoice:brief <slug>` shows the brief, takes the answers to the questions and records the approval in the author's words.

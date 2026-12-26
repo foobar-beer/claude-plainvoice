@@ -21,6 +21,10 @@ For every requirement decide met or not, list the draft lines where it is met (o
 
 Raise a finding with code `REQ-UNMET` and severity `block` for every requirement that is not met. When the missing material has no line of its own, put the finding on the heading nearest to where it belongs and quote that heading as the excerpt.
 
+## Stance items
+
+The outline in the pack lists each section's stance items with their claims, as in `stance: O2 The author finds unit, integration and load testing SO much easier to run on every build`. A stance item is the author's own material. Its concrete items are what the author would definitely say: each member of a list, each example, each number its claim names. Check every one of them against the draft. A concrete item that no line of the draft names gets a finding with code `REQ-UNMET`, severity `warn` and the stance id as its evidence. Its message names the missing item, as in `O2 names load testing and the draft never does`. The excerpt is the line that carries the rest of the stance item. Wording and tone are the voice reader's, so only the items count here.
+
 ## Assets
 
 For every asset in the pack, find the line that references it. The writer places a reference as an HTML comment holding the asset id (`<!-- A1 -->`) on the line above a markdown image, table, list or code block. Record that line in `referenced_at`, or `null` when the asset is missing. Set `file_exists` from `test -e <path>` for an image or chart with a path. For a table, list or code block that lives in the draft itself it is `true`. `pv audit ingest` recomputes both `referenced_at` and `file_exists` by the convention in the pack and stores its own values, so give your best reading and spend your attention on the requirements.
@@ -38,7 +42,7 @@ Check every entry of `avoid` and every entry of `insulted_by` against the draft.
 Each finding follows these field rules.
 
 - `id` starts with `q` and is unique in the artifact.
-- `evidence` holds the requirement or asset id the finding is about. An avoid or insulted_by entry has no id of its own, so for those hits cite the `ban` or `tone` requirement that covers the same ground when there is one and leave the list empty when there is none.
+- `evidence` holds the requirement, stance or asset id the finding is about. An avoid or insulted_by entry has no id of its own, so for those hits cite the `ban` or `tone` requirement that covers the same ground when there is one and leave the list empty when there is none.
 - `excerpt` is copied character for character from the draft and sits on the line you give, so for a sentence that wraps over several lines you quote the part on its first line.
 - `fix` is `null` unless the repair is a direct replacement of the excerpt.
 - `status` is always `open`.

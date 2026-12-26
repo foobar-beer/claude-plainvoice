@@ -19,7 +19,13 @@ If the argument is a slug, `pv piece list` gives its draft path. If it is a path
 pv piece find <path>
 ```
 
-When a piece owns the file, use its slug and draft path. Show the author the first line of `pv brief validate --piece <slug>`, the approval state, before any instrument runs. The audit runs on a valid brief whether or not it is approved, then go to the Procedure section.
+When a piece owns the file, use its slug and draft path. The audit runs on a valid brief whether or not it is approved. Read the first line of `pv brief validate --piece <slug>`, the approval state. When it reads anything but `approval: approved`, the run is a trial. Never ask about it, whoever started the run and whether or not anyone can answer. Go on with the run. The first line of your report is this line, exactly as written here with the slug filled in, with no bold, no prefix and nothing after it on the line:
+
+```
+The brief of <slug> is not approved, so this ran as a trial and no gate can pass.
+```
+
+Approval is offered at the end of the report as the next step, never before the run. Then go to the Procedure section.
 
 A brief that fails validation stops everything. `pv brief validate` then ends with `invalid` and every other pv command for the piece exits 1 with `pv: the brief of piece <slug> does not pass validation, so pv reads nothing from it`, followed by the errors. When you see either, stop. Show the author those lines verbatim in a fenced block and send them to `/plainvoice:brief <slug>` to fix the brief. No instrument, pack or gate runs until it passes.
 
@@ -30,7 +36,7 @@ When no piece owns it, the fact and requirements readers have no brief to read a
 3. Ask the author to correct the whole proposal in one reply, saying what is wrong or missing, which facts they lived (in their own words, which become the quote) and where the others come from.
 4. Open each source the author names and record the quoted line. A claim nobody can source goes in with `"verified": false` and you tell the author which claims those are.
 5. Write the brief to the path `pv brief path --piece <slug>` prints, in the format given in `${CLAUDE_PLUGIN_ROOT}/skills/brief/brief-format.md`, listing each asset the draft already holds as an asset entry. Run `pv brief validate --piece <slug>` until it passes.
-6. Run `pv brief show --piece <slug>` and show the output. When the author approves in words, run `pv brief approve --piece <slug> --quote "<their words>"`. The audit runs without the approval, which only the gate requires, so the gate shows that condition as FAIL until they give it.
+6. Run `pv brief show --piece <slug>` and show the output. Ask nothing about approval here. The new brief is unapproved, so the rule above for an unapproved brief holds and the report offers approval at its end. When the author approves in words of their own accord, run `pv brief approve --piece <slug> --quote "<their words>"`.
 
 When the author is not in the conversation (another agent asked for the audit, or the run is headless), follow the brief skill's rule for a brief prepared without the author. Every item you write from the draft is `derived` only when its `from` quotes words the author wrote, the draft's claims go in as facts with `"verified": false` unless you open their source, nothing becomes an author fact or a stance item. No approval is asked for. Run the Procedure on that brief and say in the report that the brief is unapproved and derived from the draft.
 
@@ -114,7 +120,7 @@ pv findings --draft <draft> --open --json > WORK/findings.json
 pv gate --draft <draft>
 ```
 
-Show the first and the last output to the author verbatim, each in its own fenced block, with nothing trimmed. The plain `pv findings` output cuts a long message or excerpt short with ` ...`. Wherever it does, give the whole `message` and `excerpt` of that finding from `WORK/findings.json` on the lines below it, matched by `id`, so the author reads what the reader actually wrote.
+Show the first and the last output to the author verbatim, each in its own fenced block with nothing else inside it and nothing trimmed. The plain `pv findings` output cuts a long message or excerpt short with ` ...`. Below its fenced block, for every line it cut short, give the finding's id with its whole `message` and `excerpt` from `WORK/findings.json`, matched by `id`, so the author reads what the reader actually wrote.
 
 `pv findings` names every finding by its instrument and its id in the artifact, such as `check:c003` for a finding of the deterministic check, `voice:v002` or `coldread:cr001`. It prints a voice register finding first. For the requirements reader's assets, pv recomputes `referenced_at` and `file_exists` itself on ingest, so the asset lines of the gate come from pv itself.
 
@@ -140,8 +146,8 @@ What the author may waive and what only a rewrite answers:
 
 When you are running this skill directly, report in this order. Add nothing else: no summary paragraph, no verdict of your own and no remark on which lines are worth checking. Every file you point the author to is named with its full path.
 
-1. The draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
+1. On an unapproved brief, the trial line from step 1, alone on the first line. Then the draft path and the ingest line pv printed for each instrument (`stored <instrument> artifact for draft <sha> with <n> findings`, or the rejection). The readers' own count lines are their claims, so they stay out of the report.
 2. Any instrument that failed to run with its rejection text, then the external status word when the external reader ran. A status other than `ok` holds the gate until it passes on a later run or the author waives it.
 3. The voice reader's overall answer, whole, read with the Read tool from the stored voice artifact at the path `pv audit ingest voice` printed under its `stored` line (`<project root>/.plainvoice/pieces/<slug>/audits/<sha12>/voice.json`). Give `answer`, `confidence`, every reason and `corpus_gap` as written, since `pv findings` and `pv gate` cut them short and `pv findings --json` does not carry them. When more than a third of its paragraphs are `cannot tell` because the corpus holds nothing in that register, the first line about voice is the corpus gap, ahead of any finding. Say what to add in the author's terms, such as "a passage of your own that explains a configuration or walks a reader through steps". Point to `/plainvoice:calibrate`. Then the `pv findings --draft <draft> --open` output verbatim, with the whole message under every line it cut short, as P7 says. When it lists open findings, mention that `/plainvoice:rewrite <slug>` works through them and what the author may waive, as P7 lists it.
 4. The `pv gate --draft <draft>` output verbatim, in a fenced block.
-5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill.
+5. Ask the author to read the piece as their reader would and name any line that reads wrong, each of which goes to the teach skill. On an unapproved brief, offer approval as the next step through `/plainvoice:brief <slug>`.

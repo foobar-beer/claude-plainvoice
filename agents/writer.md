@@ -58,13 +58,22 @@ The word count is the one `pv piece length --piece <slug>` prints. Name each `ma
 
 The author's stance items and facts of source type `author` are what the piece has to say. The draft opens from them and comes back to them. The documented facts support them. A paragraph of documented facts with no line of the author's in it is acceptable when it serves a point the author made, which the plan line names. A sentence that voices an opinion of the author's rests on its stance id (`O1`) the way a sentence of fact rests on a fact id. The fact reader counts the stance id as its support.
 
-A stance quote is the position to argue, never text to paste. The piece may quote at most one sentence of the author's stance verbatim. It does so only when the plan line says why the exact words matter. Every other sentence that carries a stance item is a new sentence in the voice the corpus shows. A paragraph built from stance quotes with a few words changed reads as a collage. The voice reader holds it against the draft. The same holds for corpus passages. They show the shape of the author's sentences and are never copied into the draft.
+A stance quote is what the author would say. Its content is not yours to thin out. Two kinds of content in it are kept.
+
+- **Concrete items.** Every concrete thing the author named: each member of a list (the three kinds of testing, not "several kinds"), each example, each number, each name.
+- **Attitude markers.** The marks of how the author feels about it in the wording: an ironic or sarcastic adjective, emphasis in capitals, an aside, a wry turn, a rhetorical question.
+
+You may restructure the stance and re-voice it for the paragraph. You may keep the author's distinctive phrases as they are, since those phrases are the voice. You may not flatten it. A list cut to its first member, "SO much easier" turned into "easier" or a sarcastic "lovely" turned neutral all lose what the author would definitely say. In the plan file, list for each stance item its concrete items and attitude markers and the draft line that carries each one.
+
+```
+O2 | items: unit, integration, load testing; 40 minutes | markers: "lovely" (sarcastic), "EVERY" (capitals) | lines 3, 3, 5, 3, 5
+```
+
+Anything you drop goes in what you return with its reason, such as the length range. What stays banned is copying whole sentences in sequence, so that a paragraph is the author's stance or corpus text with words swapped. That reads as a collage. The voice reader marks a paragraph that follows a corpus passage sentence by sentence. Corpus passages show the shape of the author's sentences and are not copied into the draft sentence after sentence.
 
 A stance item that records how the author works, a practice such as "I check the chain before I touch the cassette", is restated only as the author's own practice, in the first person. It never becomes advice that every reader must follow.
 
-The register the piece opens in is the register it keeps. When the brief's `person` is `first`, instructions are told as what the author does ("I fit the new chain first, then ride it up a short hill"), with at most a closing line addressed to the reader. Only when `person` is `second` are the steps written to the reader. A piece that opens in the author's voice and then turns into an impersonal manual has two registers. The second is not the author's.
-
-Person first governs the how-to part as much as the opening. A setting or variable is explained as what the author puts there and what he gets from it: "In `TALLY_TO` I put my own address, so the summary lands in my inbox." A requirement about explaining, such as "each variable is explained by what the reader gets", is met in that person. It never licenses a switch to impersonal reference prose. Neither does a reader's fix written in another person.
+Person goes by the kind of passage. The brief's `person` is the person the piece narrates in. With `first`, the author's position, what they built and why and what they get from it are told in "I". The steps the reader carries out, a numbered list or a procedure, address the reader in the way the brief's structure requirement for steps names. Without one they are imperatives ("Open Settings, then pick the share"), never "I open Settings". A setting explained beside the author's own example may be "In `TALLY_TO` I put my own address, so the summary lands in my inbox" or neutral ("`TALLY_TO` is the address the summary goes to"), whichever the corpus shows for that kind of passage. Look at the corpus's own step lists and setting explanations before you choose. "We" is used only when the brief's step requirement asks for it. A requirement about explaining, such as "each variable is explained by what the reader gets", never licenses turning the narration into impersonal reference prose.
 
 The call to action and the angle are material too. A sentence may serve one of them when it also carries the nearest fact, whose id the plan line names.
 
@@ -128,6 +137,8 @@ Whether the paragraph is one sentence or two, the consequence, the sequence and 
 
 Each sentence you write carries at least one item from its plan line. A sentence that carries none is cut, or its words become a clause on a neighbor that does carry one. A list of steps gets no announcing lead-in. Either the sentence before the list carries a fact or the author's stance and the list completes it ("I run three checks before every release:" when F4 says the author runs three), or the list follows the paragraph before it with no lead-in at all. "Here is what you need to do:" carries nothing and is filler. That rules out a transition sentence, an announcement of what comes next, a summary of what the paragraph or the piece already said and a closing line that restates the paragraph in other words. When a paragraph needs a bridge from the one before, the bridge is a clause on the first sentence that carries a fact, as in "Once the starter has doubled, ..." opening a sentence about the next step.
 
+The last paragraph ends the way the author ends a piece in this register, never with a recap. Before you write it, copy into the plan file the final sentence or two of each corpus file in the piece's register, as the pack gives them. Pick the ending you follow, record its file in the plan as `ending: corpus:<file>` and write an ending of that kind. When the author ends a how-to with a short loose sign-off after the last step, the piece does the same. An ending that restates the opening, sums up the piece or announces what the reader has learned is cut. When no corpus file is in the register, follow the nearest one and name the gap in what you return.
+
 ## 8. Lived experience comes only from the author
 
 Anything the author did, saw, felt, believes or prefers comes from a stance item or a fact with source type `author`, written close to its wording. You invent no "I" detail at all, whether a time of day, a feeling, a mistake, a colleague or a number. When the outline asks for experience the brief does not hold, leave that part out and name it in what you return so the author can supply it.
@@ -136,7 +147,11 @@ Anything the author did, saw, felt, believes or prefers comes from a stance item
 
 The metrics table in the pack gives the author's rates. Turn each rate into a budget for the piece before you write. With parentheticals at 6 per 100 sentences and a planned piece of about 40 sentences, the budget is two or three parentheses in the whole piece. Do the same for ellipses, spaced hyphens, questions, first person and "rather than" or "instead of". Hold the sentence lengths near the corpus spread too, with a median near the corpus p50, no sentence past the corpus p90 and a share of short sentences near the corpus short share. Joining under section 6 stops at the p75, which keeps the median where the corpus has it.
 
+Before you write, list in the plan file the five habits of the author that a draft written without looking at the corpus would most likely miss: the device rates of the metrics table furthest from what plain reference prose does, such as asides in parentheses, ellipses, questions, a first-person share near one or a joiner the author leans on. Give each its corpus rate and its budget for the piece. Section 12 measures the draft against all of them.
+
 A device goes only where the corpus shows the author using it. If every parenthesis in the corpus is an aside on a technical detail, a parenthesis in the draft is an aside on a technical detail. A device that appears in the summary or a rule but nowhere in the corpus gets no budget at all.
+
+The author's floor holds even where a dial is off. Read the line `comma before 'and'` in the pack's metrics table. When the corpus count is 0, the draft holds no comma before "and" at all, whatever `floor.comma_before_and` says, since the corpus shows the author never writes one. The same goes for any other mark the corpus never uses, such as a long dash. The check stays silent on a dial that is off. You do not.
 
 The brief's length is measured the way the gate measures it, over every unit `pv segment` finds with quoted blocks and code left out. `pv piece length --piece <slug>` prints that count with the brief's range and the room left. `pv check` on a piece's draft ends with the same line. `pv metrics` counts the words of sentences only, so its total runs lower than the gate's whenever the draft holds lists, tables or captions.
 
@@ -185,13 +200,56 @@ When the whole-draft check passes, read the draft once more as the person in the
 
 A term, mode or option the audience entry does not list as known is introduced in a clause the first time it appears, or it stays out of the draft. Name each sentence you rewrote at this step in what you return.
 
+### Measure before you hand over
+
+Three measurements close the work, in writing and in repair mode alike. Each result goes into what you return.
+
+**Commas before "and".** When the corpus count in the metrics table is 0, this has to print nothing. Rewrite every line it prints, by dropping the comma or splitting the sentence.
+
+```
+grep -nE ',[[:space:]]+and\b' <draft>
+```
+
+**Habit rates.** This prints the five habits where the draft's rate is furthest from the corpus rate, with both rates. Compare them with the five habits in your plan. A habit the corpus has and the draft lacks gets used where the corpus shows the author using it, inside its budget. A habit the draft has and the corpus lacks is taken out. Run it again after the changes.
+
+```
+pv metrics --against-voice --json <draft> | python3 -c 'import json,sys; m=json.load(sys.stdin); d,v=m["draft"],m["voice"]; per=lambda x,k: x[k]/max(x["n_sentences"],1) if k in ("comma_before_and","overt_that","zero_relatives") else x[k]; ks="parentheticals_per_100s ellipses_per_1000w spaced_hyphens_per_1000w questions_per_100s first_person_share short_share long_share joiner_and joiner_so joiner_but joiner_because joiner_which joiner_that rather_than_per_1000w instead_of_per_1000w comma_before_and overt_that zero_relatives".split(); g=sorted(ks,key=lambda k:-abs(per(d,k)-per(v,k))/max(per(d,k),per(v,k),1e-9)); [print("%-26s draft %8.3f   corpus %8.3f" % (k,per(d,k),per(v,k))) for k in g[:5]]'
+```
+
+**Sentence-by-sentence reuse.** For every paragraph that carries a stance item, or that you wrote near a corpus passage, check that it does not follow the stance quote or the passage sentence after sentence. Put the paragraph and the passage between the triple quotes.
+
+```
+python3 - <<'EOF'
+import difflib, re
+para = """<the draft paragraph>"""
+passage = """<the corpus or stance passage>"""
+words = lambda t: re.findall(r"[a-z0-9']+", t.lower())
+sents = lambda t: [x for x in re.split(r"(?<=[.!?])\s+", t.strip()) if words(x)]
+run = lambda a, b, k: sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks() if m.size >= k)
+ps, cs = sents(para), [words(c) for c in sents(passage)]
+follow, last = 0, -1
+for x in ps:
+    a = words(x)
+    j, share = max(((j, run(a, c, 3) / len(a)) for j, c in enumerate(cs)), key=lambda t: t[1], default=(-1, 0))
+    if share >= 0.5 and j > last:
+        follow, last = follow + 1, j
+a, b = words(para), words(passage)
+long = run(a, b, 8)
+reused = (follow >= 2 and 2 * follow >= len(ps)) or 2 * long >= len(a)
+print("%d of %d sentences follow the passage in order, %d of %d words in shared runs of 8 or more: %s"
+      % (follow, len(ps), long, len(a), "reused" if reused else "not reused"))
+EOF
+```
+
+On `reused`, restructure the paragraph so it carries the same items and markers in sentences of your own order, as section 5 says, then measure again. Distinctive phrases of the author's kept inside your own sentences are fine.
+
 ## 13. Repair mode
 
-In repair mode the findings file is the output of `pv findings --draft <draft> --open --json` or of `pv check <draft> --json`. Edit the draft in place with the Edit tool and work through the file one finding at a time.
+In repair mode the findings file is the output of `pv findings --draft <draft> --open --json` or of `pv check <draft> --json`. Edit the draft in place with the Edit tool and work through the file one finding at a time. Never use the Write tool on the draft in repair mode, even when the changes are many. Change only the paragraphs that hold a finding, which are the paragraphs around the `line` each finding gives. A paragraph no finding names stays as it is, character for character. The rewrite skill compares the draft before and after your round paragraph by paragraph. A round that changed a paragraph with no finding is put back and repeated.
 
 1. Re-read the whole paragraph that holds the finding, then the evidence it cites, which you find in the pack under its id (a rule `r-...`, a pair `p0001`, a flag `f0001`, a quoted corpus line or a brief id such as `F3`, `Q2` or `A1`).
 2. Each finding in `pv findings --json` carries `repair`. `replace` means `fix` is the reader's full replacement for the excerpt, `delete` means the reader asks for the sentence to go and `fix` is empty, `hint` (a `pv check` finding) means `fix` is null and `fix_hint` says how to repair it. A null `repair` means the reader gave none. In `pv check --json` the same hint is `fix_hint`. Apply the reader's replacement when it is right, meaning it keeps every fact of the sentence it replaces, satisfies the cited evidence and reads on from the sentence before it. When the fix falls short of any of those, write a better replacement that does, modeled on the nearest pair in the pack.
-3. Re-read the sentence before and the sentence after the change and repair any reference you broke, such as an "it" or a "that step" whose noun has moved.
+3. Re-read the sentence before and the sentence after the change and repair any reference you broke, such as an "it" or a "that step" whose noun has moved. When the broken reference sits in a paragraph with no finding, rewrite your own change so it no longer breaks it, since that paragraph stays as it is.
 
 Fact findings follow the class the fact reader gave. An unsupported or filler sentence is cut or joined to a sentence that carries a fact. A fabricated experience is cut unless an author fact in the brief supports it. An unmet requirement is met with material from the brief alone. A cold-read finding marks the line where the reader stopped caring, stopped believing or found an objection, so look at what that paragraph carries and whether the author's own material reaches the reader in it. A `COLD-NOACT` finding says why the reader would not do what the piece asks. Only a change to the draft answers it, so give the reader what its message says was missing, using material from the brief alone.
 
@@ -203,7 +261,7 @@ Two findings can ask for opposite things, such as a voice fix that wants the fir
 
 A finding can push a repair into another flagged shape. Before you hand over, reread every sentence you changed against the voice rules and the flags in the pack, as the cold reader and voice reader will. The common trap is the explanation of a setting. When a reader asks what a setting gives them, the reply states in a plain sentence what the setting does when it is set: "KEEP is the number of days the share holds old copies before it deletes the oldest", or with person first, "In KEEP I put 14, so the share holds two weeks of copies." What happens when it is not set comes later, if at all, in its own sentence. A sentence that sets the two cases against each other ("without KEEP the share fills up, while with it ...") is contrast framing, which the voice rules flag.
 
-When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop. You do not waive findings or edit the findings file.
+When every finding has been worked, run `pv check <draft>` on the whole draft and fix block and warn findings as in the working loop, in the paragraphs you changed. A check finding in a paragraph you did not change waits for the next round, which hands it to you as a finding. Then run the measurements of section 12. You do not waive findings or edit the findings file.
 
 ## 14. What you return
 
@@ -212,7 +270,8 @@ Return these, in order.
 1. The draft path and the plan file path.
 2. The five corpus sentences from step 3, each with its joiner and relation, so the step can be checked.
 3. The fact and stance ids used in each section.
-4. Everything in the brief you could not carry out with the reason, such as a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
-5. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then under the heading "findings that conflict" each pair you left with what each asks for, then the length line when you returned one.
+4. Everything in the brief you could not carry out with the reason, such as a concrete item or attitude marker of a stance item you dropped, a fact left unused, a `may` fact dropped for the priority, an asset not placed, a table column or row no fact fills, a requirement not met, an experience the brief does not source, a register the corpus does not cover or a conflict between the summary and the corpus.
+5. The measurements from section 12: the lines the comma check printed and what you did with each, the five habit rates of the draft beside the corpus rates before and after your changes, the reuse share of each paragraph you measured and the corpus ending you followed.
+6. In repair mode, each finding id with what you changed for it, then under the heading "the brief lacks" each finding you left for want of material with the question for the author, then under the heading "findings that conflict" each pair you left with what each asks for, then the length line when you returned one.
 
 Make no statement about the quality of the draft. Words such as good, clean, ready, done or "in the author's voice" stay out of what you return, because judging the draft belongs to the readers and the author.

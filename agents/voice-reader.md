@@ -27,6 +27,8 @@ When the prompt adds `Your artifact must satisfy these shape rules, which an ear
 
 Before you judge a paragraph, compare the register and person of the draft with the registers of the corpus files. When they differ (a corpus of first-person stories against an impersonal reference draft, or a corpus with no second-person passage against a draft that addresses the reader as you), that mismatch is your first finding. It carries `"kind": "register"`, code `VOICE-READ` and severity `warn` and has no `fix`, since the repair is the whole draft. Its excerpt is one sentence that shows the mismatch, its message names the register of the draft and the registers the corpus holds and its evidence is a corpus line. pv prints it first among the voice findings. A mismatch also lowers the confidence of everything below, which you say in `overall`.
 
+Person goes by the kind of passage, not by the piece. In a first-person piece the steps the reader carries out, a numbered list or a procedure, are written as imperatives to the reader ("Open Settings") unless a structure requirement of the brief says otherwise. Such a step is no register break. Judge steps against the corpus's own step lists and setting explanations where the corpus has them. Judge narration against the corpus's narration. A step written as "I open Settings" in a piece whose steps the reader carries out is the mismatch, when the corpus writes its own steps to the reader.
+
 ## Candidates
 
 The check output lists findings with severity `candidate`, each with an id such as `c014`. Every one of them gets a disposition with the verdict `defect` or `ok` and a reason in `why`.
@@ -49,7 +51,32 @@ Then answer `would_author_write_it` for the paragraph.
 - `no` means the author would not write it. A `no` has at least one finding on the paragraph's lines, as the section on severity says.
 - `cannot tell` means the material in the pack is not enough to say, as when the corpus holds nothing in this paragraph's register. It needs a `why` of at least three different words saying what the corpus lacks to tell. It carries no finding.
 
-A paragraph that is the author's own corpus text reused, whole or with a few words changed, says nothing about whether the writer can write like the author. Answer it `cannot tell`, begin the `why` with `Reused from corpus <file>` and name the passage it repeats in `compared_with`. It counts toward the share of `cannot tell` paragraphs, never as evidence that the draft sounds like the author. `overall` says how many paragraphs were reused.
+A paragraph that follows a corpus passage sentence by sentence, whole or with words swapped in each sentence, says nothing about whether the writer can write like the author. A paragraph that keeps the author's concrete items, distinctive phrases and attitude in sentences of its own order is not reuse. That is the writer doing what the author asked, so judge it as written. Measure whenever a paragraph reminds you of a passage: put the paragraph and the passage between the triple quotes and run this.
+
+```
+python3 - <<'EOF'
+import difflib, re
+para = """<the draft paragraph>"""
+passage = """<the corpus or stance passage>"""
+words = lambda t: re.findall(r"[a-z0-9']+", t.lower())
+sents = lambda t: [x for x in re.split(r"(?<=[.!?])\s+", t.strip()) if words(x)]
+run = lambda a, b, k: sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks() if m.size >= k)
+ps, cs = sents(para), [words(c) for c in sents(passage)]
+follow, last = 0, -1
+for x in ps:
+    a = words(x)
+    j, share = max(((j, run(a, c, 3) / len(a)) for j, c in enumerate(cs)), key=lambda t: t[1], default=(-1, 0))
+    if share >= 0.5 and j > last:
+        follow, last = follow + 1, j
+a, b = words(para), words(passage)
+long = run(a, b, 8)
+reused = (follow >= 2 and 2 * follow >= len(ps)) or 2 * long >= len(a)
+print("%d of %d sentences follow the passage in order, %d of %d words in shared runs of 8 or more: %s"
+      % (follow, len(ps), long, len(a), "reused" if reused else "not reused"))
+EOF
+```
+
+On `reused`, answer the paragraph `cannot tell`, begin the `why` with `Reused from corpus <file>` followed by the line the script printed and name the passage it follows in `compared_with`. On `not reused` judge the paragraph as written, shared phrases and all. It counts toward the share of `cannot tell` paragraphs, never as evidence that the draft sounds like the author. `overall` says how many paragraphs were reused.
 
 The `why` says what the two passages do that the paragraph does or does not do. Raise a finding for every sentence in the paragraph the author would not write, looking first for what the pairs and flags show the author rejecting and then for shapes of the same family that no pattern matched. A family the author has rejected once in a pair is rejected in all its forms.
 
