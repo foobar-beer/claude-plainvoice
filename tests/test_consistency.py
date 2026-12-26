@@ -320,10 +320,13 @@ class BriefValidation(_Base):
         errs, _ = self.validate(lambda b: b["facts"][0].update(origin="author"))
         self.assertIn("fact F1 carries origin, but a fact says where it comes from in source; remove origin", errs)
 
-    def test_may_fact_in_an_outline_section_warns(self):
+    def test_may_fact_in_or_out_of_the_outline_is_silent(self):
         _, warns = self.validate(lambda b: b["facts"][3].update(weight="may"))
-        self.assertIn("outline S1 lists F4, a may fact the writer can leave out, so the section may lose it; keep "
-                      "it out of the outline or make it must", warns)
+        self.assertEqual(warns, [])
+        _, warns = self.validate(lambda b: (b["facts"][3].update(weight="may"), b["outline"][0]["facts"].remove("F4")))
+        self.assertEqual(warns, [])
+        _, warns = self.validate(lambda b: b["outline"][0]["facts"].remove("F4"))
+        self.assertEqual(warns, ["fact F4 is in no outline section"])
 
     def test_priority_is_exactly_three_strings(self):
         for bad in (["voice", "facts", "voice", "length"], ["voice", "facts"], ["voice", "facts", 3],

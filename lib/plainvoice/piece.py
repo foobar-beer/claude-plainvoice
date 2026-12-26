@@ -809,7 +809,6 @@ def validate_brief(brief, root, store=None):
                 W("%s is marked ready but %s %s" % (w, shown_path(a["path"]), why))
 
     fact_ids = {f["id"] for f in facts}
-    may_ids = {f["id"] for f in facts if f.get("weight") == "may"}
     stance_ids = {o["id"] for o in stance}
     asset_ids = {a["id"] for a in assets}
     outline = id_list("outline", "S")
@@ -829,15 +828,15 @@ def validate_brief(brief, root, store=None):
                 if x not in known:
                     E("%s names %s %s, which the brief does not define" % (
                         w, "stance item" if key == "facts" and x.startswith("O") else key[:-1], x))
-                elif key == "facts" and x in may_ids:
-                    W("%s lists %s, a may fact the writer can leave out, so the section may lose it; keep it out "
-                      "of the outline or make it must" % (w, x))
                 used.add(x)
     near = {s["id"] for s in outline} | {s.get("heading") for s in outline if isinstance(s.get("heading"), str)}
     for a in assets:
         if _nonempty(a.get("near")) and a["near"] not in near:
             W("asset %s near %s is not an outline id or heading" % (a["id"], _shown(a["near"])))
-    for f in sorted(fact_ids - used_f):
+    # A may fact belongs in a section when the writer has room for it, and in none when the brief leaves its
+    # place open, so only a must fact that no section routes is worth a warning.
+    must_ids = {f["id"] for f in facts if f.get("weight", "must") == "must"}
+    for f in sorted(must_ids - used_f):
         W("fact %s is in no outline section" % f)
     for o in sorted(stance_ids - used_f):
         W("stance %s is in no outline section" % o)
