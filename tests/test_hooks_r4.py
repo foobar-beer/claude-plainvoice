@@ -421,9 +421,10 @@ class TestDraftCheckIsBounded(unittest.TestCase):
         import test_hooks
         tmp = Path(tempfile.mkdtemp(prefix="r4b-", dir=str(helpers.SANDBOX)))
         try:
-            planted = plant(HOOKS, tmp / "plugin", "../lib/plainvoice/check.py",
-                            '    """The read in the child process. Never returns."""\n',
-                            '    """The read in the child process. Never returns."""\n    time.sleep(60)\n')
+            # The core reads in a worker through check_text, so a check_text that sleeps is a read that never ends.
+            head = '    """Check text and return a CheckResult. This read has no time bound of its own (see check_text_bounded).'
+            planted = plant(HOOKS, tmp / "plugin", "../lib/plainvoice/check.py", head,
+                            "    __import__('time').sleep(60)\n" + head)
             case = test_hooks.TestDraftCheck("test_managed_draft_reports_run3")
             case.setUp()
             old = test_hooks.HOOKS
