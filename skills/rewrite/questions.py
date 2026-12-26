@@ -12,12 +12,25 @@ the same finding and dropped only once that finding is closed.
       left as it is.
 
   questions.py update LEDGER FINDINGS.json SEGMENT.json ROUND
-      FINDINGS and SEGMENT belong to the draft after ROUND. An entry stays
-      when an open finding of the same instrument sits on the same unit
-      text or quotes an overlapping excerpt. It then takes that finding's
-      id and keeps the round it first came from. Every other entry is
-      closed and moves to the ledger's "closed" list with the round.
-      Prints one line per carried and per closed entry.
+      FINDINGS and SEGMENT belong to the draft after ROUND. An entry
+      follows an open finding of the same instrument and code that sits on
+      the same unit text or quotes an overlapping excerpt, takes its id and
+      keeps the round it first came from. Sharing a sentence does not make
+      two findings ask the same thing, so every carried line is a proposal
+      to check. An entry no finding follows that way is marked unmatched,
+      since a fresh reader may raise the same thing on another sentence.
+      Prints one line per carried and per unmatched entry.
+
+  questions.py unlink LEDGER ID
+      Undoes a carry whose new finding asks something else. The entry is
+      marked unmatched again.
+
+  questions.py same LEDGER OLD_ID NEW_ID FINDINGS.json SEGMENT.json
+      Links an unmatched entry to the new finding that asks the same thing.
+
+  questions.py prune LEDGER ROUND
+      Closes every entry still unmatched, moving it to the "closed" list
+      with ROUND. Prints one line per closed entry.
 
   questions.py render LEDGER SLUG
       Prints questions.md, grouped and numbered straight through.
@@ -62,7 +75,7 @@ def rows(findings_path):
 
 
 def same(entry, row, segment):
-    if row.get("instrument") != entry["instrument"]:
+    if row.get("instrument") != entry["instrument"] or row.get("code") != entry.get("code"):
         return False
     if entry.get("unit") and unit_at(segment, row.get("line")) == entry["unit"]:
         return True
@@ -94,20 +107,68 @@ def cmd_update(a):
     ledger_path, findings, segment, rnd = a
     led = load(ledger_path, {"open": [], "closed": []})
     seg, open_rows = load(segment), [r for r in rows(findings) if r.get("status", "open") == "open"]
-    taken, kept = set(), []
+    taken = set()
     for e in led["open"]:
         row = next((r for r in open_rows if r["id"] not in taken and same(e, r, seg)), None)
         if row is None:
+            e["unmatched"] = int(rnd)
+            print("unmatched: %s (asked in round %d)" % (e["id"], e["round"]))
+            continue
+        taken.add(row["id"])
+        print("carried: %s is now %s, check that it asks the same thing" % (e["id"], row["id"]))
+        e.setdefault("before", []).append(e["id"])
+        relink(e, row, seg)
+    save(ledger_path, led)
+    return 0
+
+
+def relink(e, row, seg):
+    e["id"], e["excerpt"], e["code"] = row["id"], row.get("excerpt"), row.get("code")
+    e["unit"] = unit_at(seg, row.get("line")) or e.get("unit")
+    e.pop("unmatched", None)
+
+
+def cmd_same(a):
+    ledger_path, old, new, findings, segment = a
+    led = load(ledger_path, {"open": [], "closed": []})
+    e = next((x for x in led["open"] if x["id"] == old), None)
+    row = next((r for r in rows(findings) if r.get("id") == new), None)
+    if e is None or row is None:
+        sys.exit("questions.py: no open entry %s or no finding %s" % (old, new))
+    if any(x["id"] == new and x is not e for x in led["open"]):
+        sys.exit("questions.py: %s already has an entry" % new)
+    relink(e, row, load(segment))
+    save(ledger_path, led)
+    print("carried: %s is now %s" % (old, new))
+    return 0
+
+
+def cmd_unlink(a):
+    ledger_path, fid = a
+    led = load(ledger_path, {"open": [], "closed": []})
+    e = next((x for x in led["open"] if x["id"] == fid), None)
+    if e is None:
+        sys.exit("questions.py: no open entry %s" % fid)
+    prev = e.get("before") or []
+    if prev:
+        e["id"] = prev.pop()
+    e["unmatched"] = -1
+    save(ledger_path, led)
+    print("unmatched: %s (asked in round %d)" % (e["id"], e["round"]))
+    return 0
+
+
+def cmd_prune(a):
+    ledger_path, rnd = a
+    led = load(ledger_path, {"open": [], "closed": []})
+    kept = []
+    for e in led["open"]:
+        if "unmatched" in e:
             e["closed_in_round"] = int(rnd)
             led["closed"].append(e)
             print("closed: %s (asked in round %d)" % (e["id"], e["round"]))
-            continue
-        taken.add(row["id"])
-        if row["id"] != e["id"]:
-            print("carried: %s is now %s" % (e["id"], row["id"]))
-        e["id"], e["excerpt"] = row["id"], row.get("excerpt")
-        e["unit"] = unit_at(seg, row.get("line")) or e.get("unit")
-        kept.append(e)
+        else:
+            kept.append(e)
     led["open"] = kept
     save(ledger_path, led)
     return 0
@@ -136,7 +197,9 @@ def cmd_render(a):
 
 
 def main(argv):
-    cmds = {"add": (cmd_add, 8), "update": (cmd_update, 4), "render": (cmd_render, 2)}
+    cmds = {"add": (cmd_add, 8), "update": (cmd_update, 4), "same": (cmd_same, 5), "unlink": (cmd_unlink, 2),
+            "prune": (cmd_prune, 2),
+            "render": (cmd_render, 2)}
     if len(argv) < 2 or argv[1] not in cmds or len(argv) - 2 != cmds[argv[1]][1]:
         sys.stderr.write(__doc__)
         return 2

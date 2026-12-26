@@ -132,11 +132,24 @@ Every repair can break the sentences around it, so all instruments run again. Re
 pv findings --draft <draft> --open --json > WORK/findings-<N+1>.json
 ```
 
-Count the findings and note the number as the count after round N. Carry the questions to the new findings, which drops only the ones whose finding is closed.
+Count the findings and note the number as the count after round N. Carry the questions to the new findings. An entry is dropped only when its finding is closed.
 
 ```
 pv segment --json <draft> > WORK/seg-now.json
 python3 TOOLS/questions.py update WORK/questions.json WORK/findings-<N+1>.json WORK/seg-now.json N
+```
+
+`update` proposes to carry an entry to a new finding of the same code on the same sentence and prints `unmatched` for an entry it found none for. Check every carried line: read the question beside the new finding's message. Two findings on one sentence can ask different things. A carry that does not ask the same thing is undone with `unlink`. A fresh reader also often raises the same concern on another sentence, so read every unmatched question against the new findings of the same instrument. When a new finding asks the same thing, link them with `same`, so the question keeps its wording and the round it came from and is not asked twice.
+
+```
+python3 TOOLS/questions.py unlink WORK/questions.json <new id>
+python3 TOOLS/questions.py same WORK/questions.json <old id> <new id> WORK/findings-<N+1>.json WORK/seg-now.json
+```
+
+Then close the entries no new finding asks for and render the file.
+
+```
+python3 TOOLS/questions.py prune WORK/questions.json N
 python3 TOOLS/questions.py render WORK/questions.json <slug> > WORK/questions.md
 ```
 
