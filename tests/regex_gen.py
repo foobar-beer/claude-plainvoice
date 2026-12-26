@@ -10,6 +10,15 @@ pumped(pattern) turns a few samples into the audit's inputs. Each sample
 and each near miss (cut short, last character changed, first character
 dropped) is repeated to SIZE characters with every one of SEPARATORS
 between the copies, with and without a tail that matches nothing.
+
+bodies(pattern) drives each repeat on its own, wherever it is buried. For
+every repeat it builds the text that reaches it (taking the branches that
+lead there), then the repeat's own body over and over, once for each branch
+of the alternations inside the body and as little and as much of it as the
+body allows, then a tail: nothing, a character no pattern matches, or what
+the pattern wants after the repeat. Alternation in a repeat body is where a
+backtracking engine goes exponential. A random sample of a pattern with
+many branches rarely lands on the one that does.
 """
 
 import random
@@ -81,7 +90,61 @@ def _count(lo, hi, rnd, mode):
     return rnd.choice(sorted({lo, min(lo + 1, hi), min(lo + 2, hi), hi}))
 
 
-def _gen(tree, rnd, groups, depth=0, mode="random", k=0):
+REPEATS = (C.MAX_REPEAT, C.MIN_REPEAT)
+MARK = "\x00"  # stands for the repeat that bodies() pumps
+MAX_BRANCHES = 12
+
+
+def _is_repeat(op):
+    return op in REPEATS or str(op) == "POSSESSIVE_REPEAT"
+
+
+def _children(op, av):
+    """The subtrees under one node."""
+    if _is_repeat(op):
+        return [av[2]]
+    if op is C.BRANCH:
+        return list(av[1])
+    if op is C.SUBPATTERN:
+        return [av[3]]
+    if str(op) == "ATOMIC_GROUP":
+        return [av]
+    if op in (C.ASSERT, C.ASSERT_NOT):
+        return [av[1]]
+    if op is C.GROUPREF_EXISTS:
+        return [t for t in av[1:] if t is not None]
+    return []
+
+
+def _repeats(tree, out):
+    for op, av in tree:
+        if _is_repeat(op) and av[1] > 1:
+            out.append(av[2])
+        for sub in _children(op, av):
+            _repeats(sub, out)
+    return out
+
+
+def _contains(tree, target):
+    for op, av in tree:
+        for sub in _children(op, av):
+            if sub is target or _contains(sub, target):
+                return True
+    return False
+
+
+def _branches(tree):
+    """The most branches of any alternation in tree, counting nested ones."""
+    most = 1
+    for op, av in tree:
+        if op is C.BRANCH:
+            most = max(most, len(av[1]))
+        for sub in _children(op, av):
+            most = max(most, _branches(sub))
+    return most
+
+
+def _gen(tree, rnd, groups, depth=0, mode="random", k=0, target=None):
     out = []
     for op, av in tree:
         if op is C.LITERAL:
@@ -95,22 +158,32 @@ def _gen(tree, rnd, groups, depth=0, mode="random", k=0):
         elif op is C.CATEGORY:
             out.append(_pick_in([(C.CATEGORY, av)], rnd))
         elif op is C.BRANCH:
-            out.append(_gen(av[1][k % len(av[1])] if mode != "random" else rnd.choice(av[1]), rnd, groups, depth + 1, mode, k))
+            lead = [b for b in av[1] if target is not None and _contains_or_is(b, target)]
+            if lead:
+                pick = lead[0]
+            else:
+                pick = av[1][k % len(av[1])] if mode != "random" else rnd.choice(av[1])
+            out.append(_gen(pick, rnd, groups, depth + 1, mode, k, target))
         elif op is C.SUBPATTERN:
-            text = _gen(av[3], rnd, groups, depth + 1, mode, k)
+            text = _gen(av[3], rnd, groups, depth + 1, mode, k, target)
             if av[0]:
                 groups[av[0]] = text
             out.append(text)
-        elif op in (C.MAX_REPEAT, C.MIN_REPEAT) or str(op) == "POSSESSIVE_REPEAT":
+        elif _is_repeat(op):
             lo, hi, sub = av
+            if sub is target:
+                out.append(MARK)
+                continue
             n = _count(lo, hi, rnd, mode) if depth < 8 else lo
-            out.extend(_gen(sub, rnd, groups, depth + 1, mode, k) for _ in range(n))
+            if target is not None and _contains(sub, target):
+                n = max(n, 1)
+            out.extend(_gen(sub, rnd, groups, depth + 1, mode, k, target) for _ in range(n))
         elif str(op) == "ATOMIC_GROUP":
-            out.append(_gen(av, rnd, groups, depth + 1, mode, k))
+            out.append(_gen(av, rnd, groups, depth + 1, mode, k, target))
         elif op is C.GROUPREF:
             out.append(groups.get(av, ""))
         elif op is C.GROUPREF_EXISTS:
-            out.append(_gen(av[1], rnd, groups, depth + 1, mode, k))
+            out.append(_gen(av[1], rnd, groups, depth + 1, mode, k, target))
         # AT, ASSERT, ASSERT_NOT, FAILURE and SUCCESS produce nothing.
     return "".join(out)
 
@@ -159,3 +232,50 @@ def pumped(pattern):
                         continue
                     seen.add(text)
                     yield "%s of %r, joined by %r%s" % (kind, unit[:40], sep, " + tail" if tail else ""), text
+
+
+def _contains_or_is(tree, target):
+    return tree is target or _contains(tree, target)
+
+
+def bodies(pattern):
+    """(name, text) inputs that repeat each repeat's own body, the same on every run (see the module docstring)."""
+    tree = P.parse(pattern.pattern, pattern.flags)
+    rnd = random.Random(zlib.crc32(pattern.pattern.encode("utf-8", "surrogatepass")) ^ pattern.flags ^ 0x5A5A)
+    seen_shapes, seen = set(), set()
+    for sub in _repeats(tree, []):
+        shape = str(list(sub))
+        if shape in seen_shapes:
+            continue
+        seen_shapes.add(shape)
+        try:
+            frame = _gen(tree, rnd, {}, 0, "most", 0, target=sub)
+        except Exception:  # noqa: BLE001, a construct the walker does not know
+            continue
+        if MARK not in frame:
+            continue  # the repeat sits in a lookaround, which produces no text
+        prefix, _, suffix = frame.partition(MARK)
+        suffix = suffix.replace(MARK, "")
+        found = set()
+        for k in range(min(_branches(sub), MAX_BRANCHES)):
+            for mode in ("least", "most"):
+                try:
+                    b = _gen(sub, rnd, {}, 1, mode, k)
+                except Exception:  # noqa: BLE001
+                    continue
+                if b:
+                    found.add(b)
+        for body in sorted(found):
+            run = (body * (SIZE // len(body) + 1))[:SIZE]
+            for tail in ("", TAIL, suffix):
+                text = prefix + run + tail
+                if text in seen:
+                    continue
+                seen.add(text)
+                yield "body %r repeated after %r, then %r" % (body[:20], prefix[:20], tail[:20]), text
+
+
+def inputs(pattern):
+    """Every input the audit runs for pattern, the pumped samples first and the pumped repeat bodies after."""
+    yield from pumped(pattern)
+    yield from bodies(pattern)

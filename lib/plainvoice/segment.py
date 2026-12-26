@@ -42,8 +42,8 @@ CODE_CH = "\ue000"
 URL_CH = "\ue001"
 PLACEHOLDERS = CODE_CH + URL_CH
 
-# A bounded check (check.check_text_bounded) sets this to a shared int array. Index 0 holds the line the
-# reader is on, so the parent can name it when the read runs out of time.
+# Inside a pv worker (see bound) this is an int array shared with the watching process. Index 0 holds the
+# line the reader is on, so a read that runs out of time can be named by its line.
 PROGRESS = None
 
 # Normalization for matching (see the module docstring).
@@ -66,6 +66,10 @@ TOKEN_CLOSERS = ".,;:!?)]}>\"'\u201d\u2019\u2026"
 MAX_UNIT = 20000
 RE_WORD_PIECE = re.compile("[" + CJK + "]|[^\\s" + CJK + "]+")
 RE_ANY_CJK = re.compile("[" + CJK + "]")
+# A run of RE_WORD_PIECE that holds a letter, a digit or a placeholder. The lookbehind starts it only where a
+# run starts, so a run with none of them is read once.
+RE_COUNTED_RUN = re.compile("(?<![^\\s" + CJK + "])[^\\s" + CJK + "]*?(?:(?![" + CJK + "])[^\\W_]|[\ue000\ue001])"
+                            "[^\\s" + CJK + "]*")
 
 UNIT_KINDS = ("heading", "sentence", "list-item", "table-cell", "caption",
               "blockquote", "code-lead-in")
@@ -278,14 +282,12 @@ class Doc:
 
 
 def count_words(text):
-    """Words in text. A CJK character is one word. So is a run of code or URL placeholders."""
-    n = 0
-    for t in RE_WORD_PIECE.findall(text):
-        if len(t) == 1 and RE_ANY_CJK.match(t):
-            n += 1
-        elif any(c.isalnum() or c in PLACEHOLDERS for c in t):
-            n += 1
-    return n
+    """Words in text. A CJK character is one word. So is a run of code or URL placeholders.
+
+    A word is a piece of RE_WORD_PIECE that is one CJK character or holds a
+    letter, a digit or a placeholder, counted by two regex scans.
+    """
+    return len(RE_ANY_CJK.findall(text)) + len(RE_COUNTED_RUN.findall(text))
 
 
 def normalize_ws(text):
@@ -458,11 +460,51 @@ def _bracket_pairs(s):
 RE_START_WORD = re.compile(r"[\w.+-]+")
 
 
-def _sentence_spans(masked, struct, a, b, lower_starts=None):
+RE_FIRST_WORD = re.compile(r"\S*")
+CLOSERS = "\"')]*_~\u201d\u2019"
+
+
+def line_ends_split(source, line_starts, lines):
+    """True when a line end inside this block ends a sentence whatever the next line starts with.
+
+    lines are the block's (line number, content start, content end). A
+    block whose lines were wrapped to one width keeps a line end as a
+    space, so 'brackets, etc.' at the end of a line stays in the sentence
+    that goes on below it. Wrapped means each line but the last is as full
+    as the next line's first word allows, measured against the longest line,
+    which is what every greedy wrapper leaves. A block written one sentence
+    per line splits there: every line but the last ends in sentence
+    punctuation (at least two such lines), or the lines are not wrapped and
+    most of them end that way.
+    """
+    if len(lines) < 2:
+        return False
+    rows = [(ce - line_starts[ln - 1], cs, ce) for ln, cs, ce in lines]
+    width = max(n for n, _, _ in rows)
+    body = rows[:-1]
+    ends = 0
+    for _, cs, ce in body:
+        k = ce
+        while k > cs and source[k - 1] in CLOSERS:
+            k -= 1
+        if k > cs and source[k - 1] in ".?!\u2026":
+            ends += 1
+    if ends == len(body) >= 2:
+        return True
+    for i, (n, _, _) in enumerate(body):
+        _, ncs, nce = rows[i + 1]
+        if n + 1 + RE_FIRST_WORD.match(source, ncs, nce).end() - ncs <= width:
+            return ends * 2 > len(body)
+    return False
+
+
+def _sentence_spans(masked, struct, a, b, lower_starts=None, line_ends=False):
     """Split masked[a:b] into sentence spans, returned as absolute offsets.
 
     lower_starts holds the words that may open a sentence in lowercase (npm,
-    iOS and names the draft writes as code spans).
+    iOS and names the draft writes as code spans). line_ends (see
+    line_ends_split) makes punctuation at the end of a line end the sentence
+    whatever the next line starts with; otherwise a line end is a space.
     """
     region = masked[a:b]
     parens = _paren_pairs(region)
@@ -477,8 +519,7 @@ def _sentence_spans(masked, struct, a, b, lower_starts=None):
         ch = region[nxt]
         word = RE_START_WORD.match(region, nxt)
         lower_ok = bool(word) and word.group(0).rstrip(".") in starts
-        # Punctuation that ends a line inside a paragraph ends the sentence whatever the next letter's case.
-        line_end = "\n" in m.group(3)
+        line_end = line_ends and "\n" in m.group(3)
         if not (line_end or ch.isupper() or ch.isdigit() or ch in "\"'([" or ch in PLACEHOLDERS or lower_ok):
             continue
         p = m.end(2)
@@ -543,7 +584,7 @@ def segment(text):
             continue
         text = source[lines[i][0]:lines[i][1]]
         if fence is None:
-            m = RE_FENCE_OPEN.match(text)
+            m = RE_FENCE_OPEN.match(text) if ("```" in text or "~~~" in text) else None
             if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
                 fence = m.group(1)
                 is_code[i] = True
@@ -650,7 +691,10 @@ def segment(text):
                 html_until = None
             prev_blank = False
             continue
-        hm = RE_HTML_BLOCK_OPEN.match(text) if cur is None or cur.kind != "paragraph" else None
+        # Every block marker tested below opens with a character other than a letter, so a line that
+        # starts with a letter skips those tests.
+        marker = not lead[:1].isalpha()
+        hm = RE_HTML_BLOCK_OPEN.match(text) if marker and (cur is None or cur.kind != "paragraph") else None
         if hm and (hm.group(1).lower() in HTML_BLOCK_TAGS or hm.group(1).lower() in HTML_RAW_TAGS):
             tag = hm.group(1).lower()
             skip_line(i, "html")
@@ -661,26 +705,26 @@ def segment(text):
                 html_until = ""
             prev_blank = False
             continue
-        if RE_HTML_LINE.match(text):
+        if marker and RE_HTML_LINE.match(text):
             skip_line(i, "html")
             prev_blank = False
             continue
-        if RE_LINKDEF.match(text):
+        if marker and RE_LINKDEF.match(text):
             skip_line(i, "html")
             prev_blank = False
             continue
-        if cur is not None and cur.kind == "paragraph" and RE_SETEXT.match(text):
+        if marker and cur is not None and cur.kind == "paragraph" and RE_SETEXT.match(text):
             cur.kind = "heading"
             _blank(masked, ls, le)
             _blank(struct, ls, le)
             close()
             prev_blank = False
             continue
-        if RE_HR.match(text):
+        if marker and RE_HR.match(text):
             skip_line(i, "break")
             prev_blank = False
             continue
-        m = RE_ATX.match(text)
+        m = RE_ATX.match(text) if marker else None
         if m:
             close()
             cs = ls + m.end()
@@ -696,7 +740,7 @@ def segment(text):
             blocks.append(Block("heading", [rec]))
             prev_blank = False
             continue
-        m = RE_QUOTE.match(text)
+        m = RE_QUOTE.match(text) if marker else None
         if m:
             if cur is None or cur.kind != "blockquote":
                 close()
@@ -705,14 +749,14 @@ def segment(text):
             cur.lines.append(content(i, cs))
             prev_blank = False
             continue
-        nxt = "".join(masked[lines[i + 1][0]:lines[i + 1][1]]) if i + 1 < n and not is_code[i + 1] else ""
-        if (lead.startswith("|") and text.count("|") >= 2) or ("|" in text and RE_TABLE_SEP.match(nxt)):
+        if "|" in text and ((lead.startswith("|") and text.count("|") >= 2) or RE_TABLE_SEP.match(
+                "".join(masked[lines[i + 1][0]:lines[i + 1][1]]) if i + 1 < n and not is_code[i + 1] else "")):
             close()
             cur = Block("table")
             cur.lines.append(_table_row(i, lines, masked, struct))
             prev_blank = False
             continue
-        m = RE_LIST.match(text)
+        m = RE_LIST.match(text) if marker else None
         if m:
             close()
             cur = Block("list-item")
@@ -821,7 +865,8 @@ def segment(text):
         else:
             kind = {"paragraph": "sentence", "list-item": "list-item",
                     "blockquote": "blockquote"}[b.kind]
-            spans = _sentence_spans(doc.masked, doc.struct, b.start, b.end, lower)
+            spans = _sentence_spans(doc.masked, doc.struct, b.start, b.end, lower,
+                                    line_ends_split(source, doc.line_starts, b.lines))
         for s, e in spans:
             u = Unit(n=len(units) + 1, kind=kind, line=doc.line_of(s),
                      end_line=doc.line_of(max(s, e - 1)), para=para,
@@ -930,25 +975,34 @@ def mask_long_tokens(text):
     return "".join(out)
 
 
+QUOTE_MARKS = str.maketrans({"\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"'})
+
+
 def _mask_inline(seg, base, doc):
-    seg = _sub_same_len(RE_ESCAPE, seg, lambda m: " ")
-    chars = list(seg)
-    for a, b, _, _ in code_spans(seg):
-        chars[a:b] = CODE_CH * (b - a)
-    seg = "".join(chars)
+    # Each pattern below needs a character the test before it looks for. No replacement adds one, so a
+    # segment without that character is left as it is without running the pattern.
+    if "\\" in seg:
+        seg = _sub_same_len(RE_ESCAPE, seg, lambda m: " ")
+    if "`" in seg:
+        chars = list(seg)
+        for a, b, _, _ in code_spans(seg):
+            chars[a:b] = CODE_CH * (b - a)
+        seg = "".join(chars)
 
     def url(m):
         doc.url_spans.append((base + m.start(), base + m.end()))
         return URL_CH * len(m.group(0))
 
-    seg = _sub_same_len(RE_AUTOLINK, seg, url)
+    if "<" in seg:
+        seg = _sub_same_len(RE_AUTOLINK, seg, url)
 
     def link(m):
         return " " * len(m.group(1)) + m.group(2) + " " * len(m.group(3))
 
-    seg = _sub_same_len(RE_LINK, seg, link)
-    seg = _sub_same_len(RE_REFLINK, seg, link)
-    seg = _sub_same_len(RE_FOOTREF, seg, lambda m: " " * len(m.group(0)))
+    if "[" in seg:
+        seg = _sub_same_len(RE_LINK, seg, link)
+        seg = _sub_same_len(RE_REFLINK, seg, link)
+        seg = _sub_same_len(RE_FOOTREF, seg, lambda m: " " * len(m.group(0)))
 
     def bare_url(m):
         t = m.group(0)
@@ -961,12 +1015,17 @@ def _mask_inline(seg, base, doc):
         doc.url_spans.append((base + m.start(), base + m.start() + keep))
         return URL_CH * keep + t[keep:]
 
-    seg = _sub_same_len(RE_URL, seg, bare_url)
-    seg = _sub_same_len(RE_EMAIL, seg, bare_url)
-    seg = _sub_same_len(RE_DOMAIN, seg, bare_url)
-    seg = _sub_same_len(RE_HTML_TAG, seg, lambda m: " " * len(m.group(0)))
-    seg = _sub_same_len(RE_EMPH, seg, lambda m: " " * len(m.group(0)))
-    return seg.translate(str.maketrans({"\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"'}))
+    if "://" in seg or "www." in seg:
+        seg = _sub_same_len(RE_URL, seg, bare_url)
+    if "@" in seg:
+        seg = _sub_same_len(RE_EMAIL, seg, bare_url)
+    if "." in seg:
+        seg = _sub_same_len(RE_DOMAIN, seg, bare_url)
+    if "<" in seg:
+        seg = _sub_same_len(RE_HTML_TAG, seg, lambda m: " " * len(m.group(0)))
+    if "*" in seg or "_" in seg or "~~" in seg:
+        seg = _sub_same_len(RE_EMPH, seg, lambda m: " " * len(m.group(0)))
+    return seg.translate(QUOTE_MARKS)
 
 
 def find_span(source, text):

@@ -307,13 +307,12 @@ class Speed(unittest.TestCase):
         texts = [expand(t) for case in load_cases().values() for t in case["pos"] + case["neg"]]
         with_filter = [[(f["code"], f["start"], f["end"]) for f in check_text(t).findings if f["code"] == "L-MACHINE"]
                        for t in texts]
-        saved = list(lex.machine_lit)
+        lex.prefilter = False
         try:
-            lex.machine_lit[:] = [""] * len(saved)
             without = [[(f["code"], f["start"], f["end"]) for f in check_text(t).findings if f["code"] == "L-MACHINE"]
                        for t in texts]
         finally:
-            lex.machine_lit[:] = saved
+            lex.prefilter = True
         self.assertEqual(with_filter, without)
         self.assertTrue(any(with_filter))
 

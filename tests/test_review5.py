@@ -3,7 +3,6 @@
 import contextlib
 import io
 import json
-import os
 import tempfile
 import time
 import unittest
@@ -27,7 +26,6 @@ def _rules(*extra):
     return default_rules() + list(extra)
 
 
-@unittest.skipUnless(hasattr(os, "fork"), "the bound needs fork")
 class Bounded(unittest.TestCase):
     def test_a_read_that_finishes_is_the_same_as_check_text(self):
         texts = [expand(t) for c in load_cases().values() for t in c["pos"][:2] + c["neg"][:1]]
@@ -104,7 +102,6 @@ class Bounded(unittest.TestCase):
         self.assertFalse(C.DEFAULT_BOUNDED)
 
 
-@unittest.skipUnless(hasattr(os, "fork"), "the bound needs fork")
 class BoundedCli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

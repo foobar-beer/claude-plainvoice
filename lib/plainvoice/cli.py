@@ -9,6 +9,12 @@ Exit codes: 0 success, 1 a check found a block finding (or voice validate
 found the store invalid), 2 a usage or runtime error. Every expected failure
 is caught at this boundary and reported in one line; set PV_DEBUG=1 for the
 traceback of an unexpected one.
+
+Every command runs in a worker process under limits.command_seconds. Each
+read in it runs under limits.check_seconds (see bound for exactly what that
+guarantees). A command that runs out of time, or in which a read ran out of
+time or failed, never exits 0: check-like commands (pv check, pv voice
+validate) exit 1 and the others 2.
 """
 
 import argparse
@@ -19,8 +25,10 @@ import os
 import sys
 from pathlib import Path
 
+from . import bound
 from . import check as C
 from . import evalx, metrics as M
+from .bound import run_read
 from .segment import segment
 from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
 
@@ -192,7 +200,8 @@ def cmd_voice_show(args):
     v = s.voice()
     items = s.items()
     held = sum(1 for i in items if i.get("split") == "heldout")
-    words = sum(segment(t).word_count() for _, t in s.corpus_texts())
+    counts, left_out = corpus_words(s)
+    words = sum(n for n in counts.values() if n is not None)
     m = s.metrics()
     stale = m is not None and m.get("corpus_sha") != s.corpus_sha()
     d = s.dials()
@@ -203,7 +212,7 @@ def cmd_voice_show(args):
             "flags": sum(1 for i in items if i["_kind"] == "flag"), "heldout": held,
             "rules": [r["id"] for r in s.rules()],
             "metrics": "missing" if m is None else ("stale" if stale else "current"),
-            "floor": d["floor"]}
+            "floor": d["floor"], "left_out": [{"file": f, "note": n} for f, n in sorted(left_out.items())]}
     if args.json:
         out(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
@@ -213,6 +222,8 @@ def cmd_voice_show(args):
     for k, line in info["registers"].items():
         out("register %s: %s" % (k, line))
     out("corpus: %d confirmed files, %d words" % (info["corpus_files"], words))
+    for f, n in sorted(left_out.items()):
+        out("left out: %s" % n)
     out("teach: %d pairs, %d flags, %d held-out" % (info["pairs"], info["flags"], held))
     out("rules: %d (%s)" % (len(info["rules"]), ", ".join(info["rules"])))
     out("metrics: %s" % info["metrics"])
@@ -272,20 +283,61 @@ def cmd_corpus_list(args):
     s._require()
     idx = s.index()
     if args.json:
-        out(json.dumps({"schema": "plainvoice.corpus.v1", "files": idx}, indent=2, ensure_ascii=False))
+        left_out = s.habit_left_out()
+        files = [dict(e, left_out=left_out[e["file"]]) if e["file"] in left_out else e for e in idx]
+        out(json.dumps({"schema": "plainvoice.corpus.v1", "files": files}, indent=2, ensure_ascii=False))
         return 0
+    counts, left_out = corpus_words(s, idx)
     for e in idx:
-        p = s.corpus_dir / e["file"]
-        words = segment(read_utf8(p)).word_count() if p.is_file() else 0
-        tags = [e.get("provenance", "?"), e.get("register", "?"), "%d word%s" % (words, "" if words == 1 else "s")]
+        words = counts.get(e["file"], 0)
+        tags = [e.get("provenance", "?"), e.get("register", "?"),
+                "? words" if words is None else "%d word%s" % (words, "" if words == 1 else "s")]
         if not e.get("confirmed"):
             tags.append("unconfirmed")
         if e.get("from_pair"):
             tags.append("own side of pair %s" % e["from_pair"])
+        if e["file"] in left_out:
+            tags.append("left out of the habits")
         out("%s  %s" % (e["file"], ", ".join(tags)))
+    fresh = bound.failures()
+    for f, n in sorted(left_out.items()):
+        if n not in fresh:
+            err("pv: warning: %s" % n)
     n_pair = sum(1 for e in idx if e.get("from_pair"))
     out("%d file%s, %d of them the own side of a pair" % (len(idx), "" if len(idx) == 1 else "s", n_pair))
     return 0
+
+
+def corpus_words(s, idx=None):
+    """({file: words}, {file: note}) for the corpus files in idx (the confirmed ones by default).
+
+    Each file is one read. A file the cached habits left out is named with
+    their note. A file that cannot be counted in time counts as None words
+    and is named too. The command then cannot exit 0.
+    """
+    left_out = s.habit_left_out()
+    counts = {}
+    for e in (s.eligible_corpus() if idx is None else idx):
+        p = s.corpus_dir / e["file"]
+        if not p.is_file():
+            counts[e["file"]] = 0
+            continue
+        counts[e["file"]] = None
+        budget = bound.read_budget()
+        if budget == 0:
+            note = "corpus file %s was not counted because the command's %g seconds (limits.command_seconds) " \
+                   "were nearly spent" % (e["file"], bound.command_seconds())
+            left_out.setdefault(e["file"], note)
+            bound.note_failure(note)
+            continue
+        r = bound.Read("corpus file %s" % e["file"], budget)
+        with r:
+            counts[e["file"]] = segment(read_utf8(p)).word_count()
+        if r.timed_out:
+            note = "corpus file %s could not be read %s" % (e["file"], r.within())
+            left_out.setdefault(e["file"], note)
+            bound.note_failure(note)
+    return counts, left_out
 
 
 def cmd_corpus_remove(args):
@@ -503,7 +555,7 @@ def reg_segment(sub):
 
 
 def cmd_segment(args):
-    doc = segment(_read(args.file))
+    doc = run_read(args.file, segment, _read(args.file))
     if args.json:
         units = []
         for u in doc.units:
@@ -540,7 +592,7 @@ def cmd_metrics(args):
             err("voice metrics missing or stale, computed in memory; run pv voice metrics to store them")
         against = m["metrics"]
         vn = against.get("n_sentences") or 0
-    values = M.compute_text(text, sw)
+    values = run_read(args.file, M.compute_text, text, sw)
     if args.json:
         payload = {"draft": values}
         if against is not None:
@@ -595,9 +647,11 @@ def cmd_check(args):
     text, sha = C.read_draft(args.draft)
     store, note = check_store(args)
     res = C.check_with_voice(text, store, only=only, lines=lines, path=args.draft, source_sha=sha,
-                             voice_rules=not getattr(args, "no_voice", False))
+                             voice_rules=not getattr(args, "no_voice", False), _share=True)
+    fresh = bound.failures()  # printed once, at the end of the command
     for w in res.warnings:
-        err("pv: warning: %s" % w)
+        if w not in fresh:
+            err("pv: warning: %s" % w)
     if args.json:
         payload = res.to_json()
         payload["voice"] = str(store.path) if store else None
@@ -688,25 +742,148 @@ def build_parser():
     return p
 
 
-def main(argv=None):
+def check_like(args):
+    """True for the commands whose exit 1 means the input failed a check."""
+    return getattr(args, "func", None) in (cmd_check, cmd_voice_validate)
+
+
+def _stop_code(args):
+    return 1 if check_like(args) else 2
+
+
+def _limits(args):
+    """(limits.check_seconds, limits.command_seconds) of the voice the command will use."""
+    dials = None
+    if not getattr(args, "no_voice", False):
+        try:
+            s = Store(Path(args.voice) if getattr(args, "voice", None) else resolve_path())
+            if s.is_v2():
+                dials = s.dials_override()
+        except (PvError, OSError, ValueError):
+            dials = None
+    return C.check_seconds(dials), C.command_seconds(dials)
+
+
+def _stopped_check(args, code, message, label, line, rows=()):
+    """The report of a pv check stopped before its own.
+
+    It holds the findings in rows and one block finding about the read.
+    """
+    try:
+        text, sha = C.read_draft(args.draft)
+    except PvError:
+        return
+    if label != args.draft:
+        line = 1
+        if label:
+            message += "; the draft was not read"
+    fix = TIMEOUT_FIX_COMMAND if code == "U-TIMEOUT" else "check again; if it stops again, report the draft"
+    if code == "U-TIMEOUT" and label == args.draft and message.startswith("pv could not read"):
+        fix = C.TIMEOUT_FIX
+    res = C.stopped_result(text, code, message, fix, line, rows, path=args.draft, source_sha=sha)
+    if args.json:
+        payload = res.to_json()
+        payload["voice"] = None
+        out(C.dumps(payload))
+    else:
+        out(res.render())
+
+
+TIMEOUT_FIX_COMMAND = "raise limits.command_seconds, or check a shorter draft"
+
+
+def _command_finding(stop):
+    """The U-TIMEOUT message for a check whose command ran out of time."""
+    return ("pv ran out of the %s seconds this command may take (limits.command_seconds); the last unit it "
+            "started was at line %d" % (bound._num(stop.seconds), max(1, stop.line))) if stop.label else (
+        "pv ran out of the %s seconds this command may take (limits.command_seconds)" % bound._num(stop.seconds))
+
+
+def main(argv=None, started=None):
+    """Parse argv and run the command in a worker process under its time limits.
+
+    The worker's standard output and error come back here as they are
+    written. started is the time.monotonic() the command's limit counts
+    from, now by default. Returns the exit code.
+    """
+    argv = [str(a) for a in (sys.argv[1:] if argv is None else argv)]
     p = build_parser()
     args = p.parse_args(argv)
     if not getattr(args, "func", None):
         p.print_help()
         return 2
-    # Every read pv runs from here on has a time bound (check.check_text_bounded).
-    was_bounded, C.DEFAULT_BOUNDED = C.DEFAULT_BOUNDED, True
+    if bound.in_worker():
+        return dispatch(args)
+    check_s, command_s = _limits(args)
+    printed = []
+    rows = []  # the finished findings of pv check, kept for a report if the worker is stopped
+
+    def relay(m):
+        if m["t"] == "out":
+            printed.append(True)
+            sys.stdout.write(m["s"])
+        elif m["t"] == "err":
+            sys.stderr.write(m["s"])
+        elif m["t"] == "part":
+            C.rows_from(m, rows)
     try:
-        return args.func(args) or 0
-    except PvError as e:
-        err("pv: %s" % e)
-        return 2
+        o = bound.run_job({"kind": "command", "argv": argv, "args": args}, relay, command_s, check_s,
+                          signals=True, started=started)
+        sys.stdout.flush()
     except BrokenPipeError:
         try:
             sys.stdout.close()
         except OSError:
             pass
         return 0
+    except KeyboardInterrupt:
+        err("pv: interrupted")
+        return 130
+    except OSError as e:
+        err("pv: cannot start pv's reader (%s)" % (e.strerror or e))
+        return 2
+    if o.trace:
+        err(o.trace.rstrip())
+    if o.how == "exit":
+        return o.code
+    if o.how == "timeout":
+        msg, code = o.stop.message(), "U-TIMEOUT"
+    elif o.how == "flood":
+        msg, code = "pv's reader sent more than pv accepts in one message", "U-ERROR"
+    else:
+        msg, code = o.crash_message(), "U-ERROR"
+    err("pv: " + msg)
+    if args.func is cmd_check and args.draft and not printed:
+        if code == "U-TIMEOUT":
+            msg = _command_finding(o.stop) if o.stop.kind == "command" else C.timeout_message(o.stop.seconds,
+                                                                                               o.stop.line)
+        _stopped_check(args, code, msg, o.label, o.line, rows if o.label == args.draft else ())
+    return _stop_code(args)
+
+
+def run_in_worker(job):
+    """The command of job, inside its worker (see bound.serve)."""
+    args = job.get("args")
+    if args is None:
+        args = build_parser().parse_args(job["argv"])
+    return dispatch(args)
+
+
+def dispatch(args):
+    """Run the command args names and turn every expected failure into one line and an exit code."""
+    try:
+        code = args.func(args) or 0
+    except bound.Stopped as s:
+        for note in bound.failures():
+            err("pv: %s" % note)
+        err("pv: " + s.message())
+        if args.func is cmd_check and args.draft:
+            msg = _command_finding(s) if s.kind == "command" else C.timeout_message(s.seconds, s.line)
+            _stopped_check(args, "U-TIMEOUT", msg, s.label, s.line)
+        return _stop_code(args)
+    except PvError as e:
+        err("pv: %s" % e)
+        return 2
     except PermissionError as e:
         where = e.filename or ""
         if where and Path(where).name.startswith(".") and where.endswith(".tmp"):
@@ -725,8 +902,11 @@ def main(argv=None):
             raise
         err("pv: internal error %s (%s); set PV_DEBUG=1 for the traceback" % (type(e).__name__, e))
         return 2
-    finally:
-        C.DEFAULT_BOUNDED = was_bounded
+    for note in bound.failures():
+        err("pv: %s" % note)
+    if code == 0 and bound.failures():
+        return _stop_code(args)
+    return code
 
 
 if __name__ == "__main__":

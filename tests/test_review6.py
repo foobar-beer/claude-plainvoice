@@ -1,0 +1,735 @@
+"""The sixth review: a limit on every command, the worker that holds it, habits, soft wraps and L-TRIAD."""
+
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
+
+from helpers import FIXTURES, HERMETIC_ENV, L, L2, PV, ROOT, run_pv
+
+from plainvoice import bound, cli, detect
+from plainvoice import check as C
+from plainvoice import segment as S
+from plainvoice.check import check_text, check_text_bounded, default_rules
+from plainvoice.voice import Store, compute_capture, isolated_findings, validate_dials
+
+SLOW_RULE = {"id": "r-slow", "title": "Slow", "statement": "Cut it.", "kind": "ban", "severity": "warn",
+             "scope": "sentence", "origin": "author", "patterns": [{"regex": "(a+)+$", "flags": ""}]}
+STUCK = "Third " + "a" * 40 + "b line."
+
+# A sitecustomize that plants a read that never ends, in every interpreter pv starts (the process the
+# user runs and a worker started as python -m plainvoice._worker). PV_TEST_PLANT picks the plant and
+# PV_TEST_MARK names a file the plant creates when it is entered.
+PLANT = '''
+import os, sys
+plant = os.environ.get("PV_TEST_PLANT")
+if plant:
+    sys.path.insert(0, os.environ["PV_TEST_LIB"])
+
+    def mark():
+        open(os.environ["PV_TEST_MARK"], "a").close()
+    if plant == "segment":
+        from plainvoice import segment as S
+
+        def slow_segment(text):
+            mark()
+            while True:
+                pass
+        S.segment = slow_segment
+    elif plant == "detector":
+        from plainvoice import detect as D
+
+        def slow(ctx):
+            mark()
+            while True:
+                pass
+            yield
+        D.FUNCS.insert(0, (("R-SLOW",), slow))
+    elif plant == "flood":
+        from plainvoice import detect as D
+
+        def flood(ctx):
+            mark()
+            n = len(ctx.doc.source) // 2
+            for k in range(int(os.environ["PV_TEST_FLOOD"])):
+                a = 2 * (k % n)
+                yield D.Hit("R-FLOOD", "warn", a, min(len(ctx.doc.source), a + 1 + k // n), "x", "y")
+        D.FUNCS.insert(0, (("R-FLOOD",), flood))
+'''
+
+
+def subcommands(parser, prefix=()):
+    """Every command path the parser defines, such as ('voice', 'show') or ('check',)."""
+    found = []
+    for action in parser._actions:
+        if action.__class__.__name__ == "_SubParsersAction":
+            for name, sub in action.choices.items():
+                path = prefix + (name,)
+                if sub.get_default("func") is not None:
+                    found.append(path)
+                found.extend(subcommands(sub, path))
+    return found
+
+
+def children(pid):
+    """Pids whose parent is pid, from ps (Linux and macOS)."""
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+    return [int(a) for a, b in (line.split() for line in out.splitlines() if line.strip()) if int(b) == pid]
+
+
+def alive(pid):
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith("Z")
+
+
+class Limits(unittest.TestCase):
+    def test_the_command_dial(self):
+        self.assertEqual(C.command_seconds(None), 60)
+        self.assertEqual(C.command_seconds({"limits": {"command_seconds": 9}}), 9)
+        self.assertEqual(C.command_seconds({"limits": {"command_seconds": 900}}), 600)
+        self.assertEqual(C.command_seconds({"limits": {"command_seconds": 1}}), 5)
+        for bad in (4, 601, "60", True, None):
+            errs, _ = validate_dials(C.deep_merge(C.default_dials(), {"limits": {"command_seconds": bad}}))
+            self.assertIn("dial limits.command_seconds must be a number from 5 to 600", errs)
+        for good in (5, 60, 600, 7.5):
+            errs, _ = validate_dials(C.deep_merge(C.default_dials(), {"limits": {"command_seconds": good}}))
+            self.assertEqual(errs, [])
+
+
+class EveryCommand(unittest.TestCase):
+    """A read that never ends stops every command that makes one, within its limit plus two seconds."""
+
+    CHECK, COMMAND = 2, 5
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        (cls.dir / "site").mkdir()
+        (cls.dir / "site" / "sitecustomize.py").write_text(PLANT, encoding="utf-8")
+        cls.template = cls.dir / "voice"
+        s = Store(cls.template)
+        s.init("Synthetic", summary="Plain.")
+        s.import_source(FIXTURES / "voice_source_synth")
+        s.dial_set("limits.check_seconds", cls.CHECK)
+        s.dial_set("limits.command_seconds", cls.COMMAND)
+        items = s.items()
+        cls.flag_id = next(i["id"] for i in items if i["_kind"] == "flag")
+        cls.rule_id = s.rules()[0]["id"]
+        cls.corpus_file = s.index()[0]["file"]
+        cls.draft = cls.dir / "draft.md"
+        cls.draft.write_text(L + "\n\n" + L2 + "\n", encoding="utf-8")
+        key = cls.dir / "key.json"
+        art = cls.dir / "artifact.json"
+        key.write_text(json.dumps({"items": []}), encoding="utf-8")
+        art.write_text(json.dumps({"findings": []}), encoding="utf-8")
+        new = cls.dir / "new.md"
+        new.write_text("I fixed the gate on Sunday with a new hinge.\n", encoding="utf-8")
+        src = cls.dir / "source" / "pairs"
+        src.mkdir(parents=True)
+        (src / "gate.machine.md").write_text("The gate stands as a testament to careful work.\n", encoding="utf-8")
+        (src / "gate.own.md").write_text("I fixed the gate on Sunday and it holds.\n", encoding="utf-8")
+        d = str(cls.draft)
+        cls.recipes = {
+            ("voice", "path"): [],
+            ("voice", "init"): ["--name", "Other", "--summary", "Plain.", "--voice", "{dir}/other"],
+            ("voice", "validate"): [],
+            ("voice", "metrics"): [],
+            ("voice", "show"): [],
+            ("voice", "import-source"): [str(cls.dir / "source")],
+            ("corpus", "add"): [str(new)],
+            ("corpus", "list"): [],
+            ("corpus", "remove"): [cls.corpus_file],
+            ("rule", "add"): ["--id", "r-new", "--title", "New", "--statement", "Say it.", "--kind", "ban",
+                              "--severity", "warn", "--scope", "sentence", "--pattern", "\\bwhatever\\b"],
+            ("rule", "update"): [cls.rule_id, "--title", "Renamed"],
+            ("rule", "list"): [],
+            ("teach", "add"): ["--text", L2],
+            ("teach", "link"): [cls.flag_id, "--rule", cls.rule_id],
+            ("dials", "show"): [],
+            ("dials", "get"): ["limits.check_seconds"],
+            ("dials", "set"): ["rhythm.short_words", "7"],
+            ("segment",): [d],
+            ("metrics",): [d, "--against-voice"],
+            ("check",): [d],
+            ("eval",): [],
+            ("eval", "reader-doc"): ["--out", "{dir}/doc.md", "--key", "{dir}/k.json"],
+            ("eval", "score-reader"): ["--key", str(key), "--artifact", str(art)],
+        }
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_one(self, path, plant):
+        work = Path(tempfile.mkdtemp(dir=self.dir))
+        shutil.copytree(self.template, work / "voice")
+        args = [a.replace("{dir}", str(work)) for a in self.recipes[path]]
+        env = dict(os.environ)
+        env.update(HERMETIC_ENV)
+        env.update({"PLAINVOICE_HOME": str(work / "voice"), "PLAINVOICE_CACHE": str(work / "cache"),
+                    "PYTHONPATH": str(self.dir / "site"), "PV_TEST_LIB": str(ROOT / "lib"),
+                    "PV_TEST_MARK": str(work / "entered")})
+        if plant:
+            env["PV_TEST_PLANT"] = plant
+        started = time.monotonic()
+        r = subprocess.run([sys.executable, str(PV)] + list(path) + args, capture_output=True, text=True, env=env,
+                           timeout=60)
+        took = time.monotonic() - started
+        return r, took, (work / "entered").exists()
+
+    def test_every_subcommand_has_a_recipe(self):
+        self.assertEqual(sorted(subcommands(cli.build_parser())), sorted(self.recipes))
+
+    def _sweep(self, plant, expect_reads):
+        paths = sorted(subcommands(cli.build_parser()))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            plain = dict(zip(paths, pool.map(lambda p: self.run_one(p, None), paths)))
+            slow = dict(zip(paths, pool.map(lambda p: self.run_one(p, plant), paths)))
+        read = set()
+        for path in paths:
+            r, took, entered = slow[path]
+            base = plain[path][0]
+            with self.subTest(command=" ".join(path)):
+                self.assertLessEqual(took, self.COMMAND + 2, r.stderr)
+                if entered:
+                    read.add(path)
+                    self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertTrue(re.search(r"^pv: (could not read|the command ran out|corpus file \S+ could "
+                                              r"not be read)", r.stderr, re.M), r.stderr)
+                    if path == ("check",):
+                        self.assertEqual(r.returncode, 1)
+                        self.assertIn("U-TIMEOUT block", r.stdout)
+                else:
+                    self.assertEqual(r.returncode, base.returncode, r.stderr)
+        self.assertEqual(sorted(read), sorted(expect_reads))
+        return slow
+
+    def test_a_segment_that_never_ends(self):
+        self._sweep("segment", [("check",), ("corpus", "list"), ("eval",), ("eval", "reader-doc"), ("metrics",),
+                                ("segment",), ("teach", "add"), ("voice", "import-source"), ("voice", "metrics"),
+                                ("voice", "show")])
+
+    def test_a_detector_that_never_ends(self):
+        self._sweep("detector", [("check",), ("eval",), ("teach", "add"), ("voice", "import-source")])
+
+
+class Worker(unittest.TestCase):
+    """The bound holds through the worker that forks and through the one started as a fresh interpreter."""
+
+    MODES = ("", "subprocess", "subprocess,thread-timer,no-pdeathsig")
+
+    def bounded(self, mode, text, **kw):
+        with mock.patch.dict(os.environ, {"PV_WORKER": mode}):
+            return check_text_bounded(text, **kw)
+
+    def test_a_read_that_finishes_matches_check_text(self):
+        text = (FIXTURES / "bad_draft.md").read_text(encoding="utf-8")
+        want = check_text(text)
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                got = self.bounded(mode, text, seconds=60)
+                self.assertFalse(got.timed_out)
+                self.assertEqual(got.findings, want.findings)
+                self.assertEqual(got.to_json(), want.to_json())
+
+    def test_a_timeout_keeps_the_finished_findings_in_every_mode(self):
+        text = "It broke — badly.\n\nSecond paragraph here.\n\n" + STUCK + "\n"
+        for mode in self.MODES:
+            with self.subTest(mode=mode):
+                started = time.monotonic()
+                res = self.bounded(mode, text, seconds=2, rules=default_rules() + [SLOW_RULE])
+                self.assertLess(time.monotonic() - started, 2 + 2)
+                self.assertTrue(res.timed_out)
+                codes = [f["code"] for f in res.findings]
+                self.assertIn("F-DASH", codes)
+                stop = [f for f in res.findings if f["code"] == "U-TIMEOUT"]
+                self.assertEqual([(f["line"], f["severity"]) for f in stop], [(5, "block")])
+
+    def test_pv_check_in_each_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"PLAINVOICE_HOME": str(Path(tmp) / "voice")}
+            run_pv("voice", "init", "--name", "Synthetic", "--summary", "Plain.", env=env)
+            run_pv("rule", "add", "--id", "r-slow", "--title", "Slow", "--statement", "Cut it.", "--kind", "ban",
+                   "--severity", "warn", "--scope", "sentence", "--flags", "", "--pattern", "(a+)+$", env=env)
+            run_pv("dials", "set", "limits.check_seconds", "2", env=env)
+            draft = Path(tmp) / "d.md"
+            draft.write_text("It broke — badly.\n\n" + STUCK + "\n", encoding="utf-8")
+            for mode in self.MODES:
+                with self.subTest(mode=mode):
+                    started = time.monotonic()
+                    r = run_pv("check", draft, env=dict(env, PV_WORKER=mode))
+                    # A thread timer cannot stop a regex, so there the watching process stops it, GRACE later.
+                    late = bound.GRACE if "thread-timer" in mode else 0
+                    self.assertLess(time.monotonic() - started, 2 + 2 + late)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("L3 U-TIMEOUT block", r.stdout)
+                    self.assertIn("L1 F-DASH block", r.stdout)
+                    self.assertIn("pv: could not read %s at line 3 in 2 seconds" % draft, r.stderr)
+
+    def test_an_error_in_the_reader_reaches_the_caller(self):
+        for mode in self.MODES:
+            with self.subTest(mode=mode), self.assertRaises(TypeError):
+                self.bounded(mode, "A line.", seconds=10, lines=("a", "b"))
+
+    def test_a_reader_that_dies_is_one_u_error_block(self):
+        def kill(ctx):
+            os.kill(os.getpid(), signal.SIGKILL)
+            return iter(())
+
+        def leave(ctx):
+            os._exit(3)
+        text = "It broke — badly.\n\nSecond paragraph here.\n"
+        for fn, why in ((kill, "signal 9"), (leave, "exit status 3")):
+            with self.subTest(why=why), mock.patch.object(detect, "FUNCS", detect.FUNCS + [(("U-ERROR",), fn)]):
+                res = self.bounded("", text, seconds=10)
+                err = [f for f in res.findings if f["code"] == "U-ERROR"]
+                self.assertEqual(len(err), 1)
+                self.assertTrue(err[0]["message"].startswith("pv's reader stopped unexpectedly (%s)" % why),
+                                err[0]["message"])
+                self.assertNotIn("could not read", err[0]["message"])
+                self.assertIn("F-DASH", [f["code"] for f in res.findings])
+                self.assertEqual(res.exit_code, 1)
+
+    def test_a_flood_is_capped_with_one_u_flood_block(self):
+        n = 150000
+
+        def flood(ctx):
+            for k in range(n):
+                yield detect.Hit("R-FLOOD", "warn", 2 * k, 2 * k + 1, "x", "y")
+        text = "x " * n
+        with mock.patch.object(detect, "FUNCS", detect.FUNCS + [(("R-FLOOD",), flood)]):
+            started = time.monotonic()
+            res = self.bounded("", text, seconds=20)
+            took = time.monotonic() - started
+            every = len(check_text(text, max_findings=10 ** 9).findings)
+        self.assertLess(took, 20 + 2)
+        floods = [f for f in res.findings if f["code"] == "U-FLOOD"]
+        self.assertEqual(len(floods), 1)
+        self.assertEqual(len(res.findings), C.MAX_FINDINGS + 1)
+        dropped = int(re.search(r"dropped ([\d,]+) more", floods[0]["message"]).group(1).replace(",", ""))
+        self.assertTrue(floods[0]["message"].startswith("pv kept 20,000 findings and dropped "))
+        self.assertEqual(C.MAX_FINDINGS + dropped, every)
+
+
+MEASURE = """
+import resource, subprocess, sys, time
+started = time.monotonic()
+r = subprocess.run(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+took = time.monotonic() - started
+sys.stdout.buffer.write(r.stdout)
+sys.stderr.buffer.write(r.stderr)
+print("\\nMEASURED %d %.3f %d" % (r.returncode, took, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss),
+      file=sys.stderr)
+"""
+
+
+class BigReads(unittest.TestCase):
+    """A huge draft and a flood of findings come back within the read limit plus two seconds, under 300 MB."""
+
+    def measure(self, draft, env):
+        r = subprocess.run([sys.executable, "-c", MEASURE, sys.executable, str(PV), "check", str(draft), "--no-voice"],
+                           capture_output=True, text=True, env=env, timeout=120)
+        code, took, kb = r.stderr.rsplit("MEASURED ", 1)[1].split()
+        return r, int(code), float(took), int(kb)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.env = dict(os.environ)
+        self.env.update(HERMETIC_ENV)
+        self.env["PLAINVOICE_HOME"] = str(self.dir / "voice")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_draft_of_a_million_and_a_half_dashes(self):
+        unit = "a \u2014 b \u2013 c "
+        draft = self.dir / "dashes.md"
+        draft.write_text((unit * (1500000 // len(unit) + 1))[:1500000], encoding="utf-8")
+        r, code, took, kb = self.measure(draft, self.env)
+        self.assertLess(took, C.check_seconds(None) + 2, r.stderr)
+        self.assertLess(kb, 300 * 1024)
+        self.assertEqual(code, 1)
+        self.assertIn("U-FLOOD block", r.stdout)
+        self.assertIn("pv kept 20,000 findings and dropped ", r.stdout)
+        self.assertNotIn("U-TIMEOUT", r.stdout)
+
+    def test_a_planted_flood_of_findings(self):
+        (self.dir / "site").mkdir()
+        (self.dir / "site" / "sitecustomize.py").write_text(PLANT, encoding="utf-8")
+        draft = self.dir / "flood.md"
+        draft.write_text("x " * 100000, encoding="utf-8")
+        env = dict(self.env, PYTHONPATH=str(self.dir / "site"), PV_TEST_LIB=str(ROOT / "lib"),
+                   PV_TEST_MARK=str(self.dir / "entered"), PV_TEST_PLANT="flood", PV_TEST_FLOOD="1000000")
+        r, code, took, kb = self.measure(draft, env)
+        self.assertTrue((self.dir / "entered").exists())
+        self.assertLess(took, C.check_seconds(None) + 2, r.stderr)
+        self.assertLess(kb, 300 * 1024)
+        self.assertEqual(code, 1, r.stderr)
+        self.assertEqual(r.stdout.count("U-FLOOD block"), 1)
+        m = re.search(r"pv kept 20,000 findings and dropped ([\d,]+) more", r.stdout)
+        self.assertGreaterEqual(int(m.group(1).replace(",", "")), 1000000 - C.MAX_FINDINGS)
+
+
+class ParentDies(unittest.TestCase):
+    """A reader never outlives the pv that started it."""
+
+    BUDGET = 6
+
+    def test_no_reader_survives_its_parent(self):
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("this platform has no SIGHUP to send")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env.update(HERMETIC_ENV)
+            env["PLAINVOICE_HOME"] = str(Path(tmp) / "voice")
+            run_pv("voice", "init", "--name", "Synthetic", "--summary", "Plain.", env=env)
+            run_pv("rule", "add", "--id", "r-slow", "--title", "Slow", "--statement", "Cut it.", "--kind", "ban",
+                   "--severity", "warn", "--scope", "sentence", "--flags", "", "--pattern", "(a+)+$", env=env)
+            run_pv("dials", "set", "limits.check_seconds", str(self.BUDGET), env=env)
+            draft = Path(tmp) / "d.md"
+            draft.write_text("Plain words open the draft.\n\n" + STUCK + "\n", encoding="utf-8")
+            for mode in ("", "subprocess", "subprocess,no-pdeathsig"):
+                for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
+                    with self.subTest(mode=mode, signal=sig.name):
+                        p = subprocess.Popen([sys.executable, str(PV), "check", str(draft)],
+                                             env=dict(env, PV_WORKER=mode), stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+                        kids = []
+                        deadline = time.monotonic() + 10
+                        while not kids and time.monotonic() < deadline:
+                            time.sleep(0.1)
+                            kids = children(p.pid)
+                        self.assertTrue(kids, "pv started no reader")
+                        time.sleep(1.0)  # the reader is now inside the slow pattern
+                        p.send_signal(sig)
+                        p.wait()
+                        killed = time.monotonic()
+                        while any(alive(k) for k in kids) and time.monotonic() < killed + self.BUDGET + 3:
+                            time.sleep(0.1)
+                        self.assertFalse([k for k in kids if alive(k)], "a reader outlived pv")
+
+
+class HabitReads(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        # The cache stays the suite's own, so this process and every pv it runs see the same one.
+        self.env = {"PLAINVOICE_HOME": str(self.dir / "voice")}
+        self.store = Store(self.dir / "voice")
+        self.store.init("Synthetic", summary="Plain.")
+        self.store.rule_add(dict(SLOW_RULE, patterns=[{"regex": "(a+)+$", "flags": "", "note": ""}]))
+        self.store.dial_set("limits.check_seconds", 2)
+        self.add("good.md", L + "\n")
+        self.add("stuck.md", "A line of my own.\n\n" + STUCK + "\n")
+        self.draft = self.dir / "d.md"
+        self.draft.write_text(L2 + "\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, name, text):
+        f = self.dir / name
+        f.write_text(text, encoding="utf-8")
+        self.store.corpus_add(f, "own-hand", "general")
+
+    def test_a_corpus_file_that_cannot_be_read_is_named_and_left_out(self):
+        note = "corpus file stuck.md could not be read in 2 seconds and is left out of the habits"
+        started = time.monotonic()
+        r = run_pv("check", self.draft, "--json", env=self.env)
+        first = time.monotonic() - started
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("pv: " + note, r.stderr)
+        self.assertEqual(r.stderr.count(note), 1)
+        self.assertIn(note, json.loads(r.stdout)["warnings"])
+        self.assertGreater(first, 2)
+        # The outcome is cached per file, so the next check does not wait for the file again. It names the
+        # file as a warning, which only the cache gives.
+        started = time.monotonic()
+        r = run_pv("check", self.draft, "--json", env=self.env)
+        self.assertLess(time.monotonic() - started, first - 1)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pv: warning: " + note, r.stderr)
+        self.assertIn(note, json.loads(r.stdout)["warnings"])
+        show = run_pv("voice", "show", env=self.env)
+        self.assertIn("left out: " + note, show.stdout)
+        js = json.loads(run_pv("voice", "show", "--json", env=self.env).stdout)
+        self.assertEqual(js["left_out"], [{"file": "stuck.md", "note": note}])
+        listing = run_pv("corpus", "list", env=self.env)
+        self.assertIn("stuck.md  own-hand, general, 8 words, left out of the habits", listing.stdout)
+        files = json.loads(run_pv("corpus", "list", "--json", env=self.env).stdout)["files"]
+        self.assertEqual([f.get("left_out") for f in files], [None, note])
+
+    def test_a_read_that_fails_is_left_out_with_its_reason(self):
+        real = Store._profile_file
+
+        def broken(text, *a):
+            if "Third" in text:
+                raise KeyError("boom")
+            return real(text, *a)
+        with mock.patch.object(Store, "_profile_file", staticmethod(broken)):
+            notes = self.store.habit_notes()
+        self.assertEqual(notes, ["corpus file stuck.md could not be read (KeyError: 'boom') and is left out of "
+                                 "the habits"])
+        self.assertEqual(self.store.habit_profile()["files"], 1)
+
+    def test_the_corpus_reads_stay_under_the_command_limit(self):
+        for k in range(4):
+            self.add("stuck%d.md" % k, "Line %d of mine.\n\n%s\n" % (k, STUCK))
+        self.store.dial_set("limits.command_seconds", 5)
+        names = ["stuck.md"] + ["stuck%d.md" % k for k in range(4)]
+        started = time.monotonic()
+        r = run_pv("check", self.draft, env=self.env)
+        self.assertLess(time.monotonic() - started, 5 + 2)
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("ran out", r.stderr)
+        self.assertNotIn("U-TIMEOUT", r.stdout)  # the draft itself was read
+        for name in names:
+            self.assertTrue(re.search(r"^pv: corpus file %s (could not be read in (2|the \d\.\d) seconds"
+                                      r"( the command had left)? and is left out of the habits|is left out of the "
+                                      r"habits because the command's 5 seconds \(limits.command_seconds\) were "
+                                      r"nearly spent)$" % re.escape(name), r.stderr, re.M), r.stderr)
+        # A file stopped by its whole limit is cached. The others are read again by the next command, which
+        # here has room for all of them.
+        self.store.dial_set("limits.command_seconds", 30)
+        started = time.monotonic()
+        r = run_pv("check", self.draft, env=self.env)
+        self.assertLess(time.monotonic() - started, 30 + 2)
+        self.assertNotIn("nearly spent", r.stderr)
+        notes = ["corpus file %s could not be read in 2 seconds and is left out of the habits" % n for n in names]
+        js = json.loads(run_pv("voice", "show", "--json", env=self.env).stdout)
+        self.assertEqual(sorted(x["note"] for x in js["left_out"]), sorted(notes))
+
+
+class ReadCodesAreNoCatch(unittest.TestCase):
+    def test_teach_and_eval_do_not_count_a_read_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Store(Path(tmp) / "voice")
+            s.init("Synthetic", summary="Plain.")
+            s.rule_add(dict(SLOW_RULE, patterns=[{"regex": "(a+)+$", "flags": "", "note": ""}]))
+            with mock.patch.object(C, "DEFAULT_BOUNDED", True):
+                with mock.patch.object(C, "check_seconds", lambda dials=None: 2):
+                    res = C.check_with_voice(STUCK, s)
+                    self.assertIn("U-TIMEOUT", [f["code"] for f in res.findings])
+                    codes = {f["code"] for f in isolated_findings(STUCK, s)}
+                    cap = compute_capture(s, STUCK)
+            self.assertEqual(codes & set(detect.READ_CODES), set())
+            self.assertEqual(sorted(codes), cap["check_codes"])
+            self.assertEqual(cap["check_caught"], bool(codes))
+        self.assertEqual(set(detect.READ_CODES), {"U-TIMEOUT", "U-ERROR", "U-TOOLONG", "U-FLOOD"})
+
+
+ABBREVIATIONS = ("etc. No. Ave. Inc. Ltd. Co. Corp. min. est. p. ed. tel. Ph.D. Tab. Chap. e.g. i.e. vs. Dr. "
+                 "Mr. Mrs. Ms. St. Mt. Jr. Sr. approx. dept. fig. Fig. vol. Vol. pp. cf. al. Jan. Feb. Aug. "
+                 "Sept. Oct. Nov. Dec. Mon. Tue. a.m. p.m. U.S. Prof. Gen. Col. Rev. Sgt. Capt. ft. lb. oz. "
+                 "hr. misc. ref.").split()
+
+
+class SoftWraps(unittest.TestCase):
+    WIDTHS = range(20, 100, 5)
+
+    @staticmethod
+    def paragraphs():
+        text = (FIXTURES / "wrapped_honest.txt").read_text(encoding="utf-8")
+        return [b.strip() for b in text.split("\n\n") if b.strip() and not b.lstrip().startswith("#")]
+
+    def test_forty_honest_paragraphs_at_sixteen_widths(self):
+        paras = self.paragraphs()
+        self.assertEqual((len(paras), len(self.WIDTHS)), (40, 16))
+        false = []
+        for p in paras:
+            want = [u.text for u in S.segment(p).units]
+            for w in self.WIDTHS:
+                wrapped = textwrap.fill(p, w, break_long_words=False, break_on_hyphens=False)
+                got = [u.text for u in S.segment(wrapped).units]
+                if got != want:
+                    false.append((w, p[:40], len(got) - len(want)))
+        self.assertEqual(false, [])
+
+    def test_an_abbreviation_at_the_end_of_a_wrapped_line(self):
+        self.assertGreaterEqual(len(ABBREVIATIONS), 58)
+        split = []
+        for abbr in ABBREVIATIONS:
+            head = "The note we kept lists the parts by " + abbr
+            p = head + " and the rest of this sentence goes on for a while longer. Then one more follows."
+            want = len(S.segment(p).units)
+            wrapped = textwrap.fill(p, len(head), break_long_words=False, break_on_hyphens=False)
+            self.assertTrue(wrapped.split("\n")[0].endswith(abbr), wrapped)
+            if len(S.segment(wrapped).units) != want:
+                split.append(abbr)
+        self.assertEqual(split, [])
+
+    def test_the_reviewers_two_lines(self):
+        for text in ("hinges, brackets, etc.\nin bulk crates.", "Fifth Ave.\nand Main St."):
+            with self.subTest(text=text):
+                self.assertEqual(len(S.segment(text).units), 1)
+
+    def test_one_sentence_per_line_still_splits(self):
+        doc = S.segment("The build passed on the first try.\nthen the deploy went out.\nwhy did it work?\nno one knows")
+        self.assertEqual(len(doc.units), 4)
+        lines = ["the parser reads every line and writes it out to the log."] * 2000
+        self.assertEqual(len(S.segment("\n".join(lines)).units), 2000)
+        varied = "\n".join(("the parser reads every line." if k % 2 else "then it writes the log out to disk.")
+                           for k in range(1400))
+        self.assertEqual(len(S.segment(varied).units), 1400)
+
+    def test_a_huge_hard_wrapped_lowercase_paragraph_splits_or_blocks(self):
+        words = ("the parser reads every line and writes it out. then it stops and waits for more input "
+                 "from the queue. ") * 1050
+        para = textwrap.fill(words.strip(), 72)
+        self.assertGreater(len(para.split()), 16000)
+        res = check_text(para)
+        many = len(res.doc.units) > 100
+        blocked = any(f["code"] == "U-TOOLONG" and f["severity"] == "block" for f in res.findings)
+        self.assertTrue(many or blocked)
+
+
+class TriadParse(unittest.TestCase):
+    OLD = re.compile(r"^(?P<a>[^,;:]+?),\s+(?P<b>[^,;:]+?),?\s+(?:and|or)\s+(?P<c>[^,;:]+)$")
+
+    def test_the_parse_is_the_old_match(self):
+        rnd = random.Random(11)
+        toks = ["a", "b", "x", "and", "or", "an", "o", " ", "  ", "   ", ", ", ",", ";", ":", "\t", "\n", "ands",
+                " and ", " or ", " ", ",  ", "and ", " or"]
+        matched = 0
+        for _ in range(40000):
+            s = "".join(rnd.choice(toks) for _ in range(rnd.randint(1, 14)))
+            m = self.OLD.match(s)
+            want = (m.group("a"), m.group("b"), m.group("c")) if m else None
+            self.assertEqual(detect.triad_parts(s), want, repr(s))
+            matched += bool(m)
+        self.assertGreater(matched, 500)
+
+    def test_it_is_linear(self):
+        text = ("Alpha, beta and gamma and delta" + " and x" * 4000)[:20000] + ","
+        t = time.process_time()
+        detect.triad_parts(text)
+        self.assertLess(time.process_time() - t, 0.1)
+        self.assertEqual(detect.triad_parts("The service owns its data, exposes an API and publishes events"),
+                         ("The service owns its data", "exposes an API", "publishes events"))
+
+
+def _reference_count_words(text):
+    """count_words as it was before it became two regex scans."""
+    n = 0
+    for t in S.RE_WORD_PIECE.findall(text):
+        if len(t) == 1 and S.RE_ANY_CJK.match(t):
+            n += 1
+        elif any(c.isalnum() or c in S.PLACEHOLDERS for c in t):
+            n += 1
+    return n
+
+
+def _reference_mask_inline(seg, base, doc):
+    """segment._mask_inline as it was before each pattern got its character test."""
+    seg = S._sub_same_len(S.RE_ESCAPE, seg, lambda m: " ")
+    chars = list(seg)
+    for a, b, _, _ in S.code_spans(seg):
+        chars[a:b] = S.CODE_CH * (b - a)
+    seg = "".join(chars)
+
+    def url(m):
+        doc.url_spans.append((base + m.start(), base + m.end()))
+        return S.URL_CH * len(m.group(0))
+    seg = S._sub_same_len(S.RE_AUTOLINK, seg, url)
+
+    def link(m):
+        return " " * len(m.group(1)) + m.group(2) + " " * len(m.group(3))
+    seg = S._sub_same_len(S.RE_LINK, seg, link)
+    seg = S._sub_same_len(S.RE_REFLINK, seg, link)
+    seg = S._sub_same_len(S.RE_FOOTREF, seg, lambda m: " " * len(m.group(0)))
+
+    def bare_url(m):
+        t = m.group(0)
+        keep = len(t.rstrip(".,;:!?)"))
+        opened, closed = t.count("(", 0, keep), t.count(")", 0, keep)
+        while keep < len(t) and t[keep] == ")" and opened > closed:
+            keep += 1
+            closed += 1
+        doc.url_spans.append((base + m.start(), base + m.start() + keep))
+        return S.URL_CH * keep + t[keep:]
+    seg = S._sub_same_len(S.RE_URL, seg, bare_url)
+    seg = S._sub_same_len(S.RE_EMAIL, seg, bare_url)
+    seg = S._sub_same_len(S.RE_DOMAIN, seg, bare_url)
+    seg = S._sub_same_len(S.RE_HTML_TAG, seg, lambda m: " " * len(m.group(0)))
+    seg = S._sub_same_len(S.RE_EMPH, seg, lambda m: " " * len(m.group(0)))
+    return seg.translate(S.QUOTE_MARKS)
+
+
+MARKDOWN = ["word", "Word.", " ", "  ", "\n", "\n\n", "*", "**", "_", "__", "~~", "`", "``", "\\", "\\*", "<", ">",
+            "<b>", "</b>", "[", "]", "(", ")", "[l](http://x.org)", "[r][1]", "[^n]", "https://a.b/c", "www.ex.com",
+            "a@b.co", "x.com", ".", "@", "://", "- ", "1. ", "# ", "> ", "| a | b |\n|---|---|\n", "```\n", "\u2019",
+            "\u201c", "\u2014", "e.g. ", "\t", "\u6f22", "\u3001", "\ue000", "\u00e9", "\u0661", "\u00b2", "'"]
+
+
+class FasterReads(unittest.TestCase):
+    """The shortcuts that made the reads faster give exactly what the plain code gave."""
+
+    def test_count_words(self):
+        rnd = random.Random(5)
+        for _ in range(20000):
+            t = "".join(rnd.choice(MARKDOWN) for _ in range(rnd.randint(0, 12)))
+            self.assertEqual(S.count_words(t), _reference_count_words(t), repr(t))
+        self.assertEqual(S.count_words("\u2014" * 20000 + " a"), 1)
+
+    def test_the_inline_mask(self):
+        rnd = random.Random(6)
+        texts = [(FIXTURES / n).read_text(encoding="utf-8") for n in ("bad_draft.md", "wrapped_honest.txt")]
+        texts += ["".join(rnd.choice(MARKDOWN) for _ in range(rnd.randint(1, 80))) for _ in range(1500)]
+        for t in texts:
+            got = S.segment(t)
+            with mock.patch.object(S, "_mask_inline", _reference_mask_inline):
+                want = S.segment(t)
+            self.assertEqual(got.masked, want.masked, repr(t[:80]))
+            self.assertEqual(got.url_spans, want.url_spans)
+            self.assertEqual([(u.start, u.end, u.words) for u in got.units],
+                             [(u.start, u.end, u.words) for u in want.units])
+
+    def test_required_any(self):
+        for pattern, lits in (("seamless(?:ly)?", ("seamless",)), ("delve|delving", ("delv",)),
+                              ("(?:a )?(?:solid|strong) basis", (" basis",)),
+                              ("(?:smooth|seamless) ride", (" ride",)),
+                              ("(?:wealth|treasure trove) of", ("treasure trove", "wealth")),
+                              ("a|bc", ()), ("x+", ()), ("(?:ab)*cd", ())):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(detect.required_any(pattern, re.I), lits)
+
+    def test_a_machine_entry_read_near_its_literals_finds_what_a_full_scan_finds(self):
+        lex = detect.load_lexicon()
+        rnd = random.Random(7)
+        words = sorted({w for src in lex.machine_src for w in re.findall(r"[a-z']+", src.lower()) if len(w) > 1})
+        glue = [" ", " ", "  ", "\n", "\n\n", "-", "'", ", ", ". ", "\ue000", "s ", "ing ", "x", "\u212a"]
+        texts = [(FIXTURES / "bad_draft.md").read_text(encoding="utf-8")]
+        for _ in range(60):
+            parts = [rnd.choice(words) + rnd.choice(glue) for _ in range(rnd.randint(5, 300))]
+            texts.append("".join(p.upper() if rnd.random() < 0.1 else p for p in parts))
+        texts.append(texts[-1].replace("s", "\u017f").replace("i", "\u0131"))
+        found = 0
+        for t in texts:
+            folded = t.lower() if detect.plain_lower(t, t.lower()) else None
+            for k, (rx, _) in enumerate(lex.machine):
+                lits, window = lex.machine_need(k)
+                if not window:
+                    continue
+                want = [m.span(1) for m in rx.finditer(t)]
+                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, folded)], want,
+                                 rx.pattern)
+                self.assertEqual([m.span(1) for m in detect.windowed_finditer(rx, t, lits, window, None)], want)
+                found += len(want)
+        self.assertGreater(found, 300)
+
+
+if __name__ == "__main__":
+    unittest.main()

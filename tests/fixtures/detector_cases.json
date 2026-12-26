@@ -717,6 +717,32 @@
         "Third aaaaaaaaaab line.",
         "{FILL}\n\n{L2}"
       ]
+    },
+    "U-ERROR": {
+      "crash_on": "CRASH",
+      "pos": [
+        "The reader stops at CRASH here.",
+        "{L}\n\nIt broke — badly, then CRASH.",
+        "- one item\n- CRASH item"
+      ],
+      "neg": [
+        "{L}",
+        "The reader reads crash as a plain word.",
+        "{FILL}\n\n{L2}"
+      ]
+    },
+    "U-FLOOD": {
+      "max_findings": 3,
+      "pos": [
+        "It broke — badly — again — and — more.",
+        "A — b.\n\nC — d.\n\nE — f.\n\nG — h.",
+        "- one — a\n- two — b\n- three — c\n- four — d\n- five — e"
+      ],
+      "neg": [
+        "{L}\n\n{L2}",
+        "{L} — {L2}",
+        "{FILL}"
+      ]
     }
   }
 }

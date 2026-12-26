@@ -202,7 +202,7 @@ class Cache(Voice):
     def test_profile_is_cached_on_disk_and_follows_the_corpus(self):
         self.add("boiler.md", LexiconHabits.CORPUS)
         first = self.store.habit_profile()
-        files = list(cache_dir().glob("habits-*.json"))
+        files = list(cache_dir().glob("habits-*/*.json"))
         self.assertTrue(files)
         again = subprocess.run([sys.executable, "-c",
                                 "import sys; sys.path.insert(0, %r); from plainvoice.voice import Store; "

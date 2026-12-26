@@ -30,6 +30,7 @@ SCOPES = ("sentence", "paragraph", "piece")
 ORIGINS = ("author", "default")
 NO_LABEL = "(none)"
 LIMIT_SECONDS = (2, 120)  # the range of limits.check_seconds
+COMMAND_LIMIT_SECONDS = (5, 600)  # the range of limits.command_seconds
 
 RE_SLUG_GAP = re.compile(r"[^a-z0-9]+")
 RE_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -198,6 +199,13 @@ def _empty_profile():
             "phrases": {"L-MACHINE": {}, "L-SIGNPOST": {}}}
 
 
+def _left_out(note):
+    part = _empty_profile()
+    part["paras"] = {}
+    part["left_out"] = note
+    return part
+
+
 def _add_profile(into, part, sign=1):
     """Add one habit part into another, or take it away with sign=-1."""
     for k in ("words", "sentences", "triads", "vtriads"):
@@ -226,21 +234,27 @@ def normalize_space(text):
 
 
 def isolated_findings(text, store, habits=True):
-    """Findings on text checked on its own, minus codes that only fire on a lone line."""
+    """Findings on text checked on its own, minus codes that only fire on a lone line.
+
+    Findings about the read itself (detect.READ_CODES) are left out here and
+    in context_findings, so a read that failed never counts as a catch.
+    """
     from .check import check_with_voice
     res = check_with_voice(text, store, habits=habits)
-    return [f for f in res.findings if f["code"] not in ISOLATION_ARTIFACTS]
+    return [f for f in res.findings if f["code"] not in ISOLATION_ARTIFACTS and f["code"] not in detect.READ_CODES]
 
 
 def context_findings(draft_text, text, store, habits=True):
     """Findings in a draft that overlap the given text, or None if it is not there."""
     from .check import check_with_voice
     from .segment import find_span
-    span = find_span(draft_text, text)
+    from .bound import run_read
+    span = run_read("the draft", find_span, draft_text, text)
     if span is None:
         return None, None
     res = check_with_voice(draft_text, store, habits=habits)
-    return [f for f in res.findings if f["start"] < span[1] and f["end"] > span[0]], span
+    return [f for f in res.findings if f["start"] < span[1] and f["end"] > span[0]
+            and f["code"] not in detect.READ_CODES], span
 
 
 def compute_capture(store, text, draft_path=None, at=None, mode=None):
@@ -871,78 +885,144 @@ class Store:
         sentences, for the file and for each of its blocks under "paras" (a
         paragraph, a list item, a quote). Parts add up, so a profile that leaves
         a file or one paragraph out is cheap.
-        Cached in memory and on disk (see cache_dir), keyed on the corpus, the
-        rules, the dials and the code, so a change to any of them recomputes it.
+        Each file is one read under limits.check_seconds, or what
+        bound.read_budget leaves when the command is nearly spent. A file
+        whose read runs out of time or fails adds nothing. Its part says why
+        under "left_out" (habit_notes lists them). So does the part of a file
+        the command had no time left to read.
+        Cached in memory and on disk per file (see cache_dir), keyed on the
+        file's text, the rules, the dials and the code. A change to any of
+        them recomputes that file. A file that ran out of its whole limit or
+        failed costs its time once; one cut short by the command's limit, or
+        not read at all, is read again by the next command.
         """
-        h = hashlib.sha256()
-        for part in (code_sha().encode("ascii"), self.corpus_sha().encode("ascii"),
-                     self.rules_file.read_bytes() if self.rules_file.exists() else b"",
-                     self.dials_file.read_bytes() if self.dials_file.exists() else b""):
-            h.update(part + b"\0")
-        key = h.hexdigest()
+        base = self._habit_base()
+        key = hashlib.sha256((base + self.corpus_sha()).encode("ascii")).hexdigest()
         if key in _HABIT_CACHE:
             return _HABIT_CACHE[key]
+        from . import bound
         texts = self.corpus_texts()
-        disk = cache_dir() / ("habits-%s.json" % hashlib.sha256(
-            str(self.path.resolve()).encode("utf-8")).hexdigest()[:16])
-        try:
-            cached = json.loads(disk.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            cached = None
-        if isinstance(cached, dict) and cached.get("key") == key:
-            by_file = cached.get("parts", {})
-            if all(e["file"] in by_file for e, _ in texts):
-                parts = [(e, t, by_file[e["file"]]) for e, t in texts]
-                _HABIT_CACHE[key] = parts
-                return parts
-        from . import check as C
-        from .detect import Ctx, metric_sentences, triads
-        dials, rules = self.dials_override(), self.rules()
-        merged = C.deep_merge(C.default_dials(), dials)
-        read = C.check_text_bounded if C.DEFAULT_BOUNDED else C.check_text
-        parts = []
+        cdir = self._habit_dir()
+        parts, keys = [], set()
+        settings = None
         for e, text in texts:
-            res = read(text, dials=dials, rules=rules, include_quotes=True)
-            doc = res.doc
-            if doc is None:
-                # The read ran out of time, so the file adds nothing to the habits. The empty part is
-                # cached so the next check does not wait for it again.
-                part = _empty_profile()
-                part["paras"] = {}
-                part["timed_out"] = True
-                parts.append((e, text, part))
-                continue
-            paras = {}
-
-            def sub(pid):
-                return paras.setdefault(str(pid), _empty_profile())
-            for u in doc.units:
-                sub(u.para)["words"] += u.words
-            for u in metric_sentences(doc):
-                sub(u.para)["sentences"] += 1
-            for kind, start, _, _ in triads(Ctx(doc, merged, include_quotes=True)):
-                if kind == "list":
-                    sub(para_at(doc, start))["triads"] += 1
-                elif kind == "verbs":
-                    sub(para_at(doc, start))["vtriads"] += 1
-            for h in res.hits:
-                sp = sub(para_at(doc, h.start))
-                sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
-                if h.code in sp["phrases"] and h.key:
-                    bucket = sp["phrases"][h.code]
-                    bucket[h.key] = bucket.get(h.key, 0) + 1
-            part = _empty_profile()
-            for sp in paras.values():
-                _add_profile(part, sp)
-            part["paras"] = paras
+            fkey = self._habit_key(base, text)
+            keys.add(fkey + ".json")
+            try:
+                part = json.loads((cdir / (fkey + ".json")).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                part = None
+            if not isinstance(part, dict) or "paras" not in part:
+                if settings is None:
+                    settings = self._habit_settings()
+                budget = bound.read_budget()
+                if budget == 0:
+                    # Not the file's doing, so not cached; the next command reads it.
+                    part = _left_out("corpus file %s is left out of the habits because the command's %g seconds "
+                                     "(limits.command_seconds) were nearly spent"
+                                     % (e["file"], bound.command_seconds()))
+                    bound.note_failure(part["left_out"])
+                    parts.append((e, text, part))
+                    continue
+                label = "corpus file %s" % e["file"]
+                r = bound.Read(label, budget)
+                try:
+                    with r:
+                        part = self._profile_file(text, *settings)
+                except Exception as ex:  # noqa: BLE001, one bad file must not take the habits down
+                    part = _left_out("corpus file %s could not be read (%s: %s) and is left out of the habits"
+                                     % (e["file"], type(ex).__name__, ex))
+                    bound.note_failure(part["left_out"])
+                keep = True
+                if r.timed_out:
+                    part = _left_out("corpus file %s could not be read %s and is left out of the habits"
+                                     % (e["file"], r.within()))
+                    bound.note_failure(part["left_out"])
+                    # A read cut short by the command's limit may finish with the whole of limits.check_seconds.
+                    keep = budget is None or budget >= bound.check_limit()
+                if keep:
+                    try:
+                        atomic_write(cdir / (fkey + ".json"), json.dumps(part))
+                    except OSError:
+                        pass  # a cache that cannot be written only costs time
             parts.append((e, text, part))
         _HABIT_CACHE[key] = parts
         try:
-            atomic_write(disk, json.dumps({"schema": "plainvoice.habits.v1", "key": key,
-                                           "parts": {e["file"]: p for e, _, p in parts}}))
+            for old in cdir.glob("*.json"):
+                if old.name not in keys:
+                    old.unlink()
         except OSError:
-            pass  # a cache that cannot be written only costs time
+            pass
         return parts
+
+    def _habit_base(self):
+        h = hashlib.sha256()
+        for part in (code_sha().encode("ascii"), self.rules_file.read_bytes() if self.rules_file.exists() else b"",
+                     self.dials_file.read_bytes() if self.dials_file.exists() else b""):
+            h.update(part + b"\0")
+        return h.hexdigest()
+
+    @staticmethod
+    def _habit_key(base, text):
+        return hashlib.sha256((base + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest())
+                              .encode("ascii")).hexdigest()
+
+    def _habit_dir(self):
+        return cache_dir() / ("habits-%s" % hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:16])
+
+    def _habit_settings(self):
+        from . import check as C
+        dials, rules = self.dials_override(), self.rules()
+        return dials, rules, C.deep_merge(C.default_dials(), dials)
+
+    @staticmethod
+    def _profile_file(text, dials, rules, merged):
+        from . import check as C
+        from .detect import Ctx, metric_sentences, triads
+        res = C.check_text(text, dials=dials, rules=rules, include_quotes=True)
+        doc = res.doc
+        paras = {}
+
+        def sub(pid):
+            return paras.setdefault(str(pid), _empty_profile())
+        for u in doc.units:
+            sub(u.para)["words"] += u.words
+        for u in metric_sentences(doc):
+            sub(u.para)["sentences"] += 1
+        for kind, start, _, _ in triads(Ctx(doc, merged, include_quotes=True)):
+            if kind == "list":
+                sub(para_at(doc, start))["triads"] += 1
+            elif kind == "verbs":
+                sub(para_at(doc, start))["vtriads"] += 1
+        for h in res.hits:
+            sp = sub(para_at(doc, h.start))
+            sp["codes"][h.code] = sp["codes"].get(h.code, 0) + 1
+            if h.code in sp["phrases"] and h.key:
+                bucket = sp["phrases"][h.code]
+                bucket[h.key] = bucket.get(h.key, 0) + 1
+        part = _empty_profile()
+        for sp in paras.values():
+            _add_profile(part, sp)
+        part["paras"] = paras
+        return part
+
+    def habit_notes(self):
+        """One line for each corpus file left out of the habits, saying why."""
+        return [p["left_out"] for _, _, p in self.habit_parts() if p.get("left_out")]
+
+    def habit_left_out(self):
+        """{file: note} for the corpus files the cached habits left out, without reading any file."""
+        base = self._habit_base()
+        cdir = self._habit_dir()
+        out = {}
+        for e, text in self.corpus_texts():
+            try:
+                part = json.loads((cdir / (self._habit_key(base, text) + ".json")).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(part, dict) and part.get("left_out"):
+                out[e["file"]] = part["left_out"]
+        return out
 
     def habit_profile(self, leave_out=None, leave_para=None):
         """What the author's own confirmed corpus does, for corpus-aware severity.
@@ -957,7 +1037,7 @@ class Store:
         prof = _empty_profile()
         prof["files"] = 0
         for e, text, part in self.habit_parts():
-            if probe and (e["file"] == leave_out or probe in normalize_space(text)):
+            if part.get("left_out") or (probe and (e["file"] == leave_out or probe in normalize_space(text))):
                 continue
             prof["files"] += 1
             _add_profile(prof, part)
@@ -971,7 +1051,8 @@ class Store:
         from . import metrics as M
         from .segment import segment
         sw = self.dials().get("rhythm", {}).get("short_words", 8)
-        docs = [segment(text) for _, text in self.corpus_texts()]
+        from .bound import run_read
+        docs = [run_read("corpus file %s" % e["file"], segment, text) for e, text in self.corpus_texts()]
         values = M.compute_docs(docs, sw)
         out = {"schema": SCHEMA_METRICS, "corpus_sha": self.corpus_sha(), "computed_at": now(),
                "n_files": len(docs), "short_words": sw, "metrics": values}
@@ -1269,6 +1350,10 @@ def validate_dials(merged, raw=None):
     lo, hi = LIMIT_SECONDS
     if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not lo <= secs <= hi:
         errs.append("dial limits.check_seconds must be a number from %d to %d" % (lo, hi))
+    secs = merged.get("limits", {}).get("command_seconds")
+    lo, hi = COMMAND_LIMIT_SECONDS
+    if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not lo <= secs <= hi:
+        errs.append("dial limits.command_seconds must be a number from %d to %d" % (lo, hi))
     ext = merged.get("external", {})
     if not isinstance(ext.get("enabled"), bool):
         errs.append("dial external.enabled must be true or false")
