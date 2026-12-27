@@ -1,6 +1,6 @@
 ---
 name: calibrate
-description: Build or extend the author's voice through conversation, one exchange at a time. Takes the author's own samples, adds the answers from a short debate where the samples are few or miss a kind of passage, measures them, turns confirmed habits into rules, runs a contrast exercise against machine prose and settles the floor dials. Stores everything as data in the voice store.
+description: Build or extend the author's voice through conversation, one exchange at a time. Takes the author's own samples, adds the answers from a debate where the samples are few or miss a kind of passage, measures them, turns confirmed habits into rules, runs a contrast exercise against machine prose and settles the floor dials. Stores everything as data in the voice store.
 argument-hint: "[optional path to samples or a source directory]"
 disable-model-invocation: true
 ---
@@ -72,13 +72,14 @@ When the intake is done, ask what the next piece or two will be and who reads th
 ```
 pv voice show
 pv corpus list
+pv voice metrics
 ```
 
-The `corpus:` line of `pv voice show` gives the total words. `pv corpus list` gives each file's register and words. pv cannot tell what kind of passage a file holds, so read the files and judge it yourself, such as steps to follow, a story of something that happened, an argument against a position, an opinion with some heat in it or a pitch.
+The `corpus:` line of `pv voice show` gives the total words and the `sentences` line of `pv voice metrics` the total sentences. `pv corpus list` gives each file's register and words. pv cannot tell what kind of passage a file holds, so read the files and judge it yourself, such as steps to follow, a story of something that happened, an argument against a position, an opinion with some heat in it or a pitch.
 
-Under 1,200 words in total the corpus is thin. At a typical 20 words a sentence that is about 60 sentences, the size under which `pv voice metrics` labels the metrics low-confidence. A kind of passage the next pieces need is a blind spot when the corpus holds under 300 words of it. That is about three paragraphs, the fewest that show how the author opens, carries and closes that kind of passage. When the author cannot yet say what they will write, every kind in the table of [debate.md](debate.md) counts as needed. An empty corpus is all blind spots.
+The corpus is thin under 60 sentences, the size under which `pv voice metrics` prints "Low confidence". It is thin under 1,200 words as well, which is about 60 sentences at a typical 20 words each. Either line alone makes it thin, so a few long sentences still count as a thin corpus. A kind of passage the next pieces need is a blind spot when the corpus holds under 300 words of it. That is about three paragraphs, the fewest that show how the author opens, carries and closes that kind of passage. When the author cannot yet say what they will write, every kind in the table of [debate.md](debate.md) counts as needed. An empty corpus is all blind spots.
 
-Name each blind spot plainly with what you read, such as "three how-to posts with 900 words between them and nothing where you argue a point". Say which kinds are your own reading of the files. When the corpus is thin or has a blind spot, offer a short debate aimed at those gaps and follow [debate.md](debate.md) for how to run it, how each answer is stored and what to say when it ends. The author may decline. The author may also ask for the debate on any corpus, which is how a later run continues one.
+Name each blind spot plainly with what you read, such as "three how-to posts with 900 words between them and nothing where you argue a point". Say which kinds are your own reading of the files. When the corpus is thin or has a blind spot, offer a debate aimed at those gaps and follow [debate.md](debate.md) for how to run it, how each answer is stored and what to say when it ends. The author may decline. The author may also ask for the debate on any corpus, which is how a later run continues one.
 
 ## 3. Measure
 

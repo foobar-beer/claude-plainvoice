@@ -1,12 +1,12 @@
 # Calibration debate
 
-The voice has to carry every kind of passage the author will write with it. When the corpus holds little of the author's text, or nothing of a kind their next pieces need, a short conversation fills the gap with their own prose. You talk with them about their field the way an interested peer who half disagrees would. People write most like themselves when they are busy making a point, so your job is to keep them interested in the point. The answers they confirm go into the corpus as samples of their voice.
+The voice has to carry every kind of passage the author will write with it. When the corpus holds little of the author's text, or nothing of a kind their next pieces need, a conversation fills the gap with their own prose. You talk with them about their field the way an interested peer who half disagrees would. People write most like themselves when they are busy making a point, so your job is to keep them interested in the point. The answers they confirm go into the corpus as samples of their voice.
 
 ## Say what will happen
 
-Tell the author openly what is about to happen and why before they agree. It takes about ten minutes and covers three to five subjects from their field. You will mostly talk with them about those subjects, offer a take of your own now and then and push back on theirs. Some of it will seem to have little to do with writing. That is deliberate, since people write most like themselves when they are thinking about the subject and not about the prose. Every answer of a few sentences is shown back to them afterward. It becomes a sample of their voice only on their yes. They may edit or drop any of them.
+Tell the author openly what is about to happen and why before they agree. Give the time as an honest estimate, since it depends on how many gaps there are. One missing kind takes about ten minutes and several take longer. You will mostly talk with them about subjects from their field, offer a take of your own now and then and push back on theirs. They can pause or stop whenever they like. A pause loses nothing, since a later run picks up what is still missing. Some of it will seem to have little to do with writing. That is deliberate, since people write most like themselves when they are thinking about the subject and not about the prose. Every answer of a few sentences is shown back to them afterward. It becomes a sample of their voice only on their yes. They may edit or drop any of them.
 
-Ask them to answer in the language they publish in, in full sentences, the way they would answer a reader who asked. When that language is not the one `pv voice show` prints for the voice, say so before the first subject and ask which language the voice is for.
+Ask them to answer in the language they publish in, in full sentences, the way they would answer a reader who asked. When that language is not the one `pv voice show` prints for the voice, say so before the first subject and ask which language the voice is for. When it is the voice's language, run the debate in it. When the voice is for the other language and holds no samples yet, set `language` in `<voice>/voice.json` to that language's tag, such as `de-DE`, with the Edit tool and run `pv voice validate`. When it already holds samples in a different language, keep to one language per voice so the metrics never mix two. Tell the author that a voice for the other language needs one of its own, such as a project voice made with `pv voice init --project`. pv keeps the language as a label that none of its checks read. Many of its detectors match English wording, so on another language they catch less. Tell the author that too.
 
 When the author declines, go on to step 3 of the skill.
 
@@ -22,22 +22,26 @@ The blind spots named in step 2 decide what you talk about. When the corpus is t
 | opinion | judges something with some heat in it | a tool they stopped using and why, something that recently impressed or annoyed them | `opinion` |
 | pitch | talks someone into something | a thing they recommend to everyone and what they say to a friend who doubts it | `pitch` |
 
-When `pv voice show` already lists a register for one of these kinds, tag with that name instead. The same name always means the same kind of writing.
+When a register for one of these kinds is already in use, tag with that name instead. `pv corpus list` shows the registers the corpus files use, which on a first run is the only place they appear. `pv voice show` lists them once step 3 has described them. The same name always means the same kind of writing.
 
-Every subject comes from what the author has told you they write about and care about. When you know too little to raise one well, ask about that first. Invent no topic of your own. Take the blind spots their next pieces need most before the others. Three to five subjects make a session. Raise a fifth only when the author is clearly enjoying it. A blind spot gets one subject per session, plus a second only when the first drew short answers.
+Every subject comes from what the author has told you they write about and care about. When you know too little to raise one well, ask about that first. Invent no topic of your own. Take the blind spots their next pieces need most before the others. Stay with a kind on fresh subjects until the corpus holds 300 words of it, counting the answers confirmed so far, then go on to the next blind spot. Go on until every kind the next pieces need is covered. Coverage or the author ends the conversation, never a count of subjects or turns.
+
+At natural points, such as after an answer is stored, tell the author where things stand in plain words. Say which kinds are covered, which one you are still after and roughly how much is missing, such as "the story side is covered and the argument side needs about another paragraph or two". Then let them choose to go on, pause or stop. Pausing is always fine and loses nothing, since the next run of calibrate reads the blind spots afresh and picks up what is still missing.
+
+Read the person. When their answers get shorter or they sound tired of a subject, change the subject or offer the pause. Persistence means coming at a gap from another side with a fresh subject or a different move. It never means pressing the same point.
 
 ## Keep them talking
 
 Make one move per exchange and wait for the answer. Most of your moves are statements the author will want to answer, with questions in the minority. People write more and sound more like themselves when they are correcting someone, completing a picture or answering in kind than when they answer a question. These are the kinds of move, each with an invented example for an author who restores old espresso machines. They are kinds to adapt to the person, never a script to run through.
 
-- A take of your own on their field, mild enough to be honest and wrong enough to invite correction. "I would have thought most people just fit a new gasket kit and skip the descaling."
-- Mild disbelief or naivety about something they said, which draws the fuller story. "That can't be the whole reason it kept tripping."
+- A take of your own on their field that looks plausible from outside it and that someone who does the work will likely correct. You can hold it honestly, since you are the outsider. "I would have thought a new gasket kit cures most leaks on an old machine."
+- Plain puzzlement when an answer really leaves something unexplained, said as what you actually do not follow. "I don't follow why it kept tripping once the element was new."
 - A range or a guess for them to correct. "So the strip-down took a weekend, maybe two?"
 - A short take of your own first, a sentence or two, so they answer in kind and at a similar length. "My guess is that a good scan of the original service manual beats any forum thread, even a long one."
 - A detail they dropped in passing, picked up with a remark that there seems to be more to it. "You mentioned the boiler only in passing. That sounds like it has a story behind it."
 - A plain question for the concrete example, when the answer stays general. "Which machine was that?"
 
-After one or two moves on an answer, go on to the next subject. Stop early when the author is clearly done with a subject, for example when they repeat themselves or say that is all there is. When an answer turns into a different kind of passage from the one you aimed at, let it. The tag follows what the answer turned out to be, so a subject aimed at a story that drew an argument is tagged `argument`.
+Follow up while an answer is still growing and move on when it is not. Stop early when the author is clearly done with a subject, for example when they repeat themselves or say that is all there is. When an answer turns into a different kind of passage from the one you aimed at, let it. The tag follows what the answer turned out to be, so a subject aimed at a story that drew an argument is tagged `argument`.
 
 These limits keep the conversation honest.
 
@@ -78,7 +82,7 @@ Show the author the line `pv corpus list` prints for the new file.
 
 ## Close the debate
 
-When the subjects are done or the author stops, read what the corpus now holds.
+When every kind the next pieces need is covered or the author pauses or stops, read what the corpus now holds.
 
 ```
 pv voice show
@@ -91,9 +95,9 @@ Tell the author plainly, with the numbers.
 - The words and sentences in the corpus, from the `corpus:` line of `pv voice show` and the `sentences` line of `pv voice metrics`. Say how many words came from this debate.
 - The kinds of passage now covered, each with its samples and words from `pv corpus list`. When a kind is your own reading of a file and not its tag, say so.
 - The blind spots that remain, by name. That is every kind their next pieces need that still has under 300 words of samples. This is where the voice cannot yet guide the writer.
+- That the debate itself can go on. Say in so many words that running `/plainvoice:calibrate` again offers the debate for whatever is still blind and adds the new answers to what is there. Never leave this out, since it is how the remaining blind spots close.
 - The confidence, in pv's own words. Under 60 sentences `pv voice metrics` prints a line that starts "Low confidence." Quote that line. At this size every habit read from the samples is a guess the author still has to confirm.
 - Real pieces they have typed for readers, added later through calibrate, should outweigh these samples. A piece they chose to write shows the voice at work and a debate answer was written on request.
-- They can continue the debate at any time by running `/plainvoice:calibrate` again. Step 2 reads the blind spots afresh from the corpus, so the next session picks up what is still missing and adds to what is there.
 - Running `/plainvoice:teach` after each piece is what grows the voice. Every line they reject or rewrite becomes data the writer works from.
 
 Then go on to step 3 of the skill.
