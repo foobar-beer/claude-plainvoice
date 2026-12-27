@@ -643,6 +643,29 @@ class TestDraftCheckAgainstPvCheck(HookCase):
                 diffs.append((tool, text, want, got, ctx.splitlines()[0]))
         self.assertEqual(diffs, [])
 
+    def test_block_quote_draft(self):
+        # The draft the fuzz found: pv check reads the quoted block on line 7 as the writer's prose (the brief
+        # quotes none of it), so the hook has to report its findings too.
+        self.make_voice()
+        text = ("# Draft 0\n\nShort. The team shipped it {d} late. Generated with care, and tested. The team shipped "
+                "it {d} late.\n\nShort. `code {d}`\n\n> A quoted line {d} with a dash. The team shipped it {d} late. "
+                "We fixed it. The valve held for a week before it failed. It broke.\n\nIt was not fast, but it was "
+                "right. Very short.\n\nThe team shipped it {d} late. Very short. We leveraged the synergy. "
+                "Short.\n").format(d=EM)
+        p = self.piece("p0", "docs/d0.md", text)
+        ctx = self.context(self.run_hook("draft_check", self.payload("PostToolUse", "Write",
+                                                                     {"file_path": str(p), "content": text})),
+                           "PostToolUse")
+        report = json.loads(helpers.run_pv("check", "--json", str(p), env=self.env(), cwd=str(self.proj)).stdout)
+        want = sorted((f["line"], f["code"]) for f in report["findings"] if f["severity"] in ("block", "warn"))
+        got = sorted((int(m.group(1)), m.group(2)) for m in re.finditer(r"^(?:\* \w+ )?L(\d+) ([A-Z]-[A-Z0-9-]+)",
+                                                                         ctx, re.M))
+        self.assertNotIn("more not shown here", ctx)
+        self.assertIn((7, "F-DASH"), want)
+        self.assertEqual(got, want)
+        self.assertIn("%d block, %d warn, %d candidate" % (report["counts"]["block"], report["counts"]["warn"],
+                                                            report["counts"]["candidate"]), ctx.splitlines()[0])
+
 
 # Finding 3: zsh ------------------------------------------------------------------------------------
 

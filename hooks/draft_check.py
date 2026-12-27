@@ -16,12 +16,12 @@ characters, so one long finding cannot push the others out of the context.
 A draft that is not UTF-8 gets a line saying so. When the hook cannot
 finish within its limits, the context says the edit was not checked.
 
-Text in a > blockquote is exempt from the floor by design, here and in the
-floor guard. The spec says no detector fires inside quoted source blocks
-marked with >. The library reads such a block as someone else's words
-(segment.Doc.prose_units). The cost of that
-rule is that prose put in a blockquote is not checked. The voice reader is
-where a misused quote gets caught.
+The findings are the ones pv check reports for the same draft, because the
+hook makes the call pv check makes (piece.check_for_cli). A > blockquote is
+read the way that call reads it. One that holds a verified quotation of the
+brief stays someone else's words and no detector fires in it. Any other
+blockquote is the writer's prose and every detector reads it. A piece whose
+brief does not pass validation gets the refusal pv check prints.
 """
 
 import time
@@ -176,6 +176,8 @@ NOT_RUN = ("plainvoice could not finish the check of %s within its limit (%s), s
            "check %s for the findings.")
 NOT_UTF8 = ("plainvoice could not check %s (piece %s): the file is not UTF-8 text, so pv check and the gate refuse "
             "it too. Write the draft as UTF-8.")
+BRIEF_INVALID = ("plainvoice did not check %s (piece %s), since pv check refuses a piece whose brief does not pass "
+                 "validation:\n%s")
 
 
 def main():
@@ -204,15 +206,23 @@ def main():
     except PvError:
         pvhook.emit_context(EVENT, NOT_UTF8 % (display, piece.slug))
         return
-    from plainvoice.check import check_seconds, check_with_voice
+    from plainvoice.check import check_seconds
     store = pvhook.resolve_voice(cwd)
-    # The bounded read the gate itself runs (piece.Ctx.check): a child process the core stops after
+    # The call pv check makes for a piece draft (piece.check_for_cli, which runs piece.piece_check like the
+    # gate). It reads a quoted block that is no verified quotation of the brief as the writer's prose and
+    # turns a finding inside a reproduced stance quote into a candidate, so the hook and pv check cannot
+    # disagree on the same draft. The read is bounded: a child process the core stops after
     # limits.check_seconds, with a U-TIMEOUT block finding then, so a draft too slow to read fails rather
     # than passing unread. Here the limit is held under this hook's own (see pvhook).
     allowed = check_seconds(store.dials_override() if store else None)
     seconds = min(allowed, READ_SECONDS)
-    res = check_with_voice(draft.text, store, bounded=True, path=str(draft.path), source_sha=draft.sha,
-                           seconds=seconds)
+    try:
+        res = PC.check_for_cli(str(p), store, seconds=seconds)
+    except PC.BriefInvalid as e:
+        pvhook.emit_context(EVENT, BRIEF_INVALID % (display, piece.slug, "\n".join(e.lines)))
+        return
+    if res is None:
+        return
     limit_note = (" This hook reads for at most %g s, pv check and the gate for %g s." % (seconds, allowed)
                   if res.timed_out and seconds < allowed else "")
     note = "voice %s" % store.voice().get("name", store.path) if store else "no voice, shipped defaults"

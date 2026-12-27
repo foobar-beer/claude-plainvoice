@@ -990,12 +990,31 @@ class TestDraftCheck(HookCase):
         self.assertNotIn("marked *", ctx)
         self.assertIn("Block findings:", ctx)
 
-    def test_blockquote_is_exempt_by_design(self):
+    def test_blockquote_is_read_as_pv_check_reads_it(self):
+        import piecekit
         self.make_voice()
-        p = self.piece("quotes", "quotes.md", "# Quotes\n\n%s\n\n> The source said it plainly %s and moved on.\n" % (
-            CLEAN, EM))
+        quote = "The source said it plainly %s and moved on." % EM
+        p = self.piece("quotes", "quotes.md", "# Quotes\n\n%s\n\n> %s\n" % (CLEAN, quote))
+        # A quoted block that is no verified quotation of the brief is the writer's prose, so the dash in it
+        # is a finding, as pv check reports it.
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertIn("L5 F-DASH", ctx)
+        # Once the brief holds the block as a fact's source quote it is someone else's words and no detector
+        # fires in it.
+        brief = piecekit.brief()
+        brief["facts"][0]["source"]["quote"] = quote
+        (self.proj / ".plainvoice" / "pieces" / "quotes" / "brief.json").write_text(json.dumps(brief),
+                                                                                     encoding="utf-8")
         ctx = self.context(self.post(p), "PostToolUse")
         self.assertNotIn("F-DASH", ctx)
+        # A brief that does not pass validation gets the refusal pv check prints, not a check.
+        del brief["goal"]
+        (self.proj / ".plainvoice" / "pieces" / "quotes" / "brief.json").write_text(json.dumps(brief),
+                                                                                     encoding="utf-8")
+        ctx = self.context(self.post(p), "PostToolUse")
+        self.assertIn("since pv check refuses a piece whose brief does not pass validation", ctx)
+        self.assertIn("the brief of piece quotes does not pass validation", ctx)
+        # The floor guard reads no brief, so it leaves a quoted block to pv check and the gate.
         self.assertAllowed(self.pre_write(self.proj / "quoted.md", "> A quote %s kept as written.\n" % EM))
 
     def test_other_tools_are_ignored(self):
