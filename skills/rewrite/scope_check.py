@@ -32,7 +32,9 @@ With --brief, a code asset the round places is in scope wherever it goes:
 a new marker <!-- A6 --> with the fenced block right after it, when an
 open finding asks for that asset by its id (in its evidence or its
 message) and the block is the asset's content in BRIEF exactly, as the
-gate compares it. Any other new code block is refused.
+gate compares it. The one new paragraph right above such a marker is in
+scope with it, so the round can lead into the code it places. Any other
+new code block is refused.
 
 With --stance the plan's keep lines are checked too. PLAN is the writer's
 plan file. It holds one line per stance item and one for the brief's angle,
@@ -322,7 +324,25 @@ def placed_assets(after, j1, j2, before, rows, brief):
             continue
         if fence_body(nxt["text"]) == content_lines(asset["content"]):
             ok.update((j, j + 1))
+            ok.update(lead_in(after, j1, j2, j))
     return ok
+
+
+def lead_in(after, j1, j2, marker):
+    """Indexes in after[j1:j2] of the one new paragraph right above a placed marker and the breaks around the asset."""
+    out = set()
+    k = marker - 1
+    if k >= j1 and after[k]["type"] == "break":
+        out.add(k)
+        k -= 1
+    while k >= j1 and after[k]["type"] == "unit" and after[k]["kind"] == "sentence":
+        out.add(k)
+        k -= 1
+    if k >= j1 and after[k]["type"] == "break" and k + 1 in out:
+        out.add(k)
+    if marker + 2 < j2 and after[marker + 2]["type"] == "break":
+        out.add(marker + 2)
+    return out
 
 
 def scope_problems(before, after, rows, stance_shas, keep=(), brief=None):
