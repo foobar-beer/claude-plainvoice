@@ -21,14 +21,14 @@ pv voice show
 
 `pv voice path` prints a path whether or not a voice exists there, so the test is `pv voice show`. When it prints a voice, tell the author in a few lines what it holds (corpus files, pairs, flags, rules) and ask whether to extend it. When it exits with status 2 and says "no voice at", there is none yet.
 
-When none exists, ask where it should live and what to call it. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. The name is required and is usually the author's name or a short label for the voice. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
+When none exists, ask where it should live, what to call it and which language they publish in, as a tag such as `en-US` or `de-DE`. A personal voice serves every project and lives under the user config directory. A project voice lives in the project's `.plainvoice/voice/` and travels with the project. The name is required and is usually the author's name or a short label for the voice. Run the command that matches their answer, then run `pv voice path` again and tell the author where the voice now lives.
 
 ```
-pv voice init --name "<name>"
-pv voice init --project --name "<name>"
+pv voice init --name "<name>" --language <tag>
+pv voice init --project --name "<name>" --language <tag>
 ```
 
-The first creates a personal voice and the second a project voice. The summary and the registers stay empty at this point, because step 3 writes them from the measured corpus and the author's answers.
+The first creates a personal voice and the second a project voice. Without `--language` pv records `en-US`. The summary and the registers stay empty at this point, because step 3 writes them from the measured corpus and the author's answers.
 
 ## 2. Intake of the author's own text
 
