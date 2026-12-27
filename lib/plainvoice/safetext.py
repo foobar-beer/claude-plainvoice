@@ -70,8 +70,11 @@ def json_safe(text):
     JSON escape. Inside a JSON document that is the same value, so a reader of the JSON gets the exact text;
     on a text line the escape is visible where the character would hide or reorder what follows."""
     return RE_UNPRINTABLE_BUT_TAB_NL.sub(lambda m: json_escape(m.group(0)), str(text))
-# An error that echoes a path shows at most this much of it.
-PATH_SHOWN = 120
+
+
+# A message that echoes a path shows at most this much of it. The reader has to be able to use the path,
+# so the cut sits far above any path a real project has.
+PATH_SHOWN = 1024
 
 
 def printable(text, limit=None):
