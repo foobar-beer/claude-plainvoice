@@ -80,7 +80,7 @@ pv brief show --piece <slug>
 
 Each pack holds only what its reader may see. The voice pack carries the author's own words in this piece (the brief's stance quotes) and what each prose paragraph shares with the corpus, which pv computes. The cold pack carries the publication, the audience and the call to action with no fact sheet or voice material. The facts and requirements packs carry no voice material.
 
-The requirements reader holds the draft to the brief's angle too. Its pack does not show the angle. Take the angle from the "Angle" section of `pv brief show`, the one line inside its fence, exactly as printed. When the brief has no angle, that prompt carries no angle.
+The requirements reader holds the draft to the brief's angle too. Its pack shows the angle under "Angle".
 
 ### P4. Four fresh readers in one message
 
@@ -90,7 +90,7 @@ Spawn all four with the Agent tool in ONE message, four Agent calls in the same 
 | --- | --- |
 | `plainvoice:voice-reader` | `Pack: WORK/pack-voice-a<K>.md. Draft: <draft>. Write your artifact to WORK/voice-a<K>.json.` |
 | `plainvoice:fact-reader` | `Pack: WORK/pack-facts-a<K>.md. Draft: <draft>. Write your artifact to WORK/facts-a<K>.json.` |
-| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements-a<K>.md. Draft: <draft>. Angle: "<the angle>". Write your artifact to WORK/requirements-a<K>.json.` |
+| `plainvoice:requirements-reader` | `Pack: WORK/pack-requirements-a<K>.md. Draft: <draft>. Write your artifact to WORK/requirements-a<K>.json.` |
 | `plainvoice:cold-reader` | `Pack: WORK/pack-cold-a<K>.md. Draft: <draft>. Write your artifact to WORK/coldread-a<K>.json.` |
 
 Write the actual paths in place of `WORK` and `<draft>`. Each reader writes only its own artifact path, with the Write tool. It corrects the file only with the Edit tool. It runs no script of its own. `K` is the number of this audit in `WORK`. The write and rewrite loops run this Procedure again every round in the same `WORK`. Run `ls WORK`, take the highest number any file named like `voice-a2.json`, `check-a2.json` or `facts-a2-retry.json` carries after `-a` and add 1. When there is none, `K` is 1. Every audit names its files with its own `K`, so no reader meets the file of an earlier reader. The Write tool makes an agent read a file before it overwrites one. A reader that has read an earlier artifact is no longer fresh. The readers run in the background, so wait for all four completion notifications before P5.

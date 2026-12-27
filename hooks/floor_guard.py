@@ -3,11 +3,10 @@
 
 What it is for. The guard stops accidents and lazy shortcuts by a model: a
 long dash typed into a draft, an attribution line in a commit, a quick
-echo into a piece's log, a waiver the model grants itself. Three bounds
-hold whatever the guard can read of a command. The record watch reports
-every change to the .plainvoice tree that pv did not make (recordwatch, A
-below). pv itself refuses a decision the author was not shown
-(plainvoice.consent, B below). The floor never fails without saying so (C below).
+echo into a piece's log, a waiver the model grants itself. Two bounds
+hold whatever the guard can read of a command. pv itself refuses a decision
+the author was not shown (plainvoice.consent, B below). The floor never
+fails without saying so (C below).
 The reading of shell text is a first line with good messages on top of
 those bounds, nothing more.
 
@@ -42,14 +41,6 @@ rmdir, touch, chmod, mkdir and sed -i on paths written out in full outside
 the tree. Anything else is refused by name. The draft and brief.json are
 still edited with Write and Edit.
 
-A. The record watch. Before each Bash call this hook stores a snapshot of
-each watched tree in the plainvoice cache (recordwatch.begin_call). The
-PostToolUse hook (record_check) compares and reports any change that the
-call did not make as a plain pv command the guard read and allowed. It
-names the files, the command and what the gate says now. When every
-changed file matches the last commit it says the change may come from a
-branch switch or a checkout. Nothing is restored.
-
 B. Author decisions. pv waive and pv brief approve, when a command would run
 them, get an ask that shows what pv's own parser reads from the command:
 the finding or piece, the draft and the quote on a line of its own with its
@@ -62,16 +53,14 @@ not see runs no decision.
 
 What the guard does not promise. It does not read every way a shell
 command can write. A command that writes into the tree with a spelling the
-reader does not refuse runs. The record watch reports it after the call. Whole-tree commands stay allowed and are reported the same way: git
+reader does not refuse runs. Whole-tree commands stay allowed too: git
 checkout ., git reset --hard, git stash pop, git clean, rm -rf . and a find
 or a grep -rl | xargs sed -i from the project root, chmod -R and rsync
 --delete onto it. So is a move, copy, sync or archive extraction onto the
 project root. So are patch and git apply run outside the tree, whose
 targets sit inside the patch. An rm, rmdir, mv or find -delete given the
 project directory itself or one above it is the exception: it is refused,
-since it would leave no project for the record watch to report on. A
-change made and undone inside one call is not seen. A
-tree outside the session's project and working directory is not watched.
+since it would take the record of every piece with it.
 Nothing here stops deliberate forgery by something with a shell. The gate
 is what binds the record, since it honors only files whose bytes match what
 pv recorded.
@@ -96,19 +85,16 @@ try:
     import floorscan
 except Exception:  # noqa: BLE001
     floorscan = None
-# The Bash modules load only for a Bash call (load_bash), so a Write or Edit does not pay for them.
-bashguard = recordwatch = None
+# The shell reader loads only for a Bash call (load_bash), so a Write or Edit does not pay for it.
+bashguard = None
 
 
 def load_bash():
-    """Imports the shell reader and the record watch. An ImportError reaches the fallback."""
-    global bashguard, recordwatch
+    """Imports the shell reader. An ImportError reaches the fallback."""
+    global bashguard
     if bashguard is None:
         import bashguard as reader
         bashguard = reader
-    if recordwatch is None:
-        import recordwatch as watch
-        recordwatch = watch
 
 EVENT = "PreToolUse"
 MAX_HITS = 12
@@ -1127,8 +1113,6 @@ def guard_bash_command(data, cmd):
     if reason:
         deny(reason)
         return
-    # Marked before the asks below, so a decision the author approves is not reported as a stray change.
-    mark_plain_pv(data, cmd)
     # Every command is read, since quotes split inside a word hide pv from a plain text search.
     flat = cmd.lower()
     named = "pv" in flat or "plainvoice" in flat
@@ -1157,22 +1141,10 @@ def guard_bash_command(data, cmd):
         notice(unchecked)
 
 
-def mark_plain_pv(data, cmd):
-    """Tell the record watch that this call is a plain pv command the guard read and allowed."""
-    calls = pvhook.prepared() or {}
-    if not calls.get("roots") or not bashguard.plain_pv(cmd):
-        return
-    for root in calls["roots"]:
-        try:
-            recordwatch.mark_plain_pv(root, data.get("tool_use_id"))
-        except Exception as exc:  # noqa: BLE001
-            pvhook.log_error("floor_guard", exc)
-
-
 def prepare(data):
     """The work done before the check forks (pvhook.run): it stands whatever happens to the check."""
     if data.get("tool_name") == "Bash":
-        return begin_call(data)
+        return None
     return screen_write(data)
 
 
@@ -1216,22 +1188,6 @@ def screen_write(data):
     return out
 
 
-def begin_call(data):
-    """Before the guard reads a Bash call: the record watch's snapshot of every watched tree (recordwatch)."""
-    if data.get("tool_name") != "Bash":
-        return None
-    global recordwatch
-    if recordwatch is None:
-        import recordwatch as watch
-        recordwatch = watch
-    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
-    cmd = tin.get("command") if isinstance(tin.get("command"), str) else ""
-    roots = recordwatch.watched_roots(data.get("cwd") if isinstance(data.get("cwd"), str) else None)
-    for root in roots:
-        recordwatch.begin_call(root, data.get("tool_use_id"), cmd)
-    return {"roots": roots}
-
-
 # The limits and the fallback ---------------------------------------------------
 
 DEADLINE = 16  # seconds of wall time, against the 20 the harness gives the hook in hooks.json
@@ -1243,7 +1199,7 @@ FALLBACK_DENY = ("plainvoice refused this command. %s. It %s. Run it as plain, s
 FALLBACK_ASK = ("AUTHOR DECISION possibly made by this command. %s. It names pv with waive or approve, so the "
                 "guard cannot tell what it would record.")
 FALLBACK_NOTICE = ("plainvoice: %s, so it did not check the message floor of this command or links into the "
-                   "record. The record watch still reports any change to a piece after the command runs.")
+                   "record.")
 FILE_NOT_RUN = ("plainvoice could not finish the floor check of this %s of %s (%s). The new text holds what the "
                 "floor may block (%s) and the check did not run to the end, so the guard cannot let it through. "
                 "Write the text again in smaller parts, or take out what the list names.")

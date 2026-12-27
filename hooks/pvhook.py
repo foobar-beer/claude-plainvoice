@@ -27,9 +27,8 @@ the answer inside the harness timeout.
                                              approve; deny a Write or Edit of a piece's audit record or
                                              of new text the floor screen cannot clear; otherwise say the
                                              check did not finish
-    record_check     8 s    16 s   20 s      the record report without the gate's answer
     draft_check      50 s   55 s   60 s      say the check of the draft did not finish
-    session_context  15 s   25 s   30 s      say the note could not be built, with any record report
+    session_context  15 s   25 s   30 s      say the note could not be built
 """
 
 import datetime

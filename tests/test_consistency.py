@@ -367,7 +367,7 @@ class Printable(unittest.TestCase):
     def test_an_echoed_path_is_cut(self):
         k = K.Kit()
         try:
-            long = "drafts/" + "x" * 400 + ".md"
+            long = "drafts/" + "x" * (PATH_SHOWN + 400) + ".md"
             r = run_pv("piece", "find", long, env=k.env, cwd=k.root)
             self.assertEqual(r.returncode, 2)
             self.assertIn("no piece owns drafts/xxx", r.stderr)

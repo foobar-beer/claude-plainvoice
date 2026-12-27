@@ -2981,9 +2981,28 @@ def _validate_overall(art, P, required):
         P("overall.answer is cannot tell, so corpus_gap must say what the corpus lacks to tell")
 
 
+def _refuse_findings_on_stance(located, ctx, P):
+    """A voice finding whose excerpt lies inside a stance quote the draft reproduces is refused: those words are
+    the author writing, so no reader can say they do not sound like the author. The locked floor and a read code
+    hold inside a quote too, as in authors_words."""
+    spans = stance_spans(ctx.draft, ctx.brief)
+    for f, start in located:
+        code = str(f.get("code", ""))
+        if not isinstance(start, int) or code.startswith("U-") or code in detect.LOCKED_BLOCK:
+            continue
+        ex = " ".join(str(f.get("excerpt") or "").split())
+        sid = next((sid for x, y, sid in spans
+                    if x <= start < y and ex in " ".join(ctx.draft.text[x:y].split())), None)
+        if sid is not None:
+            P("%s excerpt \"%s\" lies inside the author's own words (stance %s). Those words are the author "
+              "writing and never a voice finding. Drop the finding, or raise it on the sentence that thinned "
+              "the quote" % ("finding %s" % f.get("id"), _short(ex), sid))
+
+
 def _validate_voice(inst, art, ctx, P):
     include_corpus = ctx.include_corpus if inst == "external" else True
     located = _validate_findings(inst, art, ctx, P)
+    _refuse_findings_on_stance(located, ctx, P)
     disp = _validate_dispositions(art, ctx, P, inst == "voice", located)
     _validate_paragraphs(art, ctx, P, located, include_corpus)
     _validate_overall(art, P, True)

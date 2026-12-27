@@ -73,10 +73,10 @@ It is their text, so they may edit it before it is stored. They can type the new
 On their yes, store exactly the text they confirmed. Save it with the Write tool, byte for byte, to `WORK/debate-<n>-<tag>.sample` in the work directory from step 2, with one newline at the end and nothing else added. When step 2 made no work directory, make one with `mktemp -d -t plainvoice-cal.XXXXXX`. Then add the file.
 
 ```
-pv corpus add WORK/debate-<n>-<tag>.sample --provenance live-chat --register <tag> --note "calibration debate, typed on request and not a published piece. Opened with: <your first line on the subject>"
+pv corpus add WORK/debate-<n>-<tag>.sample --provenance on-request --register <tag> --note "calibration debate. Opened with: <your first line on the subject>"
 ```
 
-None of pv's provenances says that a text was written on request. `live-chat` is the nearest, since the author typed it live in this conversation. The note carries the rest and is what keeps a debate answer from being mistaken for a published piece, so it is never left out. `pv corpus list --json` shows it.
+The provenance `on-request` says that the author typed the text because this debate asked for it, which keeps a debate answer from being mistaken for a published piece. The note records what it was an answer to, so it is never left out. `pv corpus list --json` shows both.
 
 Show the author the line `pv corpus list` prints for the new file.
 

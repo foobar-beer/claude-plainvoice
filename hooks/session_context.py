@@ -6,11 +6,7 @@ of the session: the voice, its rules, the floor dials that block, the open
 pieces with their gate state and the standing order to run the teach skill
 on every correction.
 
-It also compares each watched .plainvoice tree with the last snapshot the
-hooks took (recordwatch.compare_last), so a change made while no session
-watched (another shell, a background process, a branch switch, pv in a
-terminal) is reported at the start of the next session, to the model and to
-the author. With no voice and no change there is no output.
+With no voice there is no output.
 """
 
 import time
@@ -18,7 +14,6 @@ import time
 START = time.monotonic()  # the deadline counts from here, before the imports
 
 import pvhook
-import recordwatch
 
 EVENT = "SessionStart"
 CAP = 1500
@@ -140,64 +135,25 @@ def build(store, cwd):
 
 DEADLINE = 25  # seconds of wall time, against the 30 the harness gives the hook in hooks.json
 CPU = 15
-RECORD_CAP = 2000  # characters of the record report, after the note of at most CAP
 NOT_BUILT = ("plainvoice could not build its session note within its limit (%s). Run pv voice show and pv piece "
              "list to see the voice and the pieces.")
-
-
-def record_changes(data):
-    """Runs before the fork: what changed in each watched tree since the hooks last looked."""
-    out = []
-    for root in recordwatch.watched_roots(data.get("cwd") if isinstance(data.get("cwd"), str) else None):
-        changes, _ = recordwatch.compare_last(root)
-        if changes:
-            out.append((root, changes))
-    return out
-
-
-def record_text(found):
-    """(context, notice) for the changes record_changes found, or (None, None)."""
-    if not found:
-        return None, None
-    lines, short = [], []
-    for root, changes in found:
-        pv_like = all(recordwatch.pv_could_make(c) for c in changes)
-        lines.append("plainvoice: the .plainvoice tree of %s changed since the hooks last looked, while no Bash call "
-                     "of a session was running (pv in a terminal, another session, a background process, git): %s.%s"
-                     % (root, recordwatch.describe(changes),
-                        " pv makes changes of this kind itself, so they may be the author's own pv runs. The "
-                        "hooks cannot tell who made them. Mention them to the author." if pv_like else
-                        " Some of them are not changes pv makes. The gate fails on a record pv did not write, so "
-                        "tell the author before anything else."))
-        short.append(recordwatch.describe(changes, 3))
-    note = "plainvoice: changed since the last session: " + "; ".join(short)
-    text = "\n".join(lines)
-    if len(text) > RECORD_CAP:
-        text = text[:RECORD_CAP - 3].rstrip() + "..."
-    return text, (note if len(note) <= 600 else note[:597] + "...")
 
 
 def main():
     data = pvhook.read_input()
     cwd = pvhook.enter_cwd(data)
-    rec, note = record_text(pvhook.prepared())
     store = pvhook.resolve_voice(cwd)
     if store is None:
-        if rec:
-            pvhook.emit_context(EVENT, rec, note)
         return
-    text = build(store, cwd)
-    pvhook.emit_context(EVENT, text + ("\n" + rec if rec else ""), note)
+    pvhook.emit_context(EVENT, build(store, cwd), None)
 
 
 def fallback(data, why):
-    rec, note = record_text(pvhook.prepared())
     limit = ("%g s of CPU, %g s of wall time" % (pvhook.shorter_deadline(CPU), pvhook.shorter_deadline(DEADLINE))
              if why == "timeout" else "it failed; the error is in hook-errors.log in the plainvoice cache")
     text = NOT_BUILT % limit
-    return pvhook.context_object(EVENT, text + ("\n" + rec if rec else ""), note or text)
+    return pvhook.context_object(EVENT, text, text)
 
 
 if __name__ == "__main__":
-    pvhook.run("session_context", main, deadline=DEADLINE, cpu=CPU, started=START, fallback=fallback,
-               prepare=record_changes)
+    pvhook.run("session_context", main, deadline=DEADLINE, cpu=CPU, started=START, fallback=fallback)

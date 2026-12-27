@@ -41,8 +41,8 @@ What this reading does not promise. The parser follows bash and the zsh
 forms the Bash tool meets here (>!, >>!, &>!, $~f, $=f), but no reading of
 shell text sees every write: names built at run time, scripts written
 first and run later, encodings and whole-tree commands all get through.
-That is why it is not the bound. A change it lets through is reported by
-the record watch (recordwatch) after the call. A decision it misses is
+That is why it is not the bound. The gate fails on a record pv did not
+write. A decision it misses is
 refused by pv itself, which has no ticket from the guard for it
 (plainvoice.consent).
 """
@@ -154,7 +154,7 @@ APART = " Run `%s` in its own Bash call, apart from the commands that read `.pla
 APART_IN_TREE = " Run `%s` in its own Bash call, after a cd out of `.plainvoice`."
 GIT_HINT = (" To read an older version of the record, use git show <commit>:<path> or git log -p. A git command "
             "that changes a piece's files is the author's to run. One that changes the whole tree, such as a branch "
-            "switch, still runs and the record watch reports what it changed.")
+            "switch, still runs.")
 CANNOT_SEE = "the guard cannot see where `%s` points; write the path out or run the read on its own"
 
 # A .plainvoice path component, also right after an attached short option such as -C.plainvoice.
@@ -931,12 +931,12 @@ def _names_tree(script, st):
 
 
 # Commands that remove or move the directory they are given. Run on the directory that holds the
-# tree, or one above it, they take the record with them and leave no project for the record watch to
-# look at, so the guard reads them as naming the tree (see _check_scoped).
+# tree, or one above it, they take the record with them,
+# so the guard reads them as naming the tree (see _check_scoped).
 TREE_REMOVERS = {"rm": "remove", "rmdir": "remove", "mv": "move", "find": "delete"}
 ROOT_REMOVED = ("`%s` gets `%s`, which is %s, the directory that holds the .plainvoice tree or one above it. It "
-                "would %s the record of every piece with it, leaving no project for the record watch to report "
-                "on. The author can do that in a terminal of their own")
+                "would %s the record of every piece with it. "
+                "The author can do that in a terminal of their own")
 
 
 def _removed_paths(name, words, i):
@@ -2289,50 +2289,3 @@ def author_decisions(cmd):
     except ParseError:
         return [], ("pv" in flat and mentions)
     return found, False
-
-
-# A plain pv command ------------------------------------------------------------------
-
-# Readers a plain pv command may pipe its output through. None of them writes a file without a redirect.
-PLAIN_READERS = {"tail", "head", "grep", "jq", "cat", "wc", "sort", "uniq", "cut", "tr", "nl", "column"}
-
-
-def plain_pv(cmd):
-    """True when a command runs pv and nothing else that can write.
-
-    Every simple command is pv, a reader from PLAIN_READERS or cd, every
-    word is written out, nothing runs in a substitution or a nested shell
-    and output goes only to the terminal, a pipe or /dev/null. A change to
-    the tree that such a command makes is pv's own (see recordwatch).
-    """
-    if len(cmd) > MAX_LEN:
-        return False
-    try:
-        script = shellparse.parse(cmd)
-    except ParseError:
-        return False
-    seen = False
-    for simple in script:
-        words = simple.words
-        if not words or simple.funcdef or simple.subs or simple.sep in ("(", ")"):
-            return False
-        if any(w.dynamic or w.subs for w in words):
-            return False
-        head = words[0]
-        if head.quoted and head.text != os.path.basename(head.text):
-            return False
-        if _pv_args(words, 0) is not None and not is_assignment(head.text):
-            seen = True
-        elif head.text == "cd" and len(words) <= 2:
-            pass
-        elif head.text not in PLAIN_READERS:
-            return False
-        for op, w in simple.redirects:
-            if op in ("<", "<<", "<<-", "<<<"):
-                continue
-            if w is not None and op == ">&" and (w.text.isdigit() or w.text == "-"):
-                continue
-            if w is not None and op in (">", ">>", ">|", "&>", "&>>") and w.text == "/dev/null" and not w.dynamic:
-                continue
-            return False
-    return seen
