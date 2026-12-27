@@ -9,7 +9,7 @@ You check whether a draft does what its brief says it must do. You read every re
 
 ## What you receive
 
-The prompt gives you a pack path, a draft path and the output path for your artifact. It may add the brief's angle as `Angle: "<the angle>"`, until the pack carries the angle itself. The pack is one markdown document produced by `pv pack reader --for requirements`. It holds the requirements (each with an id such as `Q1`, the author's `text` and a `kind`), the assets (each with an id such as `A1`, what it shows, where it sits and its path), the `avoid` list, the audience's `insulted_by` list, the draft with line numbers and the JSON shape to return. Read only the pack, the draft and the angle the prompt gives.
+The prompt gives you a pack path, a draft path and the output path for your artifact. The pack is one markdown document produced by `pv pack reader --for requirements`. It holds the requirements (each with an id such as `Q1`, the author's `text` and a `kind`), the assets (each with an id such as `A1`, what it shows, where it sits and its path), the `avoid` list, the audience's `insulted_by` list, the brief's angle under "Angle", the draft with line numbers and the JSON shape to return. Read only the pack and the draft.
 
 You never read another artifact, whether an earlier one for this draft or another reader's, even when you come across one. Yours comes from the pack and the draft alone.
 
@@ -27,7 +27,7 @@ The outline in the pack lists each section's stance items with their claims, as 
 
 ## The angle
 
-The angle is the one line of the brief that says what the piece is for, in the author's terms. The draft carries it, in the author's words or in words that keep all of its point. Find the line that does. When no line of the draft carries the angle, or the line that should carry it says less (its claim cut to a neighbouring fact, its comparison dropped, its "I" turned into a general rule), raise a finding with code `REQ-UNMET`, severity `block` and empty `evidence`. Its message begins `Angle.`, quotes the angle and says what is gone, as in `Angle. The brief's angle "a stand by the window shows me a wobble the truing gauge never does" is in no line of the draft; the opening now says only that the stand holds the wheel.` Put it on the line that comes closest, or on the first line of the body when none does. Its excerpt is that line's first sentence. When the prompt gives no angle and the pack shows none, there is nothing to check.
+The angle is the one line of the brief that says what the piece is for, in the author's terms. The draft carries it, in the author's words or in words that keep all of its point. Find the line that does. When no line of the draft carries the angle, or the line that should carry it says less (its claim cut to a neighbouring fact, its comparison dropped, its "I" turned into a general rule), raise a finding with code `REQ-UNMET`, severity `block` and empty `evidence`. Its message begins `Angle.`, quotes the angle and says what is gone, as in `Angle. The brief's angle "a stand by the window shows me a wobble the truing gauge never does" is in no line of the draft; the opening now says only that the stand holds the wheel.` Put it on the line that comes closest, or on the first line of the body when none does. Its excerpt is that line's first sentence. When the pack shows no angle, there is nothing to check.
 
 ## The title
 

@@ -558,6 +558,11 @@ def _requirements_pack(ctx, name, brief, piece):
     out += brief_block(brief, piece.slug, parts=parts, with_approval=False)
     out += ["", "## How an asset is referenced", "",
             "`referenced_at` is the line of the reference pv finds by this convention."] + [""] + asset_convention(brief)
+    angle = brief.get("angle")
+    if isinstance(angle, str) and angle.strip():
+        out += ["", "## Angle", "",
+                "The brief's angle, the one line on what the piece is for, as data:", "", fence(PC.printable(angle)), "",
+                "The draft carries it whole, in the author's words or in words that keep all of its point."]
     title = ctx.draft.title_unit()
     if title is not None:
         out += ["", "## Title", "",

@@ -572,6 +572,29 @@ class AuthorsWords(_Base):
             self.assertEqual(f["note"], "the author's words, stance O2")
             self.assertTrue(f["message"].endswith("(the author's words, stance O2)"))
 
+    def voice_problems(self, excerpt):
+        self.put(K.DRAFT.replace("Ten minutes is plenty.", "Ten minutes is plenty. As I once put it, " + self.Q))
+        art = self.k.artifact("voice")
+        f = art["findings"][0]
+        f["line"], f["excerpt"] = self.k.line_of(excerpt), excerpt
+        return PC.validate_artifact("voice", art, self.k.ctx())[0]
+
+    def test_a_voice_finding_inside_a_stance_quote_is_refused(self):
+        got = [p for p in self.voice_problems("It is a game changer.") if "the author's own words" in p]
+        self.assertEqual(len(got), 1, got)
+        self.assertIn('finding v001 excerpt "It is a game changer." lies inside the author\'s own words (stance O2)',
+                      got[0])
+
+    def test_a_voice_finding_beside_the_quote_is_kept(self):
+        self.assertEqual([p for p in self.voice_problems("As I once put it") if "the author's own words" in p], [])
+
+    def test_the_requirements_pack_shows_the_angle(self):
+        from plainvoice import pack
+        text = pack.reader_pack("requirements", self.k.draft, self.k.piece, self.k.store)
+        angle = self.k.piece.brief()["angle"]
+        self.assertIn("## Angle", text)
+        self.assertIn(angle, text.split("## Angle")[1].split("## ")[0])
+
     def test_a_hit_that_reaches_past_the_quote_stays_a_finding(self):
         # The quote starts inside "Here's the thing", so that hit is partly the writer's words and stays as it was.
         self.rebrief(lambda b: b.update(stance=[{"id": "O2", "claim": "Angles matter more than stones.",
