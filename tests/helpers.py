@@ -60,12 +60,18 @@ def run_pv(*args, env=None, cwd=None, input=None):
             e.pop(k, None)
         else:
             e[k] = v
+    return subprocess.run(as_author([str(a) for a in args], e, cwd), capture_output=True, text=True, env=e, cwd=cwd,
+                          input=input, timeout=120)
+
+
+def as_author(args, env, cwd):
+    """The argv that runs pv with args. A pv waive or pv brief approve gets the guard's ticket first (see
+    consent_ticket) and runs inside the very command the ticket names, the way a Bash call the author approved
+    does. env is the whole environment pv runs with."""
     argv = [sys.executable, str(PV)] + [str(a) for a in args]
-    if consent_ticket([str(a) for a in args], argv, e, cwd):
-        # The decision runs inside the very command the ticket names, the way a Bash call the author approved does.
-        return subprocess.run(["/bin/sh", "-c", shlex.join(argv) + "\nexit $?"], capture_output=True, text=True,
-                              env=e, cwd=cwd, input=input, timeout=120)
-    return subprocess.run(argv, capture_output=True, text=True, env=e, cwd=cwd, input=input, timeout=120)
+    if consent_ticket(args, argv, env, None if cwd is None else str(cwd)):
+        return ["/bin/sh", "-c", shlex.join(argv) + "\nexit $?"]
+    return argv
 
 
 def slack():

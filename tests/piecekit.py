@@ -166,10 +166,20 @@ def sample(name, items, n, strata=None):
 SPAWN = FULL or os.environ.get("PV_TEST_SPAWN") == "1"
 
 
+def _decision(args):
+    """True for a pv waive or pv brief approve call pv's own parser reads as one (see plainvoice.consent)."""
+    from plainvoice import consent
+    try:
+        return consent.parse_decision([str(a) for a in args]) is not None
+    except ValueError:
+        return False
+
+
 def run_pv(*args, env=None, cwd=None, input=None):
     """helpers.run_pv, in this process unless SPAWN: the same hermetic environment with the overrides in env (None
     removes a key), the same working directory and stdin. It returns the exit code and both output streams."""
-    if SPAWN:
+    if SPAWN or _decision(args):
+        # pv takes a decision only inside the command the guard's ticket names, which an in-process call is not.
         return helpers.run_pv(*args, env=env, cwd=cwd, input=input)
     import contextlib
     import io

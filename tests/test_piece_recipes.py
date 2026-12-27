@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 import piecekit as K
+import helpers
 from helpers import HERMETIC_ENV, PV
 
 SLUG = "whetstone"
@@ -25,7 +26,7 @@ _LOCK = threading.Lock()
 
 
 def _pv(env, cwd, *args):
-    r = subprocess.run([sys.executable, str(PV)] + [str(a) for a in args], capture_output=True, text=True,
+    r = subprocess.run(helpers.as_author([str(a) for a in args], env, cwd), capture_output=True, text=True,
                        env=env, cwd=str(cwd), timeout=120)
     return r
 
