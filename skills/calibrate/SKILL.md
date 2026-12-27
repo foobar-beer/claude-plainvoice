@@ -1,6 +1,6 @@
 ---
 name: calibrate
-description: Build or extend the author's voice through conversation, one exchange at a time. Takes the author's own samples, measures them, turns confirmed habits into rules, runs a contrast exercise against machine prose and settles the floor dials. Stores everything as data in the voice store.
+description: Build or extend the author's voice through conversation, one exchange at a time. Takes the author's own samples, adds the answers from a short debate where the samples are few or miss a kind of passage, measures them, turns confirmed habits into rules, runs a contrast exercise against machine prose and settles the floor dials. Stores everything as data in the voice store.
 argument-hint: "[optional path to samples or a source directory]"
 disable-model-invocation: true
 ---
@@ -65,6 +65,21 @@ The own side of each pair goes into the corpus as well, so it counts for the met
 pv corpus remove <file>
 ```
 
+### Blind spots
+
+When the intake is done, ask what the next piece or two will be and who reads them, unless the author has said already. Offer no example topics of your own, since the answer should come from them. Then read what the corpus holds.
+
+```
+pv voice show
+pv corpus list
+```
+
+The `corpus:` line of `pv voice show` gives the total words. `pv corpus list` gives each file's register and words. pv cannot tell what kind of passage a file holds, so read the files and judge it yourself, such as steps to follow, a story of something that happened, an argument against a position, an opinion with some heat in it or a pitch.
+
+Under 1,200 words in total the corpus is thin. At a typical 20 words a sentence that is about 60 sentences, the size under which `pv voice metrics` labels the metrics low-confidence. A kind of passage the next pieces need is a blind spot when the corpus holds under 300 words of it. That is about three paragraphs, the fewest that show how the author opens, carries and closes that kind of passage. When the author cannot yet say what they will write, every kind in the table of [debate.md](debate.md) counts as needed. An empty corpus is all blind spots.
+
+Name each blind spot plainly with what you read, such as "three how-to posts with 900 words between them and nothing where you argue a point". Say which kinds are your own reading of the files. When the corpus is thin or has a blind spot, offer a short debate aimed at those gaps and follow [debate.md](debate.md) for how to run it, how each answer is stored and what to say when it ends. The author may decline. The author may also ask for the debate on any corpus, which is how a later run continues one.
+
 ## 3. Measure
 
 ```
@@ -105,7 +120,7 @@ This is the richest signal and takes the author about five minutes. Follow [cont
 
 ## 6. Live lines
 
-The author's own longer messages in this conversation are their prose too. Offer the ones that run to several sentences as corpus candidates, quoted in full. Add only those the author confirms, saved byte for byte as in step 2.
+The author's own longer messages in this conversation are their prose too. Offer the ones that run to several sentences as corpus candidates, quoted in full. Leave out the answers from the debate, which are stored already. Add only those the author confirms, saved byte for byte as in step 2.
 
 ```
 pv corpus add <file> --provenance live-chat --register chat --note "calibration conversation"
