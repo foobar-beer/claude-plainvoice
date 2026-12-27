@@ -24,7 +24,8 @@ from .safetext import printable as _printable, shown_path as _shown_path
 SCHEMA_VOICE = "plainvoice.voice.v1"
 SCHEMA_DIALS = "plainvoice.dials.v1"
 SCHEMA_METRICS = "plainvoice.metrics.v1"
-PROVENANCES = ("own-hand", "own-rewrite", "live-chat")
+# on-request: the author typed it because a calibration asked for it, so it is their hand but no published piece.
+PROVENANCES = ("own-hand", "own-rewrite", "live-chat", "on-request")
 SPLITS = ("dev", "heldout")
 FIDELITY = ("verbatim", "paraphrased")
 RULE_KINDS = ("ban", "require", "prefer")
