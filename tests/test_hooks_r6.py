@@ -1,10 +1,9 @@
-"""Round 6 of the hooks: the record watch, the author's tickets, a floor that never fails silently.
+"""Round 6 of the hooks: the author's tickets and a floor that never fails silently.
 
-The fifth review found that no reading of shell text closes the set of
-commands that write into .plainvoice. These tests hold the three bounds
-that replace that hope (A, B and C in the module docstrings of
-recordwatch, plainvoice.consent and floorscan) and the findings fixed with
-them.
+No reading of shell text closes the set of commands that write into
+.plainvoice. These tests hold the two bounds that stand whatever the reader
+sees (B and C in the module docstrings of plainvoice.consent and floorscan)
+and the findings fixed with them.
 """
 
 import json
@@ -29,7 +28,6 @@ if str(HOOKS) not in sys.path:
     sys.path.insert(0, str(HOOKS))
 import bashguard  # noqa: E402
 import floorscan  # noqa: E402
-import recordwatch  # noqa: E402
 import shellparse  # noqa: E402
 
 REC = ".plainvoice/pieces/field-notes"
@@ -39,210 +37,6 @@ def obj_of(result):
     code, out, err = result
     assert code == 0, err
     return json.loads(out) if out else None
-
-
-# A. The record watch -----------------------------------------------------------------------
-
-class WatchCase(HookCase):
-    def setUp(self):
-        super().setUp()
-        self.p = self.piece("field-notes", "docs/draft.md", "# Field notes\n\n%s\n" % CLEAN)
-        self.log = self.proj / REC / "log.jsonl"
-        self.wenv = {"PLAINVOICE_CACHE": str(self.cache)}
-
-    def append(self):
-        with self.log.open("a") as fh:
-            fh.write('{"event": "x"}\n')
-
-    def pre(self, cmd, call="toolu_A"):
-        p = self.payload("PreToolUse", "Bash", {"command": cmd})
-        p["tool_use_id"] = call
-        return self.run_hook("floor_guard", p)
-
-    def post(self, cmd, call="toolu_A", event="PostToolUse"):
-        p = self.payload(event, "Bash", {"command": cmd})
-        p["tool_use_id"] = call
-        if event == "PostToolUseFailure":
-            p["error"] = "Exit code 1"
-        return obj_of(self.run_hook("record_check", p))
-
-
-class TestRecordWatchUnit(WatchCase):
-    """recordwatch on its own: what counts as a change and which changes pv makes."""
-
-    def call(self, cmd, change, plain=False):
-        root = str(self.proj)
-        recordwatch.begin_call(root, "c1", cmd, env=self.wenv)
-        if plain:
-            recordwatch.mark_plain_pv(root, "c1", env=self.wenv)
-        change()
-        return recordwatch.end_call(root, "c1", env=self.wenv)
-
-    def test_an_append_by_plain_pv_passes(self):
-        rep = self.call("pv audit ingest", self.append, plain=True)
-        self.assertEqual([c.what for c in rep.during], ["appended"])
-        self.assertTrue(rep.empty())
-
-    def test_the_same_append_by_another_command_is_reported(self):
-        rep = self.call("python3 tool.py", self.append)
-        self.assertFalse(rep.empty())
-        self.assertIn("piece field-notes: log.jsonl grew by appended lines", recordwatch.describe(rep.unexplained))
-
-    def test_a_rewrite_by_pv_is_still_reported(self):
-        # pv only appends to the log, so a rewritten first line is never pv's own change.
-        rep = self.call("pv gate --draft docs/draft.md", lambda: self.log.write_text("{}\n"), plain=True)
-        self.assertEqual([c.what for c in rep.unexplained], ["changed"])
-
-    def test_removed_and_mode(self):
-        rep = self.call("x", lambda: (self.log.chmod(0o600), (self.proj / REC / "brief.json").write_text("{}")))
-        self.assertEqual(sorted(c.what for c in rep.unexplained), ["added", "mode"])
-        rep = self.call("x", lambda: self.log.unlink())
-        self.assertEqual([(c.rel, c.what) for c in rep.unexplained], [(REC + "/log.jsonl", "removed")])
-
-    def test_mode_of_a_directory(self):
-        # A chmod on the audits directory is a change too: it can lock pv out of its own record.
-        audits = self.proj / REC / "audits"
-        audits.mkdir(exist_ok=True)
-        audits.chmod(0o755)
-        rep = self.call("x", lambda: audits.chmod(0o555))
-        self.assertEqual([(c.rel, c.what, c.detail) for c in rep.unexplained], [(REC + "/audits", "mode", "755 to 555")])
-        audits.chmod(0o755)
-
-    def test_touch_and_same_bytes_are_no_change(self):
-        rep = self.call("x", lambda: (os.utime(self.log), self.log.write_bytes(self.log.read_bytes())))
-        self.assertEqual(rep.during, [])
-
-    def test_a_change_between_calls(self):
-        root = str(self.proj)
-        recordwatch.begin_call(root, "c1", "ls", env=self.wenv)
-        recordwatch.end_call(root, "c1", env=self.wenv)
-        self.log.write_text("{}\n")  # a background process or another shell
-        recordwatch.begin_call(root, "c2", "ls", env=self.wenv)
-        rep = recordwatch.end_call(root, "c2", env=self.wenv)
-        self.assertEqual([c.what for c in rep.between], ["changed"])
-        self.assertEqual(rep.during, [])
-
-    def test_compare_last_at_the_next_session(self):
-        root = str(self.proj)
-        recordwatch.compare_last(root, env=self.wenv)
-        self.log.unlink()
-        changes, _ = recordwatch.compare_last(root, env=self.wenv)
-        self.assertEqual([c.what for c in changes], ["removed"])
-        self.assertEqual(recordwatch.compare_last(root, env=self.wenv)[0], [])
-
-    def test_a_tree_matching_the_last_commit(self):
-        git = ["git", "-C", str(self.proj), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
-        shutil.rmtree(self.proj / ".git")
-        subprocess.run(git[:3] + ["init", "-q"], check=True)
-        subprocess.run(git + ["add", "-A"], check=True)
-        subprocess.run(git + ["commit", "-qm", "base"], check=True)
-        self.log.write_text("{}\n")
-        root = str(self.proj)
-        recordwatch.begin_call(root, "c1", "git checkout -- .", env=self.wenv)
-        subprocess.run(git[:3] + ["checkout", "--", "."], check=True)
-        rep = recordwatch.end_call(root, "c1", env=self.wenv)
-        sha, match = recordwatch.head_match(root, rep.unexplained, rep.after)
-        self.assertTrue(match)
-        self.assertEqual(len(sha), 7)
-        self.log.write_text("{}\n")
-        recordwatch.begin_call(root, "c2", "x", env=self.wenv)
-        self.log.write_text('{"a": 1}\n')
-        rep = recordwatch.end_call(root, "c2", env=self.wenv)
-        self.assertFalse(recordwatch.head_match(root, rep.unexplained, rep.after)[1])
-
-    def test_the_caps(self):
-        # Past MAX_ENTRIES the snapshot keeps stat fields only, so a change still shows.
-        old = recordwatch.MAX_ENTRIES
-        try:
-            recordwatch.MAX_ENTRIES = 3
-            snap = recordwatch.snapshot(str(self.proj))
-            self.assertFalse(snap["complete"])
-            self.assertEqual(len(snap["entries"]), 3)
-            self.assertIn(REC, snap["entries"])  # the pieces come first in the walk
-        finally:
-            recordwatch.MAX_ENTRIES = old
-
-
-class TestRecordReport(WatchCase):
-    """The PostToolUse hook tells the model and the author what changed, the command that ran and the gate now."""
-
-    def test_a_write_the_guard_did_not_see(self):
-        self.pre("python3 tool.py")  # stands for any command the reader lets through
-        self.log.write_text("")
-        obj = self.post("python3 tool.py")
-        ctx = obj["hookSpecificOutput"]["additionalContext"]
-        self.assertEqual(obj["hookSpecificOutput"]["hookEventName"], "PostToolUse")
-        self.assertIn("plainvoice: the record of a plainvoice piece changed while this Bash command ran", ctx)
-        self.assertIn("Command: `python3 tool.py`", ctx)
-        self.assertIn("piece field-notes: log.jsonl changed", ctx)
-        self.assertIn("The gate for piece field-notes now says:", ctx)
-        self.assertIn("do not repair the record by hand", ctx)
-        self.assertIn("changed by `python3 tool.py`", obj["systemMessage"])
-
-    def test_a_failed_command_is_reported_too(self):
-        self.pre("rm -f lnk/log.jsonl; false")
-        self.log.unlink()
-        obj = self.post("rm -f lnk/log.jsonl; false", event="PostToolUseFailure")
-        self.assertEqual(obj["hookSpecificOutput"]["hookEventName"], "PostToolUseFailure")
-        self.assertIn("log.jsonl removed", obj["hookSpecificOutput"]["additionalContext"])
-
-    def test_an_append_by_another_command_is_reported(self):
-        # Only a plain pv command the guard read may append to the log without a word.
-        self.pre("python3 tool.py --append")
-        self.append()
-        obj = self.post("python3 tool.py --append")
-        self.assertIn("log.jsonl grew by appended lines", obj["hookSpecificOutput"]["additionalContext"])
-
-    def test_plain_pv_says_nothing(self):
-        self.pre("pv gate --draft docs/draft.md 2>&1 | tail -3")
-        self.append()
-        self.assertIsNone(self.post("pv gate --draft docs/draft.md 2>&1 | tail -3"))
-
-    def test_nothing_changed_says_nothing(self):
-        self.pre("ls")
-        self.assertIsNone(self.post("ls"))
-
-    def test_a_change_before_the_call(self):
-        self.pre("ls", "toolu_1")
-        self.post("ls", "toolu_1")
-        self.log.unlink()  # outside any call
-        self.pre("ls", "toolu_2")
-        obj = self.post("ls", "toolu_2")
-        ctx = obj["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("changed between two Bash calls", ctx)
-        self.assertIn("log.jsonl removed", ctx)
-
-    def test_the_session_start_reports_it(self):
-        self.pre("ls")
-        self.post("ls")
-        self.log.unlink()
-        obj = obj_of(self.run_hook("session_context", self.payload("SessionStart", source="startup")))
-        ctx = obj["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("changed since the hooks last looked", ctx)
-        self.assertIn("log.jsonl removed", ctx)
-        self.assertIn("Some of them are not changes pv makes", ctx)
-        self.assertIn("changed since the last session", obj["systemMessage"])
-
-    def test_an_append_between_sessions_is_not_claimed_for_pv(self):
-        # An appended line is the kind of change pv makes, but nothing says pv made it.
-        self.pre("ls")
-        self.post("ls")
-        self.append()
-        obj = obj_of(self.run_hook("session_context", self.payload("SessionStart", source="startup")))
-        ctx = obj["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("log.jsonl grew by appended lines", ctx)
-        self.assertIn("pv makes changes of this kind itself, so they may be the author's own pv runs", ctx)
-        self.assertIn("The hooks cannot tell who made them", ctx)
-        # The same between two Bash calls: reported at the next call, with the same care about who made it.
-        self.pre("ls", call="toolu_B")
-        self.post("ls", call="toolu_B")
-        self.append()
-        self.pre("ls", call="toolu_C")
-        ctx = self.post("ls", call="toolu_C")["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("changed between two Bash calls", ctx)
-        self.assertIn("pv makes changes of this kind itself, as when the author runs pv in a terminal", ctx)
-        self.assertIn("The hooks cannot tell who made them", ctx)
-
 
 
 # B. Decisions only the author makes ---------------------------------------------------------
@@ -407,7 +201,6 @@ class TestLibraryCopies(unittest.TestCase):
         from plainvoice import consent, voice
         for env in ({}, {"PLAINVOICE_CACHE": "/x/c"}, {"XDG_CACHE_HOME": "/x/xdg"}, {"HOME": "/x/h"}):
             self.assertEqual(consent.cache_dir(env), voice.cache_dir(env))
-            self.assertEqual(recordwatch.cache_dir(env), voice.cache_dir(env))
         self.assertEqual(consent.project_root("/", {}), voice.project_root("/", {}))
 
     def test_merge_dashes_joiners_lexicon(self):
@@ -529,7 +322,7 @@ class TestFloorNeverSilent(FloorCase):
                 if line.startswith("import time")}
         self.assertEqual(r.stdout, b"")
         for heavy in ("plainvoice.detect", "plainvoice.check", "plainvoice.piece", "plainvoice.voice",
-                      "bashguard", "recordwatch"):
+                      "bashguard"):
             self.assertNotIn(heavy, mods)
 
 
@@ -743,7 +536,7 @@ class TestCheapClasses(CheckCase):
 
 
 class TestTheProjectItself(CheckCase):
-    """Removing or moving the project directory leaves the record watch nothing to look at, so it is refused first."""
+    """Removing or moving the project directory takes every record with it, so it is refused first."""
 
     def test_refused(self):
         name = self.proj.name
@@ -754,7 +547,7 @@ class TestTheProjectItself(CheckCase):
                 r = self.check(cmd)
                 self.assertIsNotNone(r)
                 self.assertIn("the directory that holds the .plainvoice tree or one above it", r)
-                self.assertIn("leaving no project for the record watch to report on", r)
+                self.assertIn("the record of every piece with it", r)
 
     def test_allowed(self):
         for cmd in ("rm -rf .", "find . -name '*.o' -delete", "rm -rf build", "rm -rf $(pwd)/build",
@@ -886,7 +679,7 @@ class TestMutantPoints(CheckCase):
         self.make_voice(name="N" * 4000)
         ctx = self.context(self.run_hook("session_context", self.payload("SessionStart", source="startup")),
                            "SessionStart")
-        self.assertLess(len(ctx), session_context.CAP + session_context.RECORD_CAP + 2)
+        self.assertLess(len(ctx), session_context.CAP + 2)
         self.assertTrue(ctx.endswith("..."))
 
 

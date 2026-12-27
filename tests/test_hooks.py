@@ -346,7 +346,7 @@ class TestWiring(unittest.TestCase):
     def test_hooks_json_wires_three_hooks(self):
         cfg = json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8"))
         hooks = cfg["hooks"]
-        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart"})
+        self.assertEqual(set(hooks), {"PreToolUse", "PostToolUse", "SessionStart"})
         for groups in hooks.values():
             for g in groups:
                 # -E -S: no PYTHON* variables and no site directory, which halves the start of each hook.
@@ -355,12 +355,7 @@ class TestWiring(unittest.TestCase):
         self.assertEqual(pre, {"Write|Edit": "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py",
                                "Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py"})
         post = {g["matcher"]: g["hooks"][0]["args"][-1] for g in hooks["PostToolUse"]}
-        self.assertEqual(post, {"Write|Edit": "${CLAUDE_PLUGIN_ROOT}/hooks/draft_check.py",
-                                "Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"})
-        # A Bash call that exits non-zero fires PostToolUseFailure instead of PostToolUse (checked on Claude
-        # Code 2.1.347). A failed command can change the record as well.
-        failed = {g["matcher"]: g["hooks"][0]["args"][-1] for g in hooks["PostToolUseFailure"]}
-        self.assertEqual(failed, {"Bash": "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"})
+        self.assertEqual(post, {"Write|Edit": "${CLAUDE_PLUGIN_ROOT}/hooks/draft_check.py"})
         for groups in hooks.values():
             for g in groups:
                 for h in g["hooks"]:
@@ -869,7 +864,7 @@ class TestBashRecord(HookCase):
 class TestFailOpen(HookCase):
     def test_malformed_stdin_each_hook(self):
         self.make_voice()
-        for name in ("floor_guard", "draft_check", "session_context", "record_check"):
+        for name in ("floor_guard", "draft_check", "session_context"):
             before = self.error_log().count("\n")
             self.assertAllowed(self.run_hook(name, raw="{not json"))
             log = self.error_log()
@@ -1199,7 +1194,6 @@ class TestSpeed(HookCase):
                 "file_path": str(p), "old_string": text[200:260], "new_string": "a new phrase here",
                 "replace_all": False}), 1.0),
             "floor_guard Bash": ("floor_guard", self.payload("PreToolUse", "Bash", {"command": "ls -la"}), 1.0),
-            "record_check Bash": ("record_check", self.payload("PostToolUse", "Bash", {"command": "ls -la"}), 1.0),
             "draft_check": ("draft_check", self.payload("PostToolUse", "Write", {"file_path": str(p),
                                                                                  "content": text}), 8.0),
             "session_context": ("session_context", self.payload("SessionStart", source="startup"), 3.0),
