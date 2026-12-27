@@ -1,0 +1,82 @@
+# Honest paragraphs with abbreviations inside sentences, one paragraph per block.
+# test_review6 wraps each one at sixteen widths and expects the same sentences as the unwrapped text.
+
+The supplier ships hinges, brackets, etc. in bulk crates of two hundred. We order twice a year and keep the spares in the back room.
+
+Our office sits at Fifth Ave. and Main St. near the old bank. Parking is free after six in the evening.
+
+Acme Inc. and its partner Bolt Ltd. signed the lease in March. The move took three weekends and one rented van.
+
+The form asks for the order No. and the date of delivery. Leave the second box empty if you picked it up yourself.
+
+Hansen and Co. has made the same chairs since the war. The shop still uses the original steam box for the bent backs.
+
+Northwind Corp. bought the plant in the spring and kept every worker. The new owners painted the gates green.
+
+Boil the beans for 40 min. and then drain them in the sink. Salt goes in only at the end, or the skins split.
+
+The bridge was finished in 1932, est. cost about two million at the time. It still carries the morning trains.
+
+The quote comes from p. 214 of the second printing. The first printing has a typo in the same line.
+
+The book is a reissue, ed. by a former student of the author. Her notes run to nearly a hundred pages.
+
+Call the front desk, tel. extension four, if the heating fails. Someone is on duty through the night.
+
+She finished her Ph.D. in chemistry and went straight to the brewery. They needed someone who could read a gas chromatograph.
+
+The numbers in Tab. 3 come from the second survey only. The first survey asked the question in a different way.
+
+The proof is in Chap. 7 and takes about twenty pages. Most readers skip it and come back later.
+
+We tested grep, sed, awk, etc. on the same log file. Awk was the slowest by a wide margin on our machine.
+
+The clinic moved to the corner of Elm St. near the library. The new waiting room has a window over the park.
+
+The meeting with Dr. Novak ran long, so we missed the train. We took the bus home instead and read on the way.
+
+Results for Fig. 2 used the cleaned data set. The raw data had a dozen duplicate rows from the import.
+
+The recipe calls for 2 lb. of flour and a pinch of salt. My grandmother never measured either of them.
+
+The library holds vol. 2 of the series but not the first one. Ask at the desk and they can order it in.
+
+The text cites Smith et al. as the source of the method. Their paper describes it in two short paragraphs.
+
+The trains leave at 6 a.m. and every hour after that. The last one back is at ten past eleven.
+
+The shop opens Mon. through Sat. and closes on public holidays. In August it shuts for two weeks.
+
+The review covers pp. 40 to 62 of the draft report. The rest of the report goes to the committee next week.
+
+Prof. Lindqvist taught the course for thirty years. Her old notes still circulate among the students.
+
+The parts list has bolts, washers, nuts, etc. and a single drawing. The drawing is the part everyone loses.
+
+The deadline was moved to Oct. so the team could finish testing. Nobody complained about the extra month.
+
+The fee is approx. forty dollars per visit and covers the parts. Labor is billed by the hour after that.
+
+The engine runs at 3000 rpm, i.e. about half its rated speed. At that speed it is quiet enough to talk over.
+
+The parcel weighs 12 oz. and fits in the small box. Postage to the next town is under a dollar.
+
+The ruling went against the city, cf. the earlier case from the same court. The city plans to appeal in the spring.
+
+The ceiling is 9 ft. high in the front rooms and lower at the back. The back rooms were added much later.
+
+Mr. Okafor runs the hardware store on the hill. He has a key for every lock in the street.
+
+The version notes, ver. 2 and later, mention the change. Older notes say nothing about it at all.
+
+The firm, Patel and Sons Co. of Leeds, made the original clock. A local man repairs it every few years.
+
+The cable runs from the dept. office to the server room. It was laid before anyone thought to label it.
+
+The tour stops at Mt. Hood for lunch and a short walk. The view from the lodge is worth the climb.
+
+The memo from Jan. covers the new rules for expenses. Most of the rules are the old ones written more clearly.
+
+He signs his letters John Hale Jr. like his father did. The family has run the farm for four generations.
+
+The meeting is at 3 p.m. in the small room upstairs. Bring the budget sheets and a pen that works.

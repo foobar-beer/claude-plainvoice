@@ -1,0 +1,29 @@
+# Round 1 review probes that drew nothing beyond R-SHORT and R-ONELINE.
+# These lines are a regression set only. No detector case or tuning sentence is taken from them.
+# Format: expected codes | anchor the finding must overlap | probe text
+R-RESTATE | Work gets shared out evenly. | The new scheduler spreads jobs across all available workers according to their current load. Work gets shared out evenly.
+R-RESTATE | Retries are gone. | The fix removes the retry loop entirely and lets the caller decide what to do after a failure. Retries are gone.
+L-CLEFT | What matters here is | What matters here is the habit behind the tool, since the tool itself will change within a year.
+C-NOTBUT | hardly an afterthought, it is | Logging is hardly an afterthought, it is how you find out what the system did while you were asleep.
+C-NOTBUT | Forget the benchmark numbers | Forget the benchmark numbers for a moment, because what counts is how the thing behaves on a Tuesday afternoon.
+C-NOTBUT | It would be a mistake to | It would be a mistake to see the cache as a speedup when in reality it is a correctness feature.
+P-ANIM | longs to | Our monolith longs to be split up, and the team has finally started listening.
+T-ZEROREL | the sort of problem you only notice | It is the sort of problem you only notice once the traffic doubles.
+A-APPOS | , the database every team | We ended up on Postgres, the database every team already knew how to run.
+A-APPOS | , a plain grid | Her answer was a spreadsheet, a plain grid of dates and owners and amounts.
+A-APPOS | , the day nobody | The release went out on Friday, the day nobody wants to deploy.
+L-META | It is worth stressing | It is worth stressing that...
+L-META | a quick word about | Before we get into the details, a quick word about...
+L-META | Let us now turn to | Let us now turn to the question of...
+L-META | As we will see | As we will see, ...
+L-META | let us look at | With that in mind, let us look at...
+L-LESSON | what stayed with me | We lost a week to that bug, and what stayed with me is how much a clear error message is worth.
+L-LESSON | In the end | In the end, good tests are what let a team move quickly without fear.
+L-MACHINE | solid foundation | This approach gives you a solid foundation to build on and room to grow as your needs change.
+L-MACHINE | Whether you are a beginner or a seasoned engineer | Whether you are a beginner or a seasoned engineer, there is something here for you.
+L-MACHINE | tells a clear story | The data tells a clear story.
+L-TRIAD | easier to reason about, easier to test and easier to change | The result is a codebase that is easier to reason about, easier to test and easier to change.
+L-ANALOGY | Think of the queue as | Think of the queue as a waiting room where every request takes a number.
+L-TEASER | And that is where the trouble starts. | And that is where the trouble starts.
+L-TEASER | Sound familiar? | Sound familiar?
+L-TRIAD | owns its data, exposes a narrow interface and publishes events | Each service owns its data, exposes a narrow interface and publishes events when something changes.

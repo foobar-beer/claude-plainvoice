@@ -1,0 +1,92 @@
+[
+  {
+    "id": "r-floor-long-dash",
+    "title": "No long dash in prose",
+    "statement": "Prose never uses an em dash or an en dash. Use a spaced hyphen, a parenthesis, a comma or two sentences.",
+    "kind": "ban",
+    "severity": "block",
+    "scope": "sentence",
+    "patterns": [],
+    "detector": "F-DASH",
+    "examples_bad": [
+      "The fix was small \u2014 one line."
+    ],
+    "examples_good": [
+      "The fix was small - one line.",
+      "The fix was one line."
+    ],
+    "origin": "default",
+    "date": "2026-12-25"
+  },
+  {
+    "id": "r-floor-attribution",
+    "title": "No AI attribution",
+    "statement": "Nothing in the text credits an AI model or tool as its author or helper.",
+    "kind": "ban",
+    "severity": "block",
+    "scope": "piece",
+    "patterns": [],
+    "detector": "F-ATTR",
+    "examples_bad": [
+      "Generated with an AI assistant."
+    ],
+    "examples_good": [],
+    "origin": "default",
+    "date": "2026-12-25"
+  },
+  {
+    "id": "r-short-run",
+    "title": "No drumbeat of short sentences",
+    "statement": "Three short sentences in a row read as a drumbeat. Join them or give the reader a reason for each pause.",
+    "kind": "ban",
+    "severity": "block",
+    "scope": "paragraph",
+    "patterns": [],
+    "detector": "R-RUN3",
+    "examples_bad": [
+      "It works. It scales. It ships."
+    ],
+    "examples_good": [
+      "It works and it scales, so we shipped it on Friday."
+    ],
+    "origin": "default",
+    "date": "2026-12-25"
+  },
+  {
+    "id": "r-service-signoff",
+    "title": "No service sign-off",
+    "statement": "Do not close with assistant phrases that offer more help or wish the reader well.",
+    "kind": "ban",
+    "severity": "warn",
+    "scope": "sentence",
+    "patterns": [
+      {
+        "regex": "\\bhope (?:this|that|it) helps\\b",
+        "flags": "i",
+        "note": "assistant closer"
+      },
+      {
+        "regex": "\\bhappy (?:coding|hacking|building|writing)\\b",
+        "flags": "i",
+        "note": "assistant closer"
+      },
+      {
+        "regex": "\\bfeel free to (?:reach out|ask|contact|let me know)\\b",
+        "flags": "i",
+        "note": "assistant closer"
+      },
+      {
+        "regex": "\\blet me know if you (?:have|need|want)\\b",
+        "flags": "i",
+        "note": "assistant closer"
+      }
+    ],
+    "detector": null,
+    "examples_bad": [
+      "Hope this helps! Happy coding."
+    ],
+    "examples_good": [],
+    "origin": "default",
+    "date": "2026-12-25"
+  }
+]

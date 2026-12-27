@@ -1,0 +1,47 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py"], "timeout": 20}
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/floor_guard.py"], "timeout": 20}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/draft_check.py"], "timeout": 60}
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"], "timeout": 20}
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/record_check.py"], "timeout": 20}
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {"type": "command", "command": "python3", "args": ["-E", "-S", "${CLAUDE_PLUGIN_ROOT}/hooks/session_context.py"], "timeout": 30}
+        ]
+      }
+    ]
+  }
+}

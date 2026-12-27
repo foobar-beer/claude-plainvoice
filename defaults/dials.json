@@ -1,0 +1,65 @@
+{
+  "schema": "plainvoice.dials.v1",
+  "floor": {
+    "long_dash": "block",
+    "attribution": "block",
+    "comma_before_and": "off",
+    "and_negation": "off",
+    "colon_as_dash": "candidate",
+    "spelling": null,
+    "banned_phrases": [],
+    "numerals": "off",
+    "code_comments": false,
+    "commit_messages": false,
+    "prose_ext": [".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc"],
+    "exempt_globs": []
+  },
+  "rhythm": {
+    "short_words": 8,
+    "short_single": "candidate",
+    "short_run_warn": 2,
+    "short_run_block": 3,
+    "split_candidate_words": 12,
+    "uniform_min_sentences": 4,
+    "uniform_stdev": 3.0,
+    "one_line_paragraph_words": 10,
+    "so_chain": 3
+  },
+  "contrast": {
+    "candidates": true,
+    "rather_than_per_1000": 2.0,
+    "instead_of_per_1000": 2.0
+  },
+  "personification": {
+    "person_nouns": []
+  },
+  "lexicon": {
+    "machine_words": "warn",
+    "signposts": "warn"
+  },
+  "severity": {},
+  "limits": {
+    "check_seconds": 20,
+    "command_seconds": 60
+  },
+  "facts": {
+    "connective_max_share": 0.10,
+    "connective_max_run": 1
+  },
+  "piece": {
+    "max_quoted_share": 0.25
+  },
+  "external": {
+    "enabled": false,
+    "command": ["grok"],
+    "include_corpus": false,
+    "timeout_s": 600
+  },
+  "models": {
+    "writer": "inherit",
+    "voice_reader": "opus",
+    "fact_reader": "sonnet",
+    "requirements_reader": "sonnet",
+    "cold_reader": "opus"
+  }
+}
