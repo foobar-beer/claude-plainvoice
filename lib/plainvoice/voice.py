@@ -1439,7 +1439,8 @@ class Store:
 
         The directory holds own-hand/*.md, pairs/<name>.machine.md beside
         <name>.own.md and flags-*.json files holding {"flags": [...], "stated_rules": [...]}.
-        Running it twice adds nothing the second time.
+        own-hand is read with every folder under it. A README.md is an index of a folder and no prose of
+        the author, so it is skipped by name with a warning. Running it twice adds nothing the second time.
         """
         self._require()
         src_dir = Path(src_dir)
@@ -1449,10 +1450,21 @@ class Store:
         with Txn(self) as t:
             own = src_dir / "own-hand"
             if own.is_dir():
-                for p in sorted(own.glob("*.md")):
-                    _, added = self.corpus_add(p, "own-hand", register, note="imported from own-hand/%s" % p.name,
+                for p in sorted(own.rglob("*.md")):
+                    rel = p.relative_to(own).as_posix()
+                    if not p.is_file():
+                        continue
+                    if p.name.lower() == "readme.md":
+                        report["warnings"].append("own-hand/%s is a README and was not imported; when it is the "
+                                                  "author's prose, add it with pv corpus add" % rel)
+                        continue
+                    _, added = self.corpus_add(p, "own-hand", register, note="imported from own-hand/%s" % rel,
                                                txn=t)
                     report["corpus" if added else "skipped"] += 1
+                    if added:
+                        note = unread_html_note(p, "own-hand/%s" % rel)
+                        if note:
+                            report["warnings"].append(note)
             pdir = src_dir / "pairs"
             existing = {(i.get("source"), i.get("machine", i.get("text"))) for i in self.items()}
             if pdir.is_dir():
@@ -1520,6 +1532,21 @@ class Store:
                     have.add(r["statement"])
                     report["rules"] += 1
         return report
+
+
+def unread_html_note(path, label):
+    """One line when a corpus sample holds words inside HTML blocks, which pv does not read, else None."""
+    from . import piece
+    try:
+        found = piece.Draft(path).html_text()
+    except (PvError, OSError, ValueError):
+        return None
+    if not found:
+        return None
+    words = sum(n for _, n in found)
+    return ("%s holds %d word%s inside %d HTML block%s (the first on line %d). pv does not read text inside HTML, "
+            "so those words add nothing to the voice. Write those lines as markdown and add the file again"
+            % (label, words, "" if words == 1 else "s", len(found), "" if len(found) == 1 else "s", found[0][0]))
 
 
 def stated_rule(sr):

@@ -246,6 +246,24 @@ class Import(Base):
         self.assertEqual((again["corpus"], again["pairs"], again["flags"], again["rules"]), (0, 0, 0, 0))
         self.assertGreater(again["skipped"], 0)
 
+    def test_folders_under_own_hand_are_read_and_a_readme_is_named(self):
+        src = self.dir / "src"
+        (src / "own-hand" / "posts").mkdir(parents=True)
+        (src / "own-hand" / "top.md").write_text("# Top\n\nI keep two stones by the sink.\n", encoding="utf-8")
+        (src / "own-hand" / "posts" / "deep.md").write_text(
+            "# Deep\n\n<p>This paragraph sits in a raw tag.</p>\n\nA plain line that pv reads.\n", encoding="utf-8")
+        (src / "own-hand" / "posts" / "README.md").write_text("# Index\n\nA list of posts.\n", encoding="utf-8")
+        r = self.store.import_source(src)
+        self.assertEqual(r["corpus"], 2)
+        entries = {e["file"]: e for e in self.store.index()}
+        self.assertEqual(sorted(entries), ["deep.md", "top.md"])
+        self.assertEqual(entries["deep.md"]["note"], "imported from own-hand/posts/deep.md")
+        self.assertEqual(len(r["warnings"]), 2, r["warnings"])
+        self.assertIn("own-hand/posts/README.md is a README and was not imported", r["warnings"][0])
+        self.assertIn("own-hand/posts/deep.md holds 7 words inside 1 HTML block (the first on line 3)",
+                      r["warnings"][1])
+        self.assertEqual(self.store.import_source(src)["corpus"], 0)
+
     def test_missing_directory(self):
         with self.assertRaises(PvError):
             self.store.import_source(self.dir / "nope")

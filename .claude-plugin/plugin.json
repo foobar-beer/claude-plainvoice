@@ -1,6 +1,6 @@
 {
   "name": "plainvoice",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Learns an author's voice from their own text and corrections, then briefs, writes and audits articles against it with independent readers.",
   "author": {
     "name": "Jakub Stonavsky"

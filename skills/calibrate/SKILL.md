@@ -52,12 +52,14 @@ pv corpus add <file> --provenance own-hand --register <register> --note "<what i
 
 Use `--provenance own-rewrite` for text the author rewrote from their own earlier draft without a model. The register is a short name for the kind of writing, such as `blog`, `email` or `reference`. The same name always means the same kind.
 
-When a directory of source material exists (`own-hand/*.md`, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it whole with the register of the own-hand files.
+When a directory of source material exists (`own-hand/` with its `.md` files, in folders too, `pairs/<name>.machine.md` beside `<name>.own.md`, `flags-*.json`), offer to import it whole with the register of the own-hand files. The import takes every `.md` file under `own-hand/` and skips a `README.md` by name. So first tell the author how many files it would take and from which folders, since a folder may hold drafts they do not want in.
 
 ```
 pv voice import-source <dir> --register <register>
 pv corpus list
 ```
+
+When `pv corpus add` or the import warns that a file holds words inside HTML blocks, pv did not read those words, so they are missing from the voice. An export of a blog often wraps paragraphs in `<p>` tags. Tell the author which files and how many words. Offer to take the tags off those lines and nothing else, show them one file before and after, and on their yes remove the file with `pv corpus remove` and add the unwrapped copy. Change no word, no punctuation and no line of the text itself.
 
 The own side of each pair goes into the corpus as well, so it counts for the metrics. `pv corpus list` marks that file as "own side of pair p0001". The packs show it once as the pair and leave it out of the corpus passages. Show the author the `pv corpus list` output. When it lists a file the author does not want in the voice, such as one a model polished or one that repeats another, take it out with the command below, which moves it to `corpus/removed/` and keeps it.
 
