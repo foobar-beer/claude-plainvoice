@@ -59,7 +59,7 @@ pv voice import-source <dir> --register <register>
 pv corpus list
 ```
 
-When `pv corpus add` or the import warns that a file holds words inside HTML blocks, pv did not read those words, so they are missing from the voice. An export of a blog often wraps paragraphs in `<p>` tags. Tell the author which files and how many words. Offer to take the tags off those lines and nothing else, show them one file before and after, and on their yes remove the file with `pv corpus remove` and add the unwrapped copy. Change no word, no punctuation and no line of the text itself.
+When `pv corpus add` or the import warns that a file holds words inside HTML blocks, pv did not read those words, so they are missing from the voice. An export of a blog often wraps paragraphs in `<p>` tags. Tell the author which files and how many words. Offer to take the tags off those lines and nothing else, show them one file before and after. On their yes remove the file with `pv corpus remove` and add the unwrapped copy. Change no word, no punctuation and no line of the text itself.
 
 The own side of each pair goes into the corpus as well, so it counts for the metrics. `pv corpus list` marks that file as "own side of pair p0001". The packs show it once as the pair and leave it out of the corpus passages. Show the author the `pv corpus list` output. When it lists a file the author does not want in the voice, such as one a model polished or one that repeats another, take it out with the command below, which moves it to `corpus/removed/` and keeps it.
 
