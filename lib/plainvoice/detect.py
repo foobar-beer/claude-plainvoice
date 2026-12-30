@@ -943,6 +943,11 @@ LIST_TAIL_WORDS = {"following", "these", "those", "include", "includes", "includ
                    "types", "rules", "ones", "two", "three", "four", "five", "six", "several", "both", "list",
                    "items", "fields", "values", "flags", "commands"}
 LIST_TAIL_PAIRS = {("as", "follows"), ("such", "as")}
+# A count and a plural noun right before a colon announce a list too: 'three operations:', 'the following calls:'.
+LIST_COUNT_WORDS = {"two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "several", "both",
+                    "following", "these", "those", "few", "many"}
+# A label made of one word and a number names a step, a figure or a part: 'Step 2:', 'Figure 3:'.
+RE_NUMBERED_LABEL = re.compile(r"[A-Za-z]+[ \t]+\d{1,4}[a-z]?")
 
 
 RE_COLON = re.compile(r":(?=[ \t\n]+\S)")
@@ -978,12 +983,15 @@ def _list_tail(mt, end):
     cands = [run] + [run[p + 1:] for p in range(len(run)) if run[p] == "."]
     if any(c in LIST_TAIL_WORDS for c in cands if c):
         return True
-    if run in ("follows", "as"):
+    plural = len(run) > 3 and run.isalpha() and run.endswith("s") and not run.endswith("ss")
+    if run in ("follows", "as") or plural:
         g = k
         while g > 0 and k - g < TAIL_REACH and mt[g - 1].isspace():
             g -= 1
         if g < k:
             prev = mt[_word_run_before(mt, g):g].lower()
+            if plural:
+                return prev in LIST_COUNT_WORDS or prev.isdigit()
             return (prev.rsplit(".", 1)[-1], run) in LIST_TAIL_PAIRS
     return False
 
@@ -1084,7 +1092,8 @@ def d_colon_dash(ctx):
                 nlabel = 99  # a label that long is no label
             else:
                 nlabel = idx.words(lead, end)
-            if end - lead <= LABEL_REACH and mt[lead:end].lower() in KEY_LABELS:
+            if end - lead <= LABEL_REACH and (mt[lead:end].lower() in KEY_LABELS
+                                              or RE_NUMBERED_LABEL.fullmatch(mt, lead, end)):
                 continue
             det = nlabel <= 5 and _det_start(mt, lead, end)
             if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not det:
@@ -1669,6 +1678,12 @@ def _subject_before(tk, x):
 
 
 RE_SUBJ_GAP = re.compile(r"[,;:()\"]")
+# 'It is important to understand ...': the verb is an infinitive after a dummy 'it' and an adjective, so no
+# thing is its subject. The window before the verb is at most DUMMY_IT_REACH characters.
+DUMMY_IT_REACH = 48
+RE_DUMMY_IT = re.compile(r"\bit(?:'s|\u2019s|[ \t]+(?:is|was|seems|seemed|becomes|became|remains|will[ \t]+be|"
+                         r"would[ \t]+be|can[ \t]+be|may[ \t]+be|might[ \t]+be))[ \t]+(?:[a-z]+[ \t]+)?[a-z]+"
+                         r"[ \t]+to[ \t]+$", re.I)
 RE_S_ED = re.compile(r"(?:s|ed)$")
 
 
@@ -1758,6 +1773,8 @@ def d_anim(ctx):
         tk = ctx.tk(u) if found else None
         for vs, ve, ms in found:
             if ms == vs and _not_a_predicate(tk, vs, ve):
+                continue
+            if RE_DUMMY_IT.search(mt, max(0, vs - DUMMY_IT_REACH), vs):
                 continue
             subj, at = _subject_before(tk, ms if ms < vs else vs)
             if subj is None:
@@ -1889,6 +1906,9 @@ def zero_relatives(text, base=0):
                     out.append((base + toks[i].start(), base + toks[v].end()))
             continue
         if w not in DETS:
+            continue
+        # In 'tests that only their author can use' the word 'that' is the relative itself, no determiner.
+        if w == "that" and i > 0 and clean_gap(i - 1, i) and _noun_before_that(low, i):
             continue
         # 'In the end we shipped' is an idiom, not a head with a relative clause.
         if i + 1 < len(low) and low[i + 1] in IDIOM_HEADS and i > 0 and low[i - 1] in PREPS:
@@ -2191,7 +2211,8 @@ def d_appos(ctx):
            "tapestry, seamless, robust, leverage, crucial, navigate the, at its core, the real X, "
            "here's the thing, think of it as, under the hood, the result?, let's dive and about 240 "
            "more). Severity from lexicon.machine_words or per entry. With a voice, an entry the "
-           "author's confirmed corpus uses is a candidate that says how often."))
+           "author's confirmed corpus uses is a candidate that says how often. A phrase the author "
+           "lists in lexicon.own_phrases is theirs and no L- code reports it."))
 def d_machine(ctx):
     default = ctx.dial("lexicon", "machine_words", default="warn")
     # Unanchored entries run once over all units joined, which is far cheaper than once per unit.

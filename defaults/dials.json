@@ -35,7 +35,8 @@
   },
   "lexicon": {
     "machine_words": "warn",
-    "signposts": "warn"
+    "signposts": "warn",
+    "own_phrases": []
   },
   "severity": {},
   "limits": {

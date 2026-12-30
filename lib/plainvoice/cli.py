@@ -581,6 +581,13 @@ def reg_dials(sub):
     a.add_argument("key")
     a.add_argument("value", help="a JSON value; bare words are taken as strings")
     a.set_defaults(func=cmd_dials_set)
+    for verb, text in (("add", "add one entry to a list dial, such as lexicon.own_phrases \"with that in mind\""),
+                       ("remove", "take one entry out of a list dial")):
+        a = ds.add_parser(verb, help=text)
+        _voice_opt(a)
+        a.add_argument("key")
+        a.add_argument("entry")
+        a.set_defaults(func=cmd_dials_list, remove=verb == "remove")
 
 
 def cmd_dials_show(args):
@@ -602,6 +609,13 @@ def cmd_dials_show(args):
 def cmd_dials_get(args):
     s = store_for(args)
     out(json.dumps(s.dial_get(args.key), ensure_ascii=False))
+    return 0
+
+
+def cmd_dials_list(args):
+    s = store_for(args)
+    new = s.dial_list_change(args.key, args.entry, remove=args.remove)
+    out("%s = %s" % (args.key, json.dumps(new, ensure_ascii=False)))
     return 0
 
 
