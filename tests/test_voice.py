@@ -172,6 +172,33 @@ class Dials(Base):
         self.assertEqual(self.store.validate()[0], [])
         self.assertEqual(self.store.dial_get("floor.long_dash"), "block")
 
+    def test_a_phrase_the_author_approved_is_not_reported(self):
+        from plainvoice import check as C
+        text = ("With that in mind, I moved the stones to the shelf above the sink last spring.\n\n"
+                "Moreover, the coarse stone is a game changer with the old jig that I built years ago.\n")
+
+        def codes():
+            return sorted(f["code"] for f in C.check_text(text, dials=self.store.dials()).findings
+                          if f["code"].startswith("L-"))
+        self.assertEqual(codes(), ["L-MACHINE", "L-META", "L-SIGNPOST"])
+        self.assertEqual(self.store.dial_list_change("lexicon.own_phrases", "With  that in mind,"),
+                         ["With that in mind,"])
+        self.store.dial_list_change("lexicon.own_phrases", "game changer")
+        self.assertEqual(self.store.dial_list_change("lexicon.own_phrases", "GAME changer"),
+                         ["With that in mind,", "game changer"])
+        self.assertEqual(codes(), ["L-SIGNPOST"])
+        self.assertEqual(self.store.dial_list_change("lexicon.own_phrases", "game changer", remove=True),
+                         ["With that in mind,"])
+        self.assertEqual(codes(), ["L-MACHINE", "L-SIGNPOST"])
+        for key, entry, remove in (("lexicon.own_phrases", "nope", True), ("floor.spelling", "us", False),
+                                   ("lexicon.own_phrases", "  ", False)):
+            with self.subTest(key=key, entry=entry):
+                with self.assertRaises(PvError):
+                    self.store.dial_list_change(key, entry, remove=remove)
+        with self.assertRaises(PvError):
+            self.store.dial_set("lexicon.own_phrases", ["ok", 5])
+        self.assertEqual(self.store.validate()[0], [])
+
 
 class Teach(Base):
     def test_split_alternates_per_label_first_is_heldout(self):

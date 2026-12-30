@@ -268,5 +268,37 @@ class PrecisionCases(unittest.TestCase):
         self.assertIn(("P-ANIM", "candidate"), self.codes("The form asked for a phone number we never call."))
 
 
+class CalibrationFalseAlarms(unittest.TestCase):
+    """Three findings on an author's own corpus that were no defects, each beside the real case that stays."""
+
+    def only(self, text, code):
+        return [f for f in check_text(text, dials={"floor": {"colon_as_dash": "warn"}}).findings if f["code"] == code]
+
+    def test_a_count_and_a_plural_noun_announce_a_list(self):
+        self.assertEqual(self.only("The sorter considers three operations: swapping one card with another, "
+                                   "adding a card or removing a card.", "F-COLON-DASH"), [])
+        self.assertEqual(self.only("The script takes the following arguments: the path to the folder that "
+                                   "holds the drafts or nothing at all.", "F-COLON-DASH"), [])
+        self.assertEqual(len(self.only("The result was clear: nobody had read the manual before the release "
+                                       "went out that week.", "F-COLON-DASH")), 1)
+
+    def test_a_word_and_a_number_are_a_label(self):
+        self.assertEqual(self.only("Step 2: lo -> hi", "F-COLON-DASH"), [])
+        self.assertEqual(self.only("Figure 12: the stones on the shelf above the sink", "F-COLON-DASH"), [])
+
+    def test_an_infinitive_after_a_dummy_it_has_no_thing_as_subject(self):
+        self.assertEqual(self.only("It is important to understand how the cache works before you change the "
+                                   "timeout on the gateway.", "P-ANIM"), [])
+        self.assertEqual(self.only("It's really hard to know which stone a dull chisel needs first.", "P-ANIM"), [])
+        self.assertEqual(len(self.only("The cache wants to understand every request that reaches it on a busy "
+                                       "morning.", "P-ANIM")), 1)
+
+    def test_a_relative_that_is_no_determiner(self):
+        self.assertEqual(self.only("I do not see the point of having tests that only their author can use on a "
+                                   "normal working day.", "T-ZEROREL"), [])
+        self.assertEqual(len(self.only("I keep that tool we built last winter in the drawer next to the sink.",
+                                       "T-ZEROREL")), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
