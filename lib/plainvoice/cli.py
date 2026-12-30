@@ -37,7 +37,7 @@ from . import evalx, metrics as M
 from .bound import run_read
 from .safetext import json_safe, printable, shown_path, visible
 from .segment import segment
-from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path
+from .voice import PROVENANCES, FIDELITY, PvError, Store, project_root, read_utf8, resolve_path, unread_html_note
 
 EXTENSIONS = ("piece", "pack", "external", "work")
 REGISTRARS = []
@@ -335,6 +335,9 @@ def cmd_corpus_add(args):
                                not args.unconfirmed)
     out(("added corpus/%s" if added else "already in the corpus as %s") % name)
     if added:
+        note = unread_html_note(args.file, "corpus/%s" % name)
+        if note:
+            warn(note)
         out(corpus_metrics_line(s))
     return 0
 
