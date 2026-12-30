@@ -946,8 +946,15 @@ LIST_TAIL_PAIRS = {("as", "follows"), ("such", "as")}
 # A count and a plural noun right before a colon announce a list too: 'three operations:', 'the following calls:'.
 LIST_COUNT_WORDS = {"two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "several", "both",
                     "following", "these", "those", "few", "many"}
-# A label made of one word and a number names a step, a figure or a part: 'Step 2:', 'Figure 3:'.
-RE_NUMBERED_LABEL = re.compile(r"[A-Za-z]+[ \t]+\d{1,4}[a-z]?")
+
+
+def _numbered_label(label):
+    """True for a label made of one word and a number, which names a step, a figure or a part: 'Step 2', 'Figure 3'."""
+    parts = label.split()
+    if len(parts) != 2 or not parts[0].isalpha():
+        return False
+    num = parts[1][:-1] if parts[1][-1:].isalpha() and parts[1][-1:].islower() else parts[1]
+    return num.isdigit() and len(num) <= 4 and num.isascii()
 
 
 RE_COLON = re.compile(r":(?=[ \t\n]+\S)")
@@ -1093,7 +1100,7 @@ def d_colon_dash(ctx):
             else:
                 nlabel = idx.words(lead, end)
             if end - lead <= LABEL_REACH and (mt[lead:end].lower() in KEY_LABELS
-                                              or RE_NUMBERED_LABEL.fullmatch(mt, lead, end)):
+                                              or _numbered_label(mt[lead:end])):
                 continue
             det = nlabel <= 5 and _det_start(mt, lead, end)
             if u.kind in ("list-item", "table-cell") and nlabel <= 3 and not det:
