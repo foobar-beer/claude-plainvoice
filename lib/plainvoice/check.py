@@ -290,8 +290,8 @@ def fold_phrase(text):
 def drop_own_phrases(hits, text, doc, ctx):
     """Leave out every L- hit whose matched words are a phrase the author approved (lexicon.own_phrases).
 
-    The lexicon holds what generated prose leans on. An author who really writes one of its phrases lists it,
-    as pv check prints it, and no phrase detector reports it again. Floor codes and voice rules are other
+    The lexicon holds what generated prose leans on. An author who really writes one of its phrases lists it
+    as pv check prints it. No phrase detector reports it again. Floor codes and voice rules are other
     codes, so a phrase the author banned stays banned.
     """
     own = ctx.dial("lexicon", "own_phrases", default=[])
