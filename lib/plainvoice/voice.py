@@ -1098,6 +1098,28 @@ class Store:
             d = d[part]
         return d
 
+    def dial_list_change(self, key, item, remove=False):
+        """Add one string to a list dial or take it out. Returns the new list. Comparison ignores case and
+        runs of white space, so a phrase is stored once however it was typed."""
+        cur = self.dial_get(key)
+        if not isinstance(cur, list):
+            raise PvError("dial %s is no list; use pv dials set" % key)
+        if not isinstance(item, str) or not item.strip():
+            raise PvError("give the entry as text")
+
+        def fold(x):
+            return " ".join(str(x).lower().split()).strip(" ,.;:!?\"'()")
+        has = any(fold(x) == fold(item) for x in cur)
+        if remove:
+            if not has:
+                raise PvError("dial %s holds no entry %s" % (key, json.dumps(item, ensure_ascii=False)))
+            new = [x for x in cur if fold(x) != fold(item)]
+        else:
+            new = cur if has else cur + [" ".join(item.split())]
+        if new != cur:
+            self.dial_set(key, new)
+        return new
+
     def dial_set(self, key, value):
         """Set one dial in the voice's dials.json. Validation refuses illegal values."""
         self._require()
@@ -1737,6 +1759,9 @@ def validate_dials(merged, raw=None):
         errs.append("dial floor.numerals must be off, digits or words-under-ten")
     if not isinstance(fl.get("banned_phrases"), list) or not all(isinstance(x, str) for x in fl.get("banned_phrases", [])):
         errs.append("dial floor.banned_phrases must be a list of strings")
+    own = merged.get("lexicon", {}).get("own_phrases", [])
+    if not isinstance(own, list) or not all(isinstance(x, str) and x.strip() for x in own):
+        errs.append("dial lexicon.own_phrases must be a list of phrases, each as pv check prints it")
     for key in ("prose_ext", "exempt_globs"):
         if not isinstance(fl.get(key), list):
             errs.append("dial floor.%s must be a list" % key)

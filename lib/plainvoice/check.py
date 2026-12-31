@@ -282,6 +282,27 @@ def apply_habits(hits, doc, ctx, habits_for=None):
     return hits
 
 
+def fold_phrase(text):
+    """A phrase as lexicon.own_phrases compares it: lower case, one space between words, no punctuation around it."""
+    return " ".join(str(text).lower().split()).strip(" ,.;:!?\"'()")
+
+
+def drop_own_phrases(hits, text, doc, ctx):
+    """Leave out every L- hit whose matched words are a phrase the author approved (lexicon.own_phrases).
+
+    The lexicon holds what generated prose leans on. An author who really writes one of its phrases lists it
+    as pv check prints it. No phrase detector reports it again. Floor codes and voice rules are other
+    codes, so a phrase the author banned stays banned.
+    """
+    own = ctx.dial("lexicon", "own_phrases", default=[])
+    own = {fold_phrase(x) for x in own if isinstance(x, str)} if isinstance(own, list) else set()
+    own.discard("")
+    if not own:
+        return hits
+    return [h for h in hits if not (h.code.startswith("L-") and not h.rule_id
+            and fold_phrase(text[doc.to_orig(h.start):doc.to_orig_end(h.end)]) in own)]
+
+
 def unknown_codes(only):
     """The entries of an --only list that name no detector code or prefix."""
     bad = []
@@ -303,7 +324,7 @@ def _group_findings(text, doc, ctx, group, lines, habits_for):
     No two detectors share a code, so corpus habits and duplicates are
     settled within one detector's hits exactly as over all of them.
     """
-    hits = apply_habits(group, doc, ctx, habits_for)
+    hits = apply_habits(drop_own_phrases(group, text, doc, ctx), doc, ctx, habits_for)
     uniq = {}
     for h in hits:
         key = (h.code, h.start, h.end)

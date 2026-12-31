@@ -27,6 +27,8 @@ When the author answers a voice finding that carries `"analogy": true`, whose me
 
 ## 2. Store the line
 
+When the author defends a line that pv reported, the correction runs the other way. A phrase from the lexicon that they really write is approved for the voice with `pv dials add lexicon.own_phrases "<the phrase as the finding printed it>"`, on their word and one phrase at a time. No `L-` code reports it again. A finding of any other kind that they reject is answered as the rewrite skill says, with their words.
+
 Pick a label for the family of the problem. Use the family of the check code when one applies (`floor`, `rhythm`, `contrast`, `personification`, `grammar`, `lexicon`, `layout`) or a label already in the store that `pv voice show` lists. Coin a new short kebab-case label only when neither fits.
 
 ```

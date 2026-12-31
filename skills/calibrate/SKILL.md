@@ -110,16 +110,23 @@ pv rule add --id r-<short-name> --title "<short title>" --statement "<the author
 
 After each rule with a pattern, run `pv check <voice>/corpus/<file> --only V-RULE` on every file `pv corpus list` names and show the author any hit on their own text, as the teach skill's step 3 does.
 
-Then ask what they hate in machine prose and let them answer in their own words, turning each answer into a rule the same way. When they give an example line with it, store that line as a flag and link the flag to the rule, using the id that `pv teach add` prints.
+A habit can also be a phrase that pv reports as machine prose although the author really writes it, such as an opener they like or a word the lexicon holds. When the author says a reported phrase is theirs, approve it for this voice with the phrase exactly as the finding printed it. No `L-` code reports an approved phrase again. Approve only on the author's word, one phrase at a time, since each one switches a check off.
 
 ```
-pv teach add --text "<the example line>" --comment "<their words>" --label <label> --source calibrate --fidelity verbatim
-pv teach link <printed id> --rule <rule id>
+pv dials add lexicon.own_phrases "<the phrase as pv check printed it>"
+pv dials remove lexicon.own_phrases "<the phrase>"
 ```
 
 ## 5. Contrast exercise
 
 This is the richest signal and takes the author about five minutes. Follow [contrast-exercise.md](contrast-exercise.md) for the passages, the marking and how each mark and rewrite is stored.
+
+Most authors cannot name what they dislike in machine prose until they see it, so the exercise comes before the question. After it, ask whether anything else in machine prose bothers them that the passages did not show. Let them answer in their own words. "Nothing I can name" is a full answer. Turn each thing they do name into a rule as in step 4. When they give an example line with it, store that line as a flag and link the flag to the rule, using the id that `pv teach add` prints.
+
+```
+pv teach add --text "<the example line>" --comment "<their words>" --label <label> --source calibrate --fidelity verbatim
+pv teach link <printed id> --rule <rule id>
+```
 
 ## 6. Live lines
 
@@ -131,7 +138,7 @@ pv corpus add <file> --provenance live-chat --register chat --note "calibration 
 
 ## 7. Dials
 
-Settle the floor dials by asking, one at a time, with the measured evidence beside each. For example, "a comma before 'and' appears 0 times in your 40 sentences, shall the floor block it?". Cover `comma_before_and`, `and_negation`, `colon_as_dash`, `spelling`, `numerals`, `banned_phrases`, `code_comments` and `commit_messages`. `long_dash` and `attribution` always block and are not asked.
+Settle the floor dials in one table, so the author answers them in one go. Give each dial a row with what it does in a few words, the measured evidence from their corpus, your recommendation and the value in force. For example, "comma before 'and': appears 0 times in your 40 sentences, I would block it". Ask the author to say yes to the table or to name the rows they want different. Take a dial on its own only when they ask about it. Cover `comma_before_and`, `and_negation`, `colon_as_dash`, `spelling`, `numerals`, `banned_phrases`, `code_comments` and `commit_messages`. `long_dash` and `attribution` always block and are not asked.
 
 Start from the values in force and record each answer with `pv dials set`, which takes a dotted key and a JSON value and validates the change. The file itself is never edited by hand.
 
@@ -141,7 +148,7 @@ pv dials set floor.comma_before_and '"block"'
 pv dials get floor.comma_before_and
 ```
 
-Show the author the `pv dials get` line after each change.
+When every dial is set, show the author the lines `pv dials show` prints for the floor.
 
 ## 8. Close
 

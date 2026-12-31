@@ -6,7 +6,8 @@ The author learns more about their own voice from marking machine prose than fro
 
 1. Ask the author for a topic they know well and three to six facts about it in their own words. Use only those facts.
 2. Write six short passages of 60 to 90 words each on that topic, each one deliberately in the default register of a language model. Vary the machine habits across the six so the author meets many of them, such as runs of short sentences, a contrast hung on the end of a clause, objects acting like people, a summary line closing the passage, signpost openers, triples and stock phrases. Number the passages and number the lines inside each.
-3. Ask the author to mark every line they would never write, with a word on why when they have one. Ask them also to rewrite at least two passages their way.
+3. Ask the author to mark every line they would never write, with a word on why when they have one. Wait for the marks.
+4. Then ask for a rewrite of one passage, which you name by its number. Pick the one that drew the most marks. Say what the rewrite is for in one line: their version beside the machine version of the same facts is the strongest example the writer gets of how they would have said it. When they have given one, ask whether they would do a second and name that passage too. One rewrite is enough to go on.
 
 ## Storing the marks
 

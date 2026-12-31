@@ -181,6 +181,8 @@ RECIPES = {
     ("dials", "show"): [],
     ("dials", "get"): ["limits.check_seconds"],
     ("dials", "set"): ["rhythm.short_words", "7"],
+    ("dials", "add"): ["lexicon.own_phrases", "with that in mind"],
+    ("dials", "remove"): ["floor.banned_phrases", "nothing here"],
     ("segment",): ["{draft}"],
     ("metrics",): ["{draft}", "--against-voice"],
     ("check",): ["{draft}"],
