@@ -18,7 +18,7 @@ Your own read stays the acceptance. The gate only decides when a draft is worth 
 
 - Claude Code with plugin support.
 - Python 3 on the `PATH`. The plugin uses the standard library only, so there is nothing to `pip install`.
-- Tested on Linux with Python 3.12. It has not been tested on macOS, on Windows or on Python 3.10.
+- Tested on Linux and macOS with Python 3.10 and 3.12. It has not been tested on Windows.
 
 ## Install
 
